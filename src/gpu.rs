@@ -36,7 +36,11 @@ pub enum StormStyle {
     Pieces,
     /// Liquid genie: the window bends, narrows and ripples into the
     /// drain portal (macOS genie reference).
+    #[allow(dead_code)] // alternative style
     Genie,
+    /// CPU cloth simulation streamed through a storage buffer: the
+    /// window is fabric, sucked into the vortex (hyprimate cloth look).
+    Cloth,
 }
 
 /// One frame's work. Colors are premultiplied at clear time; textures
@@ -46,7 +50,14 @@ pub enum DrawOp<'a> {
     /// Draw a captured texture at `rect` = [x, y, w, h] in buffer pixels.
     Texture { texture: &'a wgpu::Texture, rect: [f32; 4], alpha: f32 },
     /// The 3D storm: parametric mesh + window texture + per-frame state.
-    Tornado { texture: &'a wgpu::Texture, uniforms: Box<StormUniforms>, style: StormStyle },
+    /// `cloth` carries the CPU-simulated sheet positions ([x, y, z, w]
+    /// per grid point) when `style` is Cloth.
+    Tornado {
+        texture: &'a wgpu::Texture,
+        uniforms: Box<StormUniforms>,
+        style: StormStyle,
+        cloth: &'a [[f32; 4]],
+    },
 }
 
 /// GPU-pushed uniforms for the ghost pipeline.
@@ -92,6 +103,11 @@ pub struct Gpu {
     ghost_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
+
+    /// Tornado bind layout: ghost entries + the cloth point storage
+    /// the vertex stage reads when style == Cloth.
+    tornado_layout: wgpu::BindGroupLayout,
+    cloth_buf: wgpu::Buffer,
 
     /// Lazily-built storm assets (shared across tornado animations —
     /// the parametric mesh never changes, animation lives in uniforms).
@@ -265,6 +281,58 @@ pub unsafe fn create_gpu(
         ..Default::default()
     });
 
+    // Cloth point storage: (GCOLS+1)*(GROWS+1) points, vec4 each.
+    let cloth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stormd-cloth-points"),
+        size: (29 * 21 * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let tornado_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("stormd-tornado-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<StormUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            },
+        ],
+    });
+
     Ok(Gpu {
         adapter,
         device,
@@ -279,6 +347,8 @@ pub unsafe fn create_gpu(
         ghost_layout,
         uniforms,
         sampler,
+        tornado_layout,
+        cloth_buf,
         tornado: None,
     })
 }
@@ -579,7 +649,7 @@ impl Gpu {
             let layout =
                 self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("stormd-tornado-layout"),
-                    bind_group_layouts: &[Some(&self.ghost_layout)],
+                    bind_group_layouts: &[Some(&self.tornado_layout)],
                     immediate_size: 0,
                 });
             let make = |cull_mode: Option<wgpu::Face>| -> wgpu::RenderPipeline {
@@ -776,7 +846,7 @@ impl Gpu {
                         pass.draw(0..3, 0..1);
                         slot += 1;
                     }
-                    DrawOp::Tornado { texture, uniforms, style } => {
+                    DrawOp::Tornado { texture, uniforms, style, cloth } => {
                         // Ensure built (short mutable borrow), then shared.
                         self.tornado_assets();
                         let assets = self.tornado.as_ref().expect("tornado assets built");
@@ -792,10 +862,12 @@ impl Gpu {
                             (storm_slot * UNIFORM_SLOT) as u64,
                             bytemuck::bytes_of(&**uniforms),
                         );
+                        // Cloth sheet positions for the vertex stage.
+                        self.queue.write_buffer(&self.cloth_buf, 0, bytemuck::cast_slice(cloth));
                         let bind_group = self.device.create_bind_group(
                             &wgpu::BindGroupDescriptor {
                                 label: Some("stormd-tornado-bind"),
-                                layout: &self.ghost_layout,
+                                layout: &self.tornado_layout,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
@@ -818,6 +890,16 @@ impl Gpu {
                                     wgpu::BindGroupEntry {
                                         binding: 2,
                                         resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &self.cloth_buf,
+                                                offset: 0,
+                                                size: None,
+                                            },
+                                        ),
                                     },
                                 ],
                             },
@@ -844,7 +926,10 @@ impl Gpu {
                                     0, 0..1,
                                 );
                             }
-                            StormStyle::Genie => {
+                            StormStyle::Genie | StormStyle::Cloth => {
+                                // Both render the genie grid topology;
+                                // Cloth's positions come from the
+                                // storage buffer.
                                 pass.draw_indexed(
                                     assets.genie.first_index
                                         ..assets.genie.first_index + assets.genie.count,

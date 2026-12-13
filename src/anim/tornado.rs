@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use crate::anim::cloth::ClothSim;
 use crate::gpu::{DrawOp, StormUniforms};
 
 use super::Animation;
@@ -61,6 +62,9 @@ pub struct TornadoAnim {
     /// of the storm hugging the window.
     centered: bool,
     style: crate::gpu::StormStyle,
+    /// CPU cloth sim (Cloth style): state + per-frame positions.
+    cloth: Option<ClothSim>,
+    last_elapsed: Option<Duration>,
 }
 
 impl TornadoAnim {
@@ -82,7 +86,28 @@ impl TornadoAnim {
             reverse: false,
             centered,
             style,
+            cloth: None,
+            last_elapsed: None,
         }
+    }
+
+    /// Close style: CPU cloth sim — the window is fabric, sucked into
+    /// the bottom portal (hyprimate cloth look, tornado edition).
+    #[allow(dead_code)] // genie() kept as an alternative style
+    pub fn cloth(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        let mut this = Self::with_style(texture, rect, buffer, params, duration, true,
+            crate::gpu::StormStyle::Cloth);
+        let drain = [this.buffer[0] * 0.5,
+                     this.buffer[1] * 0.985 - this.params.tip_depth];
+        let mouth_r = (this.buffer[0] / 12.0).max(110.0) * this.params.width;
+        this.cloth = Some(ClothSim::new(this.rect, drain, mouth_r));
+        this
     }
 
     pub fn new(
@@ -96,7 +121,8 @@ impl TornadoAnim {
     }
 
     /// Close style: storm at screen center, window liquefies into the
-    /// bottom portal (macOS genie reference).
+    /// bottom portal (macOS genie reference). Kept as an alternative.
+    #[allow(dead_code)]
     pub fn genie(
         texture: wgpu::Texture,
         rect: [f32; 4],
@@ -186,12 +212,37 @@ impl Animation for TornadoAnim {
         }
         let raw = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
         let progress = if self.reverse { 1.0 - raw } else { raw };
+        // Cloth: advance the sim with the frame's real delta (two
+        // half-steps keep the verlet stable at any frame rate).
+        if let Some(sim) = self.cloth.as_mut() {
+            let dt = match self.last_elapsed {
+                Some(prev) => elapsed.saturating_sub(prev).as_secs_f32().min(1.0 / 30.0),
+                None => 1.0 / 60.0,
+            };
+            sim.step(dt * 0.5, progress);
+            sim.step(dt * 0.5, progress);
+            let p0 = sim.pts[0];
+            let pmid = sim.pts[609 / 2];
+            log::debug!(
+                "cloth frame: p={:.2} dt={:.4} pt0=({:.0},{:.0},{:.1}) pmid=({:.0},{:.0},{:.1})",
+                progress,
+                dt,
+                p0[0],
+                p0[1],
+                p0[3],
+                pmid[0],
+                pmid[1],
+                pmid[3]
+            );
+        }
+        self.last_elapsed = Some(elapsed);
         let uniforms = self.uniforms(elapsed.as_secs_f32(), progress);
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Tornado {
             texture: &self.texture,
             uniforms: Box::new(uniforms),
             style: self.style,
+            cloth: self.cloth.as_ref().map(|c| c.pts.as_slice()).unwrap_or(&[]),
         });
         true
     }
