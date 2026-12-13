@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use polling::{Event, Events, Poller};
 use serde_json::json;
 
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -133,18 +133,19 @@ struct SiloEntry {
 
 /// What to do once the pending capture lands.
 enum AfterCapture {
-    /// Silo the window, storm it, kill it at the end (SUPER+Q).
-    Close { address: String, workspace: String, duration: Duration },
+    /// Storm the window in place, kill it at collapse start (SUPER+Q).
+    /// No silo — the opaque ghost raster covers the live window while
+    /// it plays, so the layout stays put until the storm is nearly done.
+    Close { address: String, duration: Duration },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
 }
 
 /// What to do when the running animation completes.
 enum AnimAfter {
-    /// Kill the siloed window (close flow).
-    Kill { address: String, tex_id: u64 },
     /// Drop the silo record + texture (open flow — the window was
-    /// already moved back near the end).
+    /// already moved back near the end; also the close flow's tex
+    /// cleanup — the kill itself is `pending_kill`).
     Drop { address: String, tex_id: u64 },
 }
 
@@ -188,8 +189,12 @@ struct OverlayState {
     silo: Vec<SiloEntry>,
     /// Chain: capture just finished → silo + storm this window.
     after_capture: Option<AfterCapture>,
-    /// Chain: animation just finished → kill/drop the silo record.
+    /// Chain: animation just finished → drop the silo record + tex.
     after_anim: Option<AnimAfter>,
+    /// Close flow: kill the (still visible, fully consumed) window at
+    /// collapse start — the layout reflow then plays under the fading
+    /// storm instead of re-tiling mid-animation.
+    pending_kill: Option<(Instant, String)>,
     /// Open flow: move the real window back at this moment (the ghost
     /// raster is ~complete by then, so the swap is seamless).
     pending_unhide: Option<(Instant, SiloEntry)>,
@@ -246,6 +251,7 @@ impl OverlayState {
             silo: Vec::new(),
             after_capture: None,
             after_anim: None,
+            pending_kill: None,
             pending_unhide: None,
             chain_started: None,
             layer_closed: false,
@@ -315,7 +321,8 @@ impl OverlayState {
     ) -> Result<(), String> {
         if self.anim.is_some() {
             // A superseded lifecycle chain still completes its tail:
-            // un-hide an open mid-flight, kill/drop per the old flow.
+            // kill/close mid-flight, un-hide an open, drop the record.
+            self.run_pending_kill();
             self.run_pending_unhide();
             self.run_after_anim();
             let old = self.stop_anim();
@@ -344,6 +351,7 @@ impl OverlayState {
     /// tail (kill / unhide / silo cleanup) executes here.
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
+        self.run_pending_kill();
         self.run_pending_unhide();
         if self.gpu.is_some() && let Err(e) = self.render_current_frame() {
             log::error!("restoring idle frame failed: {e}");
@@ -558,8 +566,8 @@ impl OverlayState {
         // the client's `done` comes at the end of the storm instead.
         let chained = self.after_capture.take();
         match chained {
-            Some(AfterCapture::Close { address, workspace, duration }) => {
-                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
+            Some(AfterCapture::Close { address, duration }) => {
+                if let Err(e) = self.execute_close(&pending, address, duration) {
                     log::warn!("close chain failed: {e}");
                 }
             }
@@ -598,19 +606,28 @@ impl OverlayState {
     fn run_after_anim(&mut self) {
         let Some(after) = self.after_anim.take() else { return };
         match after {
-            AnimAfter::Kill { address, tex_id } => {
-                match hypr::close_window(&address) {
-                    Ok(()) => log::info!("lifecycle: killed {address}"),
-                    Err(e) => log::warn!("kill {address} failed: {e}"),
-                }
-                self.textures.remove(&tex_id);
-                self.silo.retain(|s| s.address != address);
-            }
             AnimAfter::Drop { address, tex_id } => {
                 log::info!("lifecycle: dropped {address} from silo");
                 self.textures.remove(&tex_id);
                 self.silo.retain(|s| s.address != address);
             }
+        }
+    }
+
+    /// Close flow: the window has been visually consumed — kill it so
+    /// the layout reflow plays under the collapsing storm.
+    fn run_pending_kill(&mut self) {
+        let due = self
+            .pending_kill
+            .as_ref()
+            .is_some_and(|(when, _)| *when <= Instant::now());
+        if !due {
+            return;
+        }
+        let Some((_, address)) = self.pending_kill.take() else { return };
+        match hypr::close_window(&address) {
+            Ok(()) => log::info!("lifecycle: killed {address}"),
+            Err(e) => log::warn!("kill {address} failed: {e}"),
         }
     }
 
@@ -629,19 +646,19 @@ impl OverlayState {
         }
     }
 
-    /// SUPER+Q: storm over the just-captured window, kill at the end.
-    /// Called from finish_capture with the pending capture taken out.
-    /// The client is answered here on any rejection.
+    /// SUPER+Q: storm over the just-captured window, kill it as the
+    /// collapse begins. Called from finish_capture with the pending
+    /// capture taken out. The client is answered here on any rejection.
     ///
-    /// Ordering matters: the ghost's FIRST frame is presented BEFORE the
-    /// window is teleported away. At p≈0 that frame is a pixel-identical
-    /// copy of the window (form=0 → no funnel yet), so the vanish is
-    /// invisible — no desktop blink.
+    /// Ordering matters: the ghost's FIRST frame is presented BEFORE
+    /// anything else happens. At p≈0 that frame is a pixel-identical
+    /// copy of the window (form=0 → no funnel yet), so from then on the
+    /// live window is only ever seen through the storm. No silo move —
+    /// the layout stays put until the kill at collapse start.
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
         address: String,
-        workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
@@ -662,35 +679,18 @@ impl OverlayState {
         let buffer = self.buffer_size();
         let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
             TornadoParams::default(), duration);
-        // 1. Ghost frame on the overlay (begin_anim answers the client
-        //    itself on failure; the window is untouched so a reject is
-        //    clean).
+        // begin_anim answers the client itself on failure; the window is
+        // untouched on that path — a clean reject.
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        // 2. Now make the real window vanish under the identical ghost.
-        if let Some(t0) = self.chain_started {
-            log::info!("close chain: ghost presented {} ms in, hiding window", t0.elapsed().as_millis());
-        }
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
-            log::warn!("close: {e}; cancelling storm");
-            self.after_anim = None;
-            let notify = self.stop_anim();
-            if let Some(s) = notify {
-                api::respond(&s, &api::err_response(&e));
-            }
-            return Err(e);
-        }
-        self.silo.push(SiloEntry {
-            address: address.clone(),
-            workspace,
-            rect: pending.rect,
-            tex_id: pending.tex_id,
-            when: Instant::now(),
-        });
-        self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+        // Kill as the collapse begins: the raster has consumed the
+        // window bottom-up by then, so the window's disappearance and
+        // the resulting reflow play under the fading storm.
+        let kill_at = self.anim_start + duration.mul_f32(0.86);
+        self.pending_kill = Some((kill_at, address.clone()));
+        self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
         Ok(())
     }
 
@@ -852,6 +852,10 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         .map_err(|_| "zwlr_layer_shell_v1 unavailable (not a wlroots-style compositor?)".to_string())?;
 
     let surface = compositor.create_surface(&qh);
+    // The overlay is pure visuals: empty input region so it never
+    // intercepts clicks or focus, even while a storm is mid-flight.
+    let no_input = Region::new(&compositor).map_err(|e| format!("region: {e}"))?;
+    surface.set_input_region(Some(no_input.wl_region()));
     // Sys wayland backend: raw wl_display pointer for the wgpu surface.
     let display_ptr = conn.backend().display_ptr() as *mut std::ffi::c_void;
     let mut state = OverlayState::new(&globals, &qh, surface.clone(), display_ptr);
@@ -996,6 +1000,10 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         // Open flow: ghost complete — bring the real window back.
         state.run_pending_unhide();
 
+        // Close flow: window consumed — kill at collapse start so the
+        // reflow plays under the fading storm.
+        state.run_pending_kill();
+
         // Animation finished? (Its lifecycle tail runs in stop_anim.)
         if state
             .anim_deadline()
@@ -1029,6 +1037,7 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     if state.pending.is_some() {
         state.fail_capture("daemon session ended");
     }
+    state.run_pending_kill();
     Ok(exit)
 }
 
@@ -1176,7 +1185,6 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
-                        workspace: win.workspace,
                         duration,
                     });
                 }
