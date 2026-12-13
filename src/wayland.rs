@@ -133,16 +133,19 @@ struct SiloEntry {
 
 /// What to do once the pending capture lands.
 enum AfterCapture {
-    /// Storm the window in place, kill it at collapse start (SUPER+Q).
-    /// No silo — the opaque ghost raster covers the live window while
-    /// it plays, so the layout stays put until the storm is nearly done.
-    Close { address: String, duration: Duration },
+    /// Storm at screen center: the window hides into the silo and
+    /// deconstructs into fragments sucked into the funnel; killed at the
+    /// end. (SUPER+Q.)
+    Close { address: String, workspace: String, duration: Duration },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
 }
 
 /// What to do when the running animation completes.
 enum AnimAfter {
+    /// Kill the siloed window (close flow — the window is already
+    /// hidden, so the kill is invisible).
+    Kill { address: String, tex_id: u64 },
     /// Drop the silo record + texture (open flow — the window was
     /// already moved back near the end; also the close flow's tex
     /// cleanup — the kill itself is `pending_kill`).
@@ -566,8 +569,8 @@ impl OverlayState {
         // the client's `done` comes at the end of the storm instead.
         let chained = self.after_capture.take();
         match chained {
-            Some(AfterCapture::Close { address, duration }) => {
-                if let Err(e) = self.execute_close(&pending, address, duration) {
+            Some(AfterCapture::Close { address, workspace, duration }) => {
+                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
                     log::warn!("close chain failed: {e}");
                 }
             }
@@ -606,6 +609,14 @@ impl OverlayState {
     fn run_after_anim(&mut self) {
         let Some(after) = self.after_anim.take() else { return };
         match after {
+            AnimAfter::Kill { address, tex_id } => {
+                match hypr::close_window(&address) {
+                    Ok(()) => log::info!("lifecycle: killed {address}"),
+                    Err(e) => log::warn!("kill {address} failed: {e}"),
+                }
+                self.textures.remove(&tex_id);
+                self.silo.retain(|s| s.address != address);
+            }
             AnimAfter::Drop { address, tex_id } => {
                 log::info!("lifecycle: dropped {address} from silo");
                 self.textures.remove(&tex_id);
@@ -633,7 +644,8 @@ impl OverlayState {
 
     /// Open flow: the ghost raster is complete — swap the real window
     /// back in underneath.
-    fn run_pending_unhide(&mut self) {        let due = self
+    fn run_pending_unhide(&mut self) {
+        let due = self
             .pending_unhide
             .as_ref()
             .is_some_and(|(when, _)| *when <= Instant::now());
@@ -646,19 +658,20 @@ impl OverlayState {
         }
     }
 
-    /// SUPER+Q: storm over the just-captured window, kill it as the
-    /// collapse begins. Called from finish_capture with the pending
-    /// capture taken out. The client is answered here on any rejection.
+    /// SUPER+Q: the storm materializes at screen center and the window
+    /// shatters into fragments that spiral into it. Called from
+    /// finish_capture with the pending capture taken out. The client is
+    /// answered here on any rejection.
     ///
-    /// Ordering matters: the ghost's FIRST frame is presented BEFORE
-    /// anything else happens. At p≈0 that frame is a pixel-identical
-    /// copy of the window (form=0 → no funnel yet), so from then on the
-    /// live window is only ever seen through the storm. No silo move —
-    /// the layout stays put until the kill at collapse start.
+    /// Order: hide the window first (the departing pieces reveal the
+    /// desktop behind them, so the real window must already be gone),
+    /// then play the centered deconstruct storm, then kill the siloed
+    /// window at the end (invisible — it never came back).
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
         address: String,
+        workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
@@ -669,6 +682,18 @@ impl OverlayState {
                 return Err(e.into());
             }
         };
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            api::respond(&pending.notify, &api::err_response(&e));
+            return Err(e);
+        }
+        self.silo.push(SiloEntry {
+            address: address.clone(),
+            workspace: workspace.clone(),
+            rect: pending.rect,
+            tex_id: pending.tex_id,
+            when: Instant::now(),
+        });
         let scale = self.scale as f32;
         let rect_px = [
             pending.rect.x as f32 * scale,
@@ -677,21 +702,20 @@ impl OverlayState {
             pending.rect.h as f32 * scale,
         ];
         let buffer = self.buffer_size();
-        let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
-            TornadoParams::default(), duration);
-        // begin_anim answers the client itself on failure; the window is
-        // untouched on that path — a clean reject.
+        let anim = TornadoAnim::centered_deconstruct(texture, rect_px,
+            [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
-            Ok(()) => {}
-            Err(e) => return Err(e),
+            Ok(()) => {
+                self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+                Ok(())
+            }
+            Err(e) => {
+                // Storm never showed — give the window back.
+                self.silo.pop();
+                let _ = hypr::move_window(&address, &workspace);
+                Err(e)
+            }
         }
-        // Kill as the collapse begins: the raster has consumed the
-        // window bottom-up by then, so the window's disappearance and
-        // the resulting reflow play under the fading storm.
-        let kill_at = self.anim_start + duration.mul_f32(0.86);
-        self.pending_kill = Some((kill_at, address.clone()));
-        self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
-        Ok(())
     }
 
     /// Storm-minimize: like close but the window survives in the silo.
@@ -1185,6 +1209,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
+                        workspace: win.workspace,
                         duration,
                     });
                 }

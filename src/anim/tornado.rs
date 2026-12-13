@@ -56,6 +56,13 @@ pub struct TornadoAnim {
     /// storm is born at the drain, grows up, and the window
     /// materializes as the feed phase unwinds.
     reverse: bool,
+    /// Screen-center storm (close): mouth up top-center, drain at
+    /// bottom-center — the window gets sucked INTO the tornado instead
+    /// of the storm hugging the window.
+    centered: bool,
+    /// The window shatters into fragments that fly into the funnel
+    /// (no flat window quad).
+    deconstruct: bool,
 }
 
 impl TornadoAnim {
@@ -66,7 +73,37 @@ impl TornadoAnim {
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self { texture, rect, buffer, params, duration, reverse: false }
+        Self {
+            texture,
+            rect,
+            buffer,
+            params,
+            duration,
+            reverse: false,
+            centered: false,
+            deconstruct: false,
+        }
+    }
+
+    /// Close style: storm at screen center, window deconstructs into
+    /// pieces and is sucked in.
+    pub fn centered_deconstruct(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self {
+            texture,
+            rect,
+            buffer,
+            params,
+            duration,
+            reverse: false,
+            centered: true,
+            deconstruct: true,
+        }
     }
 
     pub fn reversed(
@@ -76,21 +113,38 @@ impl TornadoAnim {
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self { texture, rect, buffer, params, duration, reverse: true }
+        Self {
+            texture,
+            rect,
+            buffer,
+            params,
+            duration,
+            reverse: true,
+            centered: false,
+            deconstruct: false,
+        }
     }
 
-    /// Genie geometry, but window-local (the storm hugs the window):
-    /// column axis at the window's center-x, mouth flaring just above
-    /// the window top, drain at the window's bottom edge.
+    /// Storm geometry. Window-local by default; `centered` puts the
+    /// storm on the screen center (close style) so the window gets
+    /// sucked INTO the tornado.
     fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
-        let _ = w;
-        let axis_x = self.rect[0] + self.rect[2] * 0.5;
-        let r_mouth = (self.rect[2] * 0.55).max(140.0) * self.params.width;
-        let drain_y = (self.rect[1] + self.rect[3] - self.params.tip_depth).min(h - 6.0);
-        // Mouth flares above the window; keep a minimum funnel height.
-        let cap = (drain_y - 120.0).max(4.0);
-        let mouth_y = (self.rect[1] - r_mouth * 0.35).clamp(4.0, cap);
+        let (axis_x, mouth_y, drain_y, r_mouth) = if self.centered {
+            (
+                w * 0.5,
+                h * 0.10,
+                h * 0.94 - self.params.tip_depth,
+                (w * 0.26).max(320.0) * self.params.width,
+            )
+        } else {
+            let axis_x = self.rect[0] + self.rect[2] * 0.5;
+            let r_mouth = (self.rect[2] * 0.55).max(140.0) * self.params.width;
+            let drain_y = (self.rect[1] + self.rect[3] - self.params.tip_depth).min(h - 6.0);
+            let cap = (drain_y - 120.0).max(4.0);
+            let mouth_y = (self.rect[1] - r_mouth * 0.35).clamp(4.0, cap);
+            (axis_x, mouth_y, drain_y, r_mouth)
+        };
         StormUniforms {
             rect: self.rect,
             out_time: [w, h, time_s, progress],
@@ -120,7 +174,11 @@ impl Animation for TornadoAnim {
         let progress = if self.reverse { 1.0 - raw } else { raw };
         let uniforms = self.uniforms(elapsed.as_secs_f32(), progress);
         ops.push(DrawOp::Clear([0.0; 4]));
-        ops.push(DrawOp::Tornado { texture: &self.texture, uniforms: Box::new(uniforms) });
+        ops.push(DrawOp::Tornado {
+            texture: &self.texture,
+            uniforms: Box::new(uniforms),
+            deconstruct: self.deconstruct,
+        });
         true
     }
 

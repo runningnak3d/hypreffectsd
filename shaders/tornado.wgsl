@@ -151,26 +151,77 @@ fn vs(
         return out;
     }
 
-    // drain debris billboard (kind 3): orbit in 3D, screen-space expand
-    let phase = aux.x;
-    let frac = aux.y;
-    let ang = phase + t * (1.8 + frac * 1.6);
-    // Orbit scaled to the funnel, so the cloud hugs small storms too.
-    let rm = max(st.geom.z, 90.0);
-    let rr = rm * (0.10 + frac * 0.42) * form * (1.0 - 0.65 * collapse);
-    let cy = st.geom.w - rm * 0.03 - frac * rm * 0.14
-           + sin(t * 2.2 + phase * 7.0) * rm * 0.03;
-    let center = vec3<f32>(
-        axis_x(0.0, t, st.params.y, form) + cos(ang) * rr,
-        cy,
-        sin(ang) * rr * 0.55,
-    );
-    let persp = CAM_D / (CAM_D - center.z);
-    let size = clamp(rm * 0.035, 3.0, 12.0) * (0.5 + frac * 0.9) * persp;
-    out.pos = to_clip(center);
-    out.pos.x += uv.x * size / (st.out_time.x * 0.5);
-    out.pos.y -= uv.y * size / (st.out_time.y * 0.5);
+    if (kind < 3.5) {
+        // drain debris billboard (kind 3): orbit in 3D, screen-space expand
+        let phase = aux.x;
+        let frac = aux.y;
+        let ang = phase + t * (1.8 + frac * 1.6);
+        // Orbit scaled to the funnel, so the cloud hugs small storms too.
+        let rm = max(st.geom.z, 90.0);
+        let rr = rm * (0.10 + frac * 0.42) * form * (1.0 - 0.65 * collapse);
+        let cy = st.geom.w - rm * 0.03 - frac * rm * 0.14
+               + sin(t * 2.2 + phase * 7.0) * rm * 0.03;
+        let center = vec3<f32>(
+            axis_x(0.0, t, st.params.y, form) + cos(ang) * rr,
+            cy,
+            sin(ang) * rr * 0.55,
+        );
+        let persp = CAM_D / (CAM_D - center.z);
+        let size = clamp(rm * 0.035, 3.0, 12.0) * (0.5 + frac * 0.9) * persp;
+        out.pos = to_clip(center);
+        out.pos.x += uv.x * size / (st.out_time.x * 0.5);
+        out.pos.y -= uv.y * size / (st.out_time.y * 0.5);
+        out.uv = uv;
+        return out;
+    }
+
+    // kind 4: deconstruct pieces — the window shatters into fragments
+    // that spiral into the funnel. Each vertex: uv = its texture patch
+    // corner, h = departure delay, theta = impact angle, aux.x = seed.
+    let d = h;
+    let start = 0.10 + d * 0.45;
+    let span = 0.22;
+    let s = sstep(start, start + span, p);
+    let rect = st.rect;
+
+    // In-place position and piece-center offset (for tumbling).
+    let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
+    let pc = (floor(uv * vec2<f32>(14.0, 10.0)) + vec2<f32>(0.5)) / vec2<f32>(14.0, 10.0);
+    let off = vec2<f32>((uv.x - pc.x) * rect.z, (uv.y - pc.y) * rect.w);
+
+    // Cylindrical start around the storm axis.
+    let dx0 = base.x - st.geom.x;
+    let theta0 = select(0.0, 3.14159265, dx0 < 0.0);
+    let r0 = abs(dx0);
+    let y0 = base.y;
+
+    // Impact point on the funnel surface.
+    let h_e = mix(0.30, 0.72, aux.x);
+    let th_e = theta;
+    let r_e = funnel_radius(h_e, st.geom.z, 1.0, 0.0) * 1.02;
+    let y_e = mix(st.geom.w, st.geom.y, h_e);
+
+    // Spiral converge: radius eases in, angle sweeps, height drops late
+    // (the piece gets sucked down the throat).
+    let se = s * s;
+    let ang = mix(theta0, th_e, s) + s * (2.0 + aux.x * 3.0) + t * 0.7 * s;
+    let rr = mix(r0, r_e, s);
+    let yy = mix(y0, y_e, se);
+
+    let axc = axis_x(h_e, t, st.params.y, form);
+    let center = vec3<f32>(axc + rr * cos(ang), yy, rr * sin(ang));
+
+    // Tumble the fragment around its center while flying; shrink a
+    // little as it's absorbed.
+    let tumble = aux.x * 6.2831853 + s * (9.0 + aux.x * 14.0);
+    let cs = cos(tumble);
+    let sn = sin(tumble);
+    let off_r = vec2<f32>(off.x * cs - off.y * sn, off.x * sn + off.y * cs)
+              * (1.0 - 0.4 * s);
+
+    out.pos = to_clip(center + vec3<f32>(off_r.x, off_r.y, 0.0));
     out.uv = uv;
+    out.h = s; // fragment fades on absorption
     return out;
 }
 
@@ -245,12 +296,24 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(col * a, a);
     }
 
-    // drain debris sprite
-    let d = length(in.uv);
-    let swirl = fbm(vec2<f32>(in.aux.y * 12.0, t * 1.5));
-    let a = sstep(1.0, 0.2, d) * (0.3 + 0.55 * swirl)
-          * st.params.z * form;
-    let col = mix(STORM_LIGHT, STORM_DARK, 0.55)
-            * (1.0 + st.params2.w * 0.6 * (0.5 + 0.5 * swirl));
-    return vec4<f32>(col * a, a);
+    if (kind < 3.5) {
+        // drain debris sprite
+        let d = length(in.uv);
+        let swirl = fbm(vec2<f32>(in.aux.y * 12.0, t * 1.5));
+        let a = sstep(1.0, 0.2, d) * (0.3 + 0.55 * swirl)
+              * st.params.z * form;
+        let col = mix(STORM_LIGHT, STORM_DARK, 0.55)
+                * (1.0 + st.params2.w * 0.6 * (0.5 + 0.5 * swirl));
+        return vec4<f32>(col * a, a);
+    }
+
+    // kind 4: deconstruct piece — its texture patch, tumbling, fading
+    // as the funnel absorbs it.
+    let s = in.h;
+    let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
+    let shade = 1.0 - 0.35 * s * st.params.y; // darkens slightly on approach
+    let fade = 1.0 - sstep(0.85, 1.0, s);
+    let flicker = 0.92 + 0.08 * fbm(vec2<f32>(in.uv.y * 8.0 + in.aux.x * 5.0, t * 4.0));
+    let a = clamp(smp.a * fade * flicker, 0.0, 1.0);
+    return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
 }
