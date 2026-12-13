@@ -1,13 +1,21 @@
-// tornado — the 3D storm (M2).
+// tornado — the 3D storm (M2+).
 //
 // A screen-aligned perspective camera (D px out of the screen; z=0
-// projects 1:1 onto overlay pixels, so the storm stays anchored to the
-// window rect). Geometry is parametric: the vertex shader rebuilds the
-// funnel from genie's math every frame — S-snake axis, concave taper
-// (h^0.62), live turbulence, form/collapse lifecycle. Fragments shade
-// genie-style: rotating striations, FBM billows, backlit wisps, the
-// window's own colors streaming down the column, drain debris + rim
-// glow. Everything outputs premultiplied.
+// projects 1:1 onto overlay pixels, so the storm stays anchored to
+// screen coordinates). Geometry is parametric: the vertex shader
+// rebuilds the funnel from genie's math every frame — S-snake axis,
+// concave taper (h^0.62), live turbulence, form/collapse lifecycle.
+//
+// Window-replacement styles (drawn from the shared storm mesh):
+//   kind 0  flat window quad (stash/open genie shrink)
+//   kind 1  funnel tube
+//   kind 2  helical window-content streamers
+//   kind 3  drain debris billboards
+//   kind 4  deconstruct pieces (shatter grid, spiral into the funnel)
+//   kind 5  genie cloth — CPU-simulated sheet streamed in cloth_pts;
+//           the captured window is fabric sucked into the portal
+//
+// Everything outputs premultiplied alpha.
 
 struct Storm {
     rect: vec4<f32>,     // window rect x,y,w,h (buffer px)
@@ -20,6 +28,8 @@ struct Storm {
 @group(0) @binding(0) var<uniform> st: Storm;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+// CPU cloth sim positions: [x, y, z, absorb] per grid point (29x21).
+@group(0) @binding(3) var<storage, read> cloth_pts: array<vec4<f32>>;
 
 const CAM_D: f32 = 2200.0;
 const STORM_DARK = vec3<f32>(0.07, 0.08, 0.115);
@@ -44,7 +54,7 @@ fn fbm(p: vec2<f32>) -> f32 {
 }
 
 // smoothstep that tolerates reversed edges (genie used GLSL's de-facto
-// inverted behavior; WGSL leaves sstep(low>high) indeterminate)
+// inverted behavior; WGSL leaves smoothstep(low>high) indeterminate)
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / (b - a), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
@@ -63,7 +73,7 @@ fn funnel_radius(h: f32, r_mouth: f32, form: f32, collapse: f32) -> f32 {
     let r = mix(7.0, r_mouth, pow(clamp(h, 0.0, 1.0), 0.62));
     return r * form * (1.0 - 0.85 * collapse);
 }
-// the portal swells as it feeds (the video's magnification beat)
+// the portal swells as it feeds (the reference video's magnification)
 fn mouth_r(p: f32) -> f32 {
     return st.geom.z * (1.0 + 0.45 * sstep(0.12, 0.92, p));
 }
@@ -71,7 +81,6 @@ fn axis_x(h: f32, t: f32, turb: f32, form: f32) -> f32 {
     return st.geom.x + snake(h, t, turb, form);
 }
 fn axis_y(h: f32, collapse: f32) -> f32 {
-    // collapse drags the mouth down into the drain
     return mix(st.geom.w, st.geom.y, h) + collapse * h * h * 80.0;
 }
 
@@ -156,11 +165,12 @@ fn vs(
     }
 
     if (kind < 3.5) {
-        // drain debris billboard (kind 3): orbit in 3D, screen-space expand
+        // drain debris billboard (kind 3): orbit in 3D, screen-space
+        // expand — orbit scaled to the funnel so the cloud hugs small
+        // storms too.
         let phase = aux.x;
         let frac = aux.y;
         let ang = phase + t * (1.8 + frac * 1.6);
-        // Orbit scaled to the funnel, so the cloud hugs small storms too.
         let rm = max(mouth_r(p), 90.0);
         let rr = rm * (0.10 + frac * 0.42) * form * (1.0 - 0.65 * collapse);
         let cy = st.geom.w - rm * 0.03 - frac * rm * 0.14
@@ -181,6 +191,8 @@ fn vs(
 
     if (kind < 4.5) {
         // kind 4: deconstruct pieces — fragments spiral into the funnel.
+        // Each vertex: uv = texture patch corner, h = departure delay
+        // (bottom rows first), theta = impact angle, aux.x = seed.
         let d = h;
         let start = 0.10 + d * 0.45;
         let s = sstep(start, start + 0.22, p);
@@ -211,32 +223,18 @@ fn vs(
         return out;
     }
 
-    // kind 5: genie — the window liquefies into the drain portal.
-    // Each row (gy: 0 top, 1 bottom-nearest-the-drain) bends toward the
-    // drain point with staggered timing — BOTTOM rows first, the window
-    // pours into the portal — with neck narrowing and the classic
-    // rippling stream.
-    let gy = uv.y;
-    let sweep = sstep(0.12, 0.92, p);
-    let pull = sstep(0.0, 1.0, sweep * (1.0 + 0.45) + gy * 0.45 - 0.45);
-    let rect = st.rect;
-    let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
-    let drain = vec2<f32>(st.geom.x, st.geom.w + 12.0); // a touch inside the portal mouth
-    // neck narrowing: the window pinches into the stream as it pulls
-    let px = mix(base.x, drain.x + (base.x - drain.x) * (1.0 - 0.88 * pull), pull);
-    // the bend accelerates into the throat
-    let py = mix(base.y, drain.y, pull * pull);
-    // the rippling stream edges
-    let ripple = sin(gy * 36.0 - sweep * 24.0 + uv.x * 5.0)
-               * 14.0 * pull * (1.0 - pull) * 4.0;
-    // gentle dive toward the viewer as it enters the portal
-    let world = vec3<f32>(px + ripple, py, pull * 60.0);
-    out.pos = to_clip(world);
+    // kind 5: genie cloth — the CPU sim streams the deformed sheet in
+    // cloth_pts (one point per grid corner). out.h carries the point's
+    // absorb factor for the fragment fade.
+    let col = u32(round(uv.x * 28.0));
+    let row = u32(round(uv.y * 20.0));
+    let gi = row * 29u + col;
+    let cp = cloth_pts[gi];
+    out.pos = to_clip(vec3<f32>(cp.xy, 0.0));
     out.uv = uv;
-    out.h = pull;
+    out.h = cp.w;
     return out;
 }
-
 
 @fragment
 fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
@@ -296,11 +294,11 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     if (kind < 2.5) {
         // streamer strip: window pixels flowing down, thinning as they fall
         let suv = vec2<f32>(
-            clamp(0.12 + 0.76 * in.aux.y * 0.5, 0.02, 0.98),
+            clamp(0.12 + 0.76 * in.aux.x * 0.5, 0.02, 0.98),
             clamp(1.0 - in.uv.x - t * 0.05, 0.02, 0.98));
         let s = textureSampleLevel(tex, samp, suv, 0.0);
         let flicker = 0.6 + 0.4 * fbm(vec2<f32>(in.uv.x * 6.0 - t * 3.0,
-                                                 in.aux.x * 9.0));
+                                                in.aux.x * 9.0));
         let width_edge = 1.0 - in.uv.y * in.uv.y;
         let a = clamp(s.a * st.params.w * form
                       * (1.0 - in.uv.x * 0.55) * flicker * width_edge, 0.0, 1.0)
@@ -332,13 +330,12 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
     }
 
-    // kind 5: genie stream — the window's own pixels, stretched and
-    // rippling into the portal, fading at the very point of absorption.
-    let pull = in.h;
+    // kind 5: genie cloth — the sheet, fading at the point of
+    // absorption into the throat.
+    let absorb = in.h;
     let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
-    let fade = 1.0 - sstep(0.965, 1.0, pull);
-    let shade = 1.0 - 0.3 * pull;
-    let shimmer = 0.9 + 0.1 * fbm(vec2<f32>(in.uv.x * 7.0, in.uv.y * 10.0 - t * 6.0));
-    let a = clamp(smp.a * fade * shimmer, 0.0, 1.0);
+    let fade = 1.0 - sstep(0.55, 1.0, absorb);
+    let shade = 1.0 - 0.3 * absorb;
+    let a = clamp(smp.a * fade, 0.0, 1.0);
     return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
 }

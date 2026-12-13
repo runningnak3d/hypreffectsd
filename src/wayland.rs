@@ -675,7 +675,7 @@ impl OverlayState {
             pending.rect.h as f32 * scale,
         ];
         let buffer = self.buffer_size();
-        let anim = TornadoAnim::genie(texture, rect_px,
+        let anim = TornadoAnim::cloth(texture, rect_px,
             [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
             Ok(()) => {

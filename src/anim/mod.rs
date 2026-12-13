@@ -9,6 +9,7 @@
 //! a captured window texture drawn back at its rect — the M1 test
 //! "flash the captured image back on the overlay".
 
+pub mod cloth;
 pub mod flash;
 pub mod ghost;
 pub mod tornado;
