@@ -171,7 +171,8 @@ systemctl --user enable --now stormd
 
 `Restart=on-failure` + the in-daemon reconnect loop = survives hyprland
 restarts. Remove the unit's `ExecStart` path assumptions if you move
-the binary.
+the binary. Logs: `journalctl --user -u stormd -f`. (Installed and
+enabled on this machine as of M3.)
 
 ## Known M3 limitations
 
