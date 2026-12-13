@@ -213,11 +213,12 @@ fn vs(
 
     // kind 5: genie — the window liquefies into the drain portal.
     // Each row (gy: 0 top, 1 bottom-nearest-the-drain) bends toward the
-    // drain point with staggered timing, neck narrowing, and the
-    // classic rippling stream.
+    // drain point with staggered timing — BOTTOM rows first, the window
+    // pours into the portal — with neck narrowing and the classic
+    // rippling stream.
     let gy = uv.y;
     let sweep = sstep(0.12, 0.92, p);
-    let pull = sstep(0.0, 1.0, sweep * (1.0 + 0.45) - gy * 0.45);
+    let pull = sstep(0.0, 1.0, sweep * (1.0 + 0.45) + gy * 0.45 - 0.45);
     let rect = st.rect;
     let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
     let drain = vec2<f32>(st.geom.x, st.geom.w + 12.0); // a touch inside the portal mouth

@@ -133,19 +133,15 @@ struct SiloEntry {
 
 /// What to do once the pending capture lands.
 enum AfterCapture {
-    /// Storm at screen center: the window hides into the silo and
-    /// deconstructs into fragments sucked into the funnel; killed at the
-    /// end. (SUPER+Q.)
-    Close { address: String, workspace: String, duration: Duration },
+    /// Storm at screen center: the window liquefies into the bottom
+    /// portal and is killed at the end. (SUPER+Q.)
+    Close { address: String, duration: Duration },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
 }
 
 /// What to do when the running animation completes.
 enum AnimAfter {
-    /// Kill the siloed window (close flow — the window is already
-    /// hidden, so the kill is invisible).
-    Kill { address: String, tex_id: u64 },
     /// Drop the silo record + texture (open flow — the window was
     /// already moved back near the end; also the close flow's tex
     /// cleanup — the kill itself is `pending_kill`).
@@ -569,8 +565,8 @@ impl OverlayState {
         // the client's `done` comes at the end of the storm instead.
         let chained = self.after_capture.take();
         match chained {
-            Some(AfterCapture::Close { address, workspace, duration }) => {
-                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
+            Some(AfterCapture::Close { address, duration }) => {
+                if let Err(e) = self.execute_close(&pending, address, duration) {
                     log::warn!("close chain failed: {e}");
                 }
             }
@@ -608,21 +604,10 @@ impl OverlayState {
     /// Execute the action queued for the moment an animation ends.
     fn run_after_anim(&mut self) {
         let Some(after) = self.after_anim.take() else { return };
-        match after {
-            AnimAfter::Kill { address, tex_id } => {
-                match hypr::close_window(&address) {
-                    Ok(()) => log::info!("lifecycle: killed {address}"),
-                    Err(e) => log::warn!("kill {address} failed: {e}"),
-                }
-                self.textures.remove(&tex_id);
-                self.silo.retain(|s| s.address != address);
-            }
-            AnimAfter::Drop { address, tex_id } => {
-                log::info!("lifecycle: dropped {address} from silo");
-                self.textures.remove(&tex_id);
-                self.silo.retain(|s| s.address != address);
-            }
-        }
+        let AnimAfter::Drop { address, tex_id } = after;
+        log::info!("lifecycle: dropped {address} from silo");
+        self.textures.remove(&tex_id);
+        self.silo.retain(|s| s.address != address);
     }
 
     /// Close flow: the window has been visually consumed — kill it so
@@ -658,20 +643,20 @@ impl OverlayState {
         }
     }
 
-    /// SUPER+Q: the storm materializes at screen center and the window
-    /// shatters into fragments that spiral into it. Called from
-    /// finish_capture with the pending capture taken out. The client is
-    /// answered here on any rejection.
+    /// SUPER+Q: the storm materializes as a drain portal at the bottom
+    /// of the screen and the window liquefies into it — macOS genie,
+    /// tornado edition. Called from finish_capture with the pending
+    /// capture taken out. The client is answered here on any rejection.
     ///
-    /// Order: hide the window first (the departing pieces reveal the
-    /// desktop behind them, so the real window must already be gone),
-    /// then play the centered deconstruct storm, then kill the siloed
-    /// window at the end (invisible — it never came back).
+    /// The window is NOT hidden during the morph: the deforming raster
+    /// plays over the live window (macOS genie keeps the window visible
+    /// too). The kill lands at the anim's end — the window disappears
+    /// exactly as the last of it drains, and the layout reflow plays on
+    /// the clean desktop.
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
         address: String,
-        workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
@@ -682,18 +667,6 @@ impl OverlayState {
                 return Err(e.into());
             }
         };
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
-            api::respond(&pending.notify, &api::err_response(&e));
-            return Err(e);
-        }
-        self.silo.push(SiloEntry {
-            address: address.clone(),
-            workspace: workspace.clone(),
-            rect: pending.rect,
-            tex_id: pending.tex_id,
-            when: Instant::now(),
-        });
         let scale = self.scale as f32;
         let rect_px = [
             pending.rect.x as f32 * scale,
@@ -706,15 +679,13 @@ impl OverlayState {
             [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
             Ok(()) => {
-                self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+                // Kill exactly as the genie finishes; tex cleanup follows.
+                let kill_at = self.anim_start + duration;
+                self.pending_kill = Some((kill_at, address.clone()));
+                self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
                 Ok(())
             }
-            Err(e) => {
-                // Storm never showed — give the window back.
-                self.silo.pop();
-                let _ = hypr::move_window(&address, &workspace);
-                Err(e)
-            }
+            Err(e) => Err(e), // window untouched — clean reject
         }
     }
 
@@ -1209,7 +1180,6 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
-                        workspace: win.workspace,
                         duration,
                     });
                 }

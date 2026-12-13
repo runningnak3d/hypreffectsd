@@ -144,7 +144,9 @@ pub enum Request {
     /// hidden silo, play the tornado over the ghost, kill it at the end.
     /// This is the SUPER+Q flow.
     Close {
-        #[serde(default = "default_duration_ms")]
+        /// The genie morph needs room to read — the keybind default is
+        /// longer than flash/stash.
+        #[serde(default = "default_close_duration_ms")]
         duration_ms: u64,
     },
     /// Storm-stash: like close but the window survives, hidden in the
@@ -171,6 +173,11 @@ pub enum Request {
 
 fn default_duration_ms() -> u64 {
     DEFAULT_DURATION_MS
+}
+
+/// The genie close travels across the screen — it needs ~1.1s to read.
+fn default_close_duration_ms() -> u64 {
+    1100
 }
 
 #[derive(Debug, Deserialize)]
