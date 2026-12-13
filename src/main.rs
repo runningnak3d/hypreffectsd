@@ -19,11 +19,15 @@ use std::process::ExitCode;
 use serde_json::json;
 
 const HELP: &str = "\
-stormd {version} — animation overlay daemon (M0)
+stormd {version} — animation overlay daemon
 
 USAGE:
   stormd [daemon]              run the daemon (foreground)
   stormd flash <color> [ms]    flash the overlay; waits for completion
+  stormd capture [x y w h]     capture the focused window (or a rect) to
+                               a texture; prints the tex id
+  stormd ghost <tex> [ms]      draw a capture back at its rect; waits
+  stormd release <tex>         free a captured texture
   stormd status                daemon state
   stormd stop                  cancel the running animation
   stormd shutdown              stop the daemon
@@ -64,6 +68,50 @@ fn main() -> ExitCode {
             eprintln!("usage: stormd flash <color> [duration_ms]");
             ExitCode::FAILURE
         }
+        Some("capture") => {
+            let mut req = json!({"cmd": "capture"});
+            if args.len() == 5 {
+                let nums: Result<Vec<i64>, _> = args[1..5].iter().map(|s| s.parse::<i64>()).collect();
+                match nums {
+                    Ok(n) if n[2] > 0 && n[3] > 0 => {
+                        req["rect"] = json!({"x": n[0], "y": n[1], "w": n[2], "h": n[3]});
+                    }
+                    _ => {
+                        eprintln!("usage: stormd capture [x y w h]");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if args.len() != 1 {
+                eprintln!("usage: stormd capture [x y w h]");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("ghost") if args.len() >= 2 => {
+            let tex = match args[1].parse::<u64>() {
+                Ok(t) => t,
+                Err(_) => {
+                    eprintln!("usage: stormd ghost <tex> [ms]");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut req = json!({"cmd": "play", "anim": "ghost", "tex": tex});
+            if let Some(ms) = args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("ghost") => {
+            eprintln!("usage: stormd ghost <tex> [ms]");
+            ExitCode::FAILURE
+        }
+        Some("release") if args.len() == 2 => match args[1].parse::<u64>() {
+            Ok(t) => ExitCode::from(api::run_client(&json!({"cmd": "release", "tex": t})) as u8),
+            Err(_) => {
+                eprintln!("usage: stormd release <tex>");
+                ExitCode::FAILURE
+            }
+        },
         Some("status") => ExitCode::from(api::run_client(&json!({"cmd": "status"})) as u8),
         Some("stop") => ExitCode::from(api::run_client(&json!({"cmd": "stop"})) as u8),
         Some("shutdown") => ExitCode::from(api::run_client(&json!({"cmd": "shutdown"})) as u8),

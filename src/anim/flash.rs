@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use crate::gpu::DrawOp;
+
 use super::Animation;
 
 pub struct FlashAnim {
@@ -17,8 +19,13 @@ impl FlashAnim {
 }
 
 impl Animation for FlashAnim {
-    fn frame(&mut self, elapsed: Duration) -> Option<[f32; 4]> {
-        (elapsed < self.duration).then_some(self.color)
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, elapsed: Duration) -> bool {
+        if elapsed < self.duration {
+            ops.push(DrawOp::Clear(self.color));
+            true
+        } else {
+            false
+        }
     }
 
     fn duration(&self) -> Duration {

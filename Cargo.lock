@@ -1128,10 +1128,12 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stormd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "env_logger",
  "log",
+ "memmap2",
  "polling",
  "pollster",
  "raw-window-handle",
@@ -1139,6 +1141,7 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "wayland-client",
+ "wayland-protocols-wlr",
  "wgpu",
 ]
 

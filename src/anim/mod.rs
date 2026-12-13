@@ -5,25 +5,24 @@
 //!         N frames; tornado is module #1 — M2)
 //! ```
 //!
-//! M0 ships the trait plus the trivial `flash` module used to prove the
-//! whole pipeline (wayland → wgpu surface → overlay → API).
+//! M0 shipped the trait plus `flash` (clear colors). M1 adds `ghost`:
+//! a captured window texture drawn back at its rect — the M1 test
+//! "flash the captured image back on the overlay".
 
 pub mod flash;
+pub mod ghost;
 
 use std::time::Duration;
 
+use crate::gpu::DrawOp;
+
 /// A running animation over the overlay.
 ///
-/// M0 renders full-screen clear colors, so the contract is deliberately
-/// narrow. The tornado module (M2) will extend this with the captured
-/// window texture + target rect as constructor inputs and a per-frame
-/// draw that is more than a clear.
+/// An animation owns everything it needs to draw (flash: a color;
+/// ghost: the captured texture handle). Each `frame` pushes draw ops
+/// for the current point in time and returns `false` when finished.
 pub trait Animation {
-    /// Current frame's color (straight alpha, sRGB 0..1).
-    /// `None` means the animation has finished.
-    fn frame(&mut self, elapsed: Duration) -> Option<[f32; 4]>;
-
-    /// Total duration; the daemon tears the overlay down (transparent
-    /// frame) once `elapsed` passes this.
     fn duration(&self) -> Duration;
+
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, elapsed: Duration) -> bool;
 }

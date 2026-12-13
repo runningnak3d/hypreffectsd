@@ -1,10 +1,14 @@
 //! Wayland session: layer-shell overlay surface + the multiplexed event
-//! loop (wayland socket ⇄ API socket ⇄ animation deadlines).
+//! loop (wayland socket ⇄ API socket ⇄ animation/capture deadlines).
 //!
 //! One `run_session` call covers one compositor connection. Hyprland
 //! restarts kill the connection; `main` re-enters `run_session` until a
 //! `Shutdown` request, which is what makes the daemon survive reloads.
+//!
+//! M1 adds: `zwlr_screencopy_v1` → SHM pool → wgpu texture (`capture`),
+//! and the `ghost` animation (play the capture back at its rect).
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,21 +20,29 @@ use serde_json::json;
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_registry;
+use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::shm::{raw::RawPool, Shm, ShmHandler};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
-use wayland_client::protocol::{wl_output, wl_surface};
+use wayland_client::globals::GlobalList;
+use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1::{Event as FrameEvent, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+};
 
 use crate::anim::flash::FlashAnim;
+use crate::anim::ghost::GhostAnim;
 use crate::anim::Animation;
-use crate::api;
-use crate::gpu::{self, Gpu};
+use crate::api::{self, Rect};
+use crate::gpu::{self, Capture, DrawOp, Gpu};
 
 /// Poller keys.
 const TOK_WAYLAND: usize = 0;
@@ -39,6 +51,9 @@ const TOK_CLIENT: usize = 2;
 
 /// The idle color: fully transparent, zero GPU work.
 const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+
+/// Give up on a capture if the compositor hasn't answered by then.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why a wayland session ended. The daemon reconnects on anything but
 /// [`LoopExit::Shutdown`].
@@ -73,13 +88,37 @@ impl Core {
     }
 }
 
+/// A stored capture: GPU texture + the logical rect it came from.
+struct TextureEntry {
+    tex: Capture,
+    rect: Rect,
+}
+
+/// A screencopy frame in flight.
+struct PendingCapture {
+    frame: ZwlrScreencopyFrameV1,
+    /// (format, width, height, stride) from the `buffer` event.
+    shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    y_invert: bool,
+    copied: bool,
+    buffer: Option<wl_buffer::WlBuffer>,
+    /// The (pre-clipped) logical rect the ghost should draw at.
+    rect: Rect,
+    notify: UnixStream,
+    tex_id: u64,
+    started: Instant,
+}
+
 /// Per-session overlay state (also the sctk dispatch target).
 struct OverlayState {
     registry_state: RegistryState,
     output_state: OutputState,
+    shm: Shm,
+    screencopy: Option<ZwlrScreencopyManagerV1>,
     surface: wl_surface::WlSurface,
     /// Raw `wl_display` pointer for wgpu surface creation.
     display_ptr: *mut std::ffi::c_void,
+    qh: QueueHandle<OverlayState>,
 
     gpu: Option<Gpu>,
     /// Layer-configure size in surface-local coordinates.
@@ -89,12 +128,23 @@ struct OverlayState {
     /// scaling (viewporter) is future work; Brian's output is scale 1.
     scale: i32,
 
+    /// The overlay's output (same one the layer surface lives on).
+    output: Option<wl_output::WlOutput>,
+    output_name: Option<String>,
+    /// The overlay output's geometry in global layout coords.
+    output_rect: Option<Rect>,
+
     anim: Option<Box<dyn Animation>>,
     anim_start: Instant,
     /// Client awaiting the "done" reply for the running animation.
     notify: Option<UnixStream>,
 
-    output_name: Option<String>,
+    /// SHM pool for screencopy captures (lazily created, reused).
+    pool: Option<RawPool>,
+    textures: HashMap<u64, TextureEntry>,
+    next_tex_id: u64,
+    pending: Option<PendingCapture>,
+
     layer_closed: bool,
     shutdown: bool,
     /// Set when wgpu init failed inside a configure callback, so
@@ -104,24 +154,44 @@ struct OverlayState {
 
 impl OverlayState {
     fn new(
-        globals: &wayland_client::globals::GlobalList,
+        globals: &GlobalList,
         qh: &QueueHandle<Self>,
         surface: wl_surface::WlSurface,
         display_ptr: *mut std::ffi::c_void,
     ) -> Self {
+        let shm = Shm::bind(globals, qh).expect("wl_shm unavailable");
+        let screencopy = match globals.bind(qh, 1..=3, CaptureManagerData) {
+            Ok(m) => {
+                log::info!("screencopy manager bound");
+                Some(m)
+            }
+            Err(e) => {
+                log::warn!("zwlr_screencopy_v1 unavailable: {e} — capture disabled");
+                None
+            }
+        };
         Self {
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
+            shm,
+            screencopy,
             surface,
             display_ptr,
+            qh: qh.clone(),
             gpu: None,
             width: 0,
             height: 0,
             scale: 1,
+            output: None,
+            output_name: None,
+            output_rect: None,
             anim: None,
             anim_start: Instant::now(),
             notify: None,
-            output_name: None,
+            pool: None,
+            textures: HashMap::new(),
+            next_tex_id: 1,
+            pending: None,
             layer_closed: false,
             shutdown: false,
             gpu_error: None,
@@ -147,41 +217,66 @@ impl OverlayState {
         self.anim.as_ref().map(|a| self.anim_start + a.duration())
     }
 
+    fn capture_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|p| p.started + CAPTURE_TIMEOUT)
+    }
+
     /// Render whatever the active animation wants right now (transparent
     /// when idle). One commit per dirty frame, nothing else.
     fn render_current_frame(&mut self) -> Result<(), String> {
         if self.gpu.is_none() {
             return Err("overlay GPU not ready".into());
         }
-        let color =
-            self.anim.as_mut().and_then(|a| a.frame(self.anim_start.elapsed())).unwrap_or(TRANSPARENT);
-        let premul = gpu::premultiply(color);
         let (w, h) = self.buffer_size();
+        let mut ops: Vec<DrawOp> = Vec::new();
+        self.anim
+            .as_mut()
+            .map(|a| a.frame(&mut ops, self.anim_start.elapsed()))
+            .unwrap_or(false);
+        if ops.is_empty() {
+            ops.push(DrawOp::Clear(TRANSPARENT));
+        }
         let gpu = self.gpu.as_mut().expect("gpu presence checked above");
-        match gpu.render_clear(premul) {
+        match gpu.render(&ops) {
             Ok(()) => Ok(()),
             // Surface lost its swapchain (scale/size change): reconfigure
             // and try once more before giving up.
             Err(gpu::RenderError::Reconfigure) => {
                 gpu.resize(w, h);
-                gpu.render_clear(premul).map_err(|e| format!("render retry failed: {e:?}"))
+                gpu.render(&ops).map_err(|e| format!("render retry failed: {e:?}"))
             }
             Err(e) => Err(format!("render failed: {e:?}")),
         }
     }
 
     /// Start a new animation, superseding any running one (its waiting
-    /// client is answered and released).
-    fn begin_flash(&mut self, color: [f32; 4], duration: Duration) -> Result<(), String> {
+    /// client is answered and released). On rejection the client is
+    /// answered here.
+    fn begin_anim(
+        &mut self,
+        anim: Box<dyn Animation>,
+        notify: UnixStream,
+    ) -> Result<(), String> {
         if self.anim.is_some() {
             let old = self.stop_anim();
             if let Some(s) = old {
                 api::respond(&s, &api::ok_response("superseded"));
             }
         }
-        self.anim = Some(Box::new(FlashAnim::new(color, duration)));
+        self.anim = Some(anim);
         self.anim_start = Instant::now();
-        self.render_current_frame()
+        match self.render_current_frame() {
+            Ok(()) => {
+                self.notify = Some(notify);
+                Ok(())
+            }
+            Err(e) => {
+                self.anim = None;
+                let _ = self.render_current_frame();
+                api::respond(&notify, &api::err_response(&e));
+                Err(e)
+            }
+        }
     }
 
     /// Cancel the animation, restore the transparent idle frame and
@@ -193,6 +288,265 @@ impl OverlayState {
         }
         self.notify.take()
     }
+
+    // -- capture ----------------------------------------------------------
+
+    /// Begin capturing `rect` (or the focused window) into a texture.
+    /// Takes ownership of the client stream until the capture completes;
+    /// on rejection the client is answered here.
+    fn begin_capture(&mut self, rect: Option<Rect>, notify: UnixStream) -> Result<(), String> {
+        let reject = |notify: &UnixStream, e: String| -> Result<(), String> {
+            api::respond(notify, &api::err_response(&e));
+            Err(e)
+        };
+        let Some(manager) = self.screencopy.as_ref() else {
+            return reject(&notify, "screencopy unavailable on this compositor".into());
+        };
+        let Some(output) = self.output.clone() else {
+            return reject(&notify, "no output to capture".into());
+        };
+        if self.pending.is_some() {
+            api::respond(&notify, &api::err_response("busy: capture already in progress"));
+            return Ok(());
+        }
+        if self.gpu.is_none() {
+            return reject(&notify, "overlay GPU not ready".into());
+        }
+
+        let requested = match rect {
+            Some(r) => r,
+            None => match focused_window_rect() {
+                Ok(r) => r,
+                Err(e) => return reject(&notify, e),
+            },
+        };
+        let Some(bounds) = self.output_rect else {
+            return reject(&notify, "unknown output geometry".into());
+        };
+        let Some(clipped) = requested.intersect(&bounds) else {
+            return reject(&notify, format!("rect {requested:?} is outside output {bounds:?}"));
+        };
+
+        let tex_id = self.next_tex_id;
+        self.next_tex_id += 1;
+        let frame = manager.capture_output_region(
+            0, // overlay_cursor: keep the cursor out of captures
+            &output,
+            clipped.x,
+            clipped.y,
+            clipped.w as i32,
+            clipped.h as i32,
+            &self.qh,
+            CaptureFrameData,
+        );
+        log::info!("capturing tex#{tex_id} rect {clipped:?}");
+        self.pending = Some(PendingCapture {
+            frame,
+            shm: None,
+            y_invert: false,
+            copied: false,
+            buffer: None,
+            rect: clipped,
+            notify,
+            tex_id,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// screencopy frame events land here (via CaptureFrameData).
+    fn on_capture_event(&mut self, event: FrameEvent, qh: &QueueHandle<Self>) {
+        let Some(pending) = self.pending.as_mut() else { return };
+        match event {
+            FrameEvent::Buffer { format, width, height, stride } => {
+                match format.into_result() {
+                    Ok(format) => pending.shm = Some((format, width, height, stride)),
+                    Err(e) => log::warn!("screencopy announced unknown shm format: {e}"),
+                }
+            }
+            FrameEvent::BufferDone => {
+                let Some((format, width, height, stride)) = pending.shm else {
+                    self.fail_capture("compositor offered no wl_shm buffer format");
+                    return;
+                };
+                if pending.copied {
+                    return;
+                }
+                if let Err(e) = self.copy_capture(format, width, height, stride, qh) {
+                    self.fail_capture(&format!("copy setup failed: {e}"));
+                }
+            }
+            FrameEvent::Flags { flags } => {
+                pending.y_invert = (u32::from(flags) & 1) != 0;
+            }
+            FrameEvent::Ready { .. } => {
+                if let Err(e) = self.finish_capture() {
+                    self.fail_capture(&format!("upload failed: {e}"));
+                }
+            }
+            FrameEvent::Failed => {
+                self.fail_capture("compositor reported capture failure");
+            }
+            FrameEvent::Damage { .. } => {} // plain copy: damage is irrelevant
+            FrameEvent::LinuxDmabuf { .. } => {
+                // dmabuf path announced; we use shm (fine to ignore).
+            }
+            _ => {}
+        }
+    }
+
+    /// BufferDone: allocate the buffer the compositor asked for and copy.
+    fn copy_capture(
+        &mut self,
+        format: wl_shm::Format,
+        width: u32,
+        height: u32,
+        stride: u32,
+        qh: &QueueHandle<Self>,
+    ) -> Result<(), String> {
+        // Pool setup, direct field access (must not hold `pending`).
+        let pool_len = (stride * height) as usize;
+        if self.pool.is_none() {
+            let pool = RawPool::new(pool_len.max(1024 * 1024), &self.shm)
+                .map_err(|e| format!("pool: {e}"))?;
+            self.pool = Some(pool);
+        }
+        self.pool
+            .as_mut()
+            .expect("pool present")
+            .resize(pool_len)
+            .map_err(|e| format!("pool resize: {e}"))?;
+
+        // `self.pending` and `self.pool` are disjoint fields.
+        let Some(pending) = self.pending.as_mut() else { return Ok(()) };
+        if pending.copied {
+            return Ok(());
+        }
+        let pool = self.pool.as_mut().expect("pool present");
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            CaptureBufferData,
+            qh,
+        );
+        pending.frame.copy(&buffer);
+        pending.buffer = Some(buffer);
+        pending.copied = true;
+        Ok(())
+    }
+
+    /// Ready: read the SHM pixels, upload, store, answer the client.
+    fn finish_capture(&mut self) -> Result<(), String> {
+        let Some(mut pending) = self.pending.take() else { return Ok(()) };
+        let Some((format, width, height, stride)) = pending.shm else {
+            return Err("no shm format announced".into());
+        };
+        let _ = format; // both Argb8888/Xrgb8888 are byte-compatible with Bgra8Unorm
+        if !pending.copied {
+            return Err("ready before copy".into());
+        }
+
+        // Gather tight BGRA rows, honoring stride and y_invert.
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        {
+            let Some(pool) = self.pool.as_mut() else {
+                return Err("capture pool missing".into());
+            };
+            let mmap = pool.mmap();
+            let src: &[u8] = &mmap[..(stride * height) as usize];
+            for row in 0..height as usize {
+                let src_row = if pending.y_invert { height as usize - 1 - row } else { row };
+                let from = src_row * stride as usize;
+                let to = row * width as usize * 4;
+                pixels[to..to + width as usize * 4]
+                    .copy_from_slice(&src[from..from + width as usize * 4]);
+            }
+        }
+
+        let texture = {
+            let gpu = self.gpu.as_mut().ok_or("overlay GPU not ready")?;
+            gpu.upload_texture(width, height, &pixels)
+        };
+        log::info!(
+            "captured tex#{} {}x{} (y_invert={})",
+            pending.tex_id,
+            width,
+            height,
+            pending.y_invert
+        );
+        let entry = TextureEntry {
+            tex: Capture { texture, size: [width, height] },
+            rect: pending.rect,
+        };
+        self.textures.insert(pending.tex_id, entry);
+
+        api::respond(&pending.notify, &api::captured_response(pending.tex_id, [width, height], &pending.rect));
+        pending.frame.destroy();
+        if let Some(b) = pending.buffer.take() {
+            b.destroy();
+        }
+        Ok(())
+    }
+
+    /// Abort the pending capture, answering the waiting client.
+    fn fail_capture(&mut self, why: &str) {
+        let Some(mut pending) = self.pending.take() else { return };
+        log::warn!("capture tex#{} failed: {why}", pending.tex_id);
+        api::respond(&pending.notify, &api::err_response(&format!("capture failed: {why}")));
+        pending.frame.destroy();
+        if let Some(b) = pending.buffer.take() {
+            b.destroy();
+        }
+    }
+}
+
+/// Brian's focused output, straight from the compositor of record.
+fn focused_output() -> Option<(String, Rect)> {
+    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    for m in v.as_array()? {
+        let focused = m.get("focused").and_then(|f| f.as_bool()).unwrap_or(false);
+        if !focused {
+            continue;
+        }
+        let name = m.get("name").and_then(|n| n.as_str())?.to_owned();
+        let (x, y) = (m.get("x")?.as_i64()? as i32, m.get("y")?.as_i64()? as i32);
+        let (w, h) = (m.get("width")?.as_u64()? as u32, m.get("height")?.as_u64()? as u32);
+        return Some((name, Rect { x, y, w, h }));
+    }
+    None
+}
+
+/// The focused window's rect (`hyprctl activewindow -j`).
+fn focused_window_rect() -> Result<Rect, String> {
+    let out = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .map_err(|e| format!("hyprctl: {e}"))?;
+    if !out.status.success() {
+        return Err("hyprctl activewindow failed".into());
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("hyprctl output unparsable: {e}"))?;
+    if v.get("mapped").and_then(|m| m.as_bool()) != Some(true) {
+        return Err("no focused window".into());
+    }
+    let at = v.get("at").and_then(|a| a.as_array()).ok_or("window has no position")?;
+    let size = v.get("size").and_then(|a| a.as_array()).ok_or("window has no size")?;
+    let x = at.first().and_then(|v| v.as_i64()).ok_or("bad x")? as i32;
+    let y = at.get(1).and_then(|v| v.as_i64()).ok_or("bad y")? as i32;
+    let w = size.first().and_then(|v| v.as_u64()).ok_or("bad w")? as u32;
+    let h = size.get(1).and_then(|v| v.as_u64()).ok_or("bad h")? as u32;
+    if w == 0 || h == 0 {
+        return Err("focused window has zero size".into());
+    }
+    Ok(Rect { x, y, w, h })
 }
 
 /// Run one wayland session: connect, map the overlay, multiplex the
@@ -220,8 +574,8 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
 
     // Focused output per hyprctl; fall back to the first output, then to
     // the compositor's choice.
-    let focused = focused_output_name();
-    let target = focused.as_ref().and_then(|name| {
+    let focused = focused_output();
+    let target = focused.as_ref().and_then(|(name, _)| {
         state
             .output_state
             .outputs()
@@ -234,10 +588,12 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     state.output_name = target
         .as_ref()
         .and_then(|o| state.output_state.info(o).and_then(|i| i.name));
+    state.output = target.clone();
+    state.output_rect = focused.as_ref().map(|(_, r)| *r);
     log::info!(
         "overlay on output {} (hyprctl focus: {})",
         state.output_name.as_deref().unwrap_or("default"),
-        focused.as_deref().unwrap_or("unknown")
+        focused.as_ref().map(|(n, _)| n.as_str()).unwrap_or("unknown")
     );
 
     // Fullscreen transparent overlay on the top layer. exclusive_zone -1
@@ -269,7 +625,8 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     let mut events = Events::with_capacity(std::num::NonZeroUsize::new(8).unwrap());
 
     let exit = loop {
-        // Dispatch whatever is queued from the last read.
+        // Dispatch whatever is queued from the last read (this also runs
+        // screencopy frame events through to the capture state machine).
         queue.dispatch_pending(&mut state).map_err(|e| format!("dispatch failed: {e}"))?;
         let _ = queue.flush();
 
@@ -286,10 +643,13 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                 .map_err(|e| format!("rearm client: {e}"))?;
         }
 
-        // Block until: wayland traffic, API traffic, or the animation
-        // deadline (idle = no timeout = zero CPU).
+        // Block until: wayland traffic, API traffic, or a deadline
+        // (idle = no timeout = zero CPU).
         let timeout = state
             .anim_deadline()
+            .into_iter()
+            .chain(state.capture_deadline())
+            .min()
             .map(|d| d.saturating_duration_since(Instant::now()));
         events.clear();
         poller
@@ -339,6 +699,14 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
             api::respond(&s, &api::done_response());
         }
 
+        // Capture stalled?
+        if state
+            .capture_deadline()
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            state.fail_capture("compositor did not answer in time");
+        }
+
         if state.shutdown {
             break LoopExit::Shutdown;
         }
@@ -347,9 +715,12 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         }
     };
 
-    // Answer a client that was still waiting for "done".
+    // Answer a client that was still waiting for "done" / a capture.
     if let Some(s) = state.stop_anim() {
         api::respond(&s, &api::err_response("daemon session ended"));
+    }
+    if state.pending.is_some() {
+        state.fail_capture("daemon session ended");
     }
     Ok(exit)
 }
@@ -371,6 +742,7 @@ fn handle_client(core: &mut Core, state: &mut OverlayState) {
                 core.client = None;
                 core.buf.clear();
                 core.eof = false;
+                core.client_registered = false;
                 return;
             }
         }
@@ -382,6 +754,7 @@ fn handle_client(core: &mut Core, state: &mut OverlayState) {
     }
 
     let stream = core.client.take().expect("client present");
+    core.client_registered = false;
     let mut line = std::mem::take(&mut core.buf);
     core.eof = false;
     while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
@@ -409,12 +782,36 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 }
             };
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
-            match state.begin_flash(color, duration) {
-                Ok(()) => {
-                    // This client gets its reply when the flash completes.
-                    state.notify = Some(stream);
-                }
-                Err(e) => api::respond(&stream, &api::err_response(&e)),
+            let anim = Box::new(FlashAnim::new(color, duration));
+            if let Err(e) = state.begin_anim(anim, stream) {
+                log::warn!("flash rejected: {e}");
+            }
+        }
+        api::Request::Capture { rect } => {
+            if let Err(e) = state.begin_capture(rect, stream) {
+                log::warn!("capture rejected: {e}");
+            }
+        }
+        api::Request::Play { anim, tex, rect, duration_ms } => {
+            if anim != api::GHOST_ANIM {
+                api::respond(&stream, &api::err_response(&format!("unknown anim {anim:?} (M1 supports \"ghost\")")));
+                return;
+            }
+            let Some(id) = tex else {
+                api::respond(&stream, &api::err_response("play requires tex (capture first)"));
+                return;
+            };
+            let Some(entry) = state.textures.get(&id) else {
+                api::respond(&stream, &api::err_response(&format!("unknown tex id {id}")));
+                return;
+            };
+            let rect = rect.unwrap_or(entry.rect);
+            let s = state.scale as f32;
+            let rect_px = [rect.x as f32 * s, rect.y as f32 * s, rect.w as f32 * s, rect.h as f32 * s];
+            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            let ghost = GhostAnim::new(entry.tex.texture.clone(), rect_px, duration);
+            if let Err(e) = state.begin_anim(Box::new(ghost), stream) {
+                log::warn!("ghost rejected: {e}");
             }
         }
         api::Request::Stop => {
@@ -427,8 +824,26 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 api::respond(&stream, &api::ok_response("idle"));
             }
         }
+        api::Request::Release { tex } => {
+            if state.textures.remove(&tex).is_some() {
+                api::respond(&stream, &api::ok_response("released"));
+            } else {
+                api::respond(&stream, &api::err_response(&format!("unknown tex id {tex}")));
+            }
+        }
         api::Request::Status => {
             let (w, h) = state.buffer_size();
+            let textures: Vec<serde_json::Value> = state
+                .textures
+                .iter()
+                .map(|(id, e)| {
+                    json!({
+                        "tex": id,
+                        "size": e.tex.size,
+                        "rect": { "x": e.rect.x, "y": e.rect.y, "w": e.rect.w, "h": e.rect.h },
+                    })
+                })
+                .collect();
             let body = json!({
                 "ok": true,
                 "event": "status",
@@ -436,7 +851,9 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "output": state.output_name,
                 "overlay": state.gpu.is_some(),
                 "buffer_size": [w, h],
-                "anim": if state.anim.is_some() { json!("flash") } else { json!(null) },
+                "anim": if state.anim.is_some() { json!("anim") } else { json!(null) },
+                "textures": textures,
+                "capturing": state.pending.is_some(),
             });
             api::respond(&stream, &body.to_string());
         }
@@ -445,19 +862,6 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             api::respond(&stream, &api::ok_response("shutdown"));
         }
     }
-}
-
-/// Brian's focused output, straight from the compositor of record.
-fn focused_output_name() -> Option<String> {
-    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    v.as_array()?
-        .iter()
-        .find(|m| m.get("focused").and_then(|f| f.as_bool()).unwrap_or(false))
-        .and_then(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_owned))
 }
 
 // ---------------------------------------------------------------------------
@@ -556,8 +960,8 @@ impl CompositorHandler for OverlayState {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        // M0 renders only on explicit animation edges (start/end), never
-        // per-frame — no frame callbacks needed.
+        // Static animations render on their start/end edges; per-frame
+        // redraws (tornado, M2) will hook in here.
     }
 
     fn surface_enter(
@@ -610,6 +1014,12 @@ impl OutputHandler for OverlayState {
     }
 }
 
+impl ShmHandler for OverlayState {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
 delegate_registry!(OverlayState);
 
 impl ProvidesRegistryState for OverlayState {
@@ -620,3 +1030,55 @@ impl ProvidesRegistryState for OverlayState {
 }
 
 smithay_client_toolkit::delegate_dispatch2!(OverlayState);
+
+// ---------------------------------------------------------------------------
+// screencopy dispatch data (the Dispatch2 bridge for capture objects)
+// ---------------------------------------------------------------------------
+
+/// UserData for the screencopy manager (it emits no events).
+struct CaptureManagerData;
+
+impl Dispatch2<ZwlrScreencopyManagerV1, OverlayState> for CaptureManagerData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &ZwlrScreencopyManagerV1,
+        _event: <ZwlrScreencopyManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+/// UserData for screencopy frames; routes events into the state machine.
+struct CaptureFrameData;
+
+impl Dispatch2<ZwlrScreencopyFrameV1, OverlayState> for CaptureFrameData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &ZwlrScreencopyFrameV1,
+        event: <ZwlrScreencopyFrameV1 as Proxy>::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<OverlayState>,
+    ) {
+        state.on_capture_event(event, qh);
+    }
+}
+
+/// UserData for capture buffers (we destroy them explicitly; `release`
+/// is irrelevant).
+struct CaptureBufferData;
+
+impl Dispatch2<wl_buffer::WlBuffer, OverlayState> for CaptureBufferData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &wl_buffer::WlBuffer,
+        _event: <wl_buffer::WlBuffer as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
