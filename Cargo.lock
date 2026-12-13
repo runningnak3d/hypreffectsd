@@ -1134,6 +1134,7 @@ dependencies = [
  "env_logger",
  "log",
  "memmap2",
+ "naga",
  "polling",
  "pollster",
  "raw-window-handle",

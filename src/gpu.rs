@@ -27,6 +27,18 @@ const MAX_DRAWS: usize = 8;
 /// min_uniform_buffer_offset_alignment safe stride.
 const UNIFORM_SLOT: usize = 256;
 
+/// Which window-replacement mesh the storm draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StormStyle {
+    /// Flat window quad with genie shrink (stash/open).
+    Flat,
+    /// Shatter grid: fragments spiral into the funnel.
+    Pieces,
+    /// Liquid genie: the window bends, narrows and ripples into the
+    /// drain portal (macOS genie reference).
+    Genie,
+}
+
 /// One frame's work. Colors are premultiplied at clear time; textures
 /// are sampled with straight alpha and premultiplied in the shader.
 pub enum DrawOp<'a> {
@@ -34,9 +46,7 @@ pub enum DrawOp<'a> {
     /// Draw a captured texture at `rect` = [x, y, w, h] in buffer pixels.
     Texture { texture: &'a wgpu::Texture, rect: [f32; 4], alpha: f32 },
     /// The 3D storm: parametric mesh + window texture + per-frame state.
-    /// `deconstruct` replaces the flat window quad with the shatter
-    /// grid — the window breaks into fragments that fly into the funnel.
-    Tornado { texture: &'a wgpu::Texture, uniforms: Box<StormUniforms>, deconstruct: bool },
+    Tornado { texture: &'a wgpu::Texture, uniforms: Box<StormUniforms>, style: StormStyle },
 }
 
 /// GPU-pushed uniforms for the ghost pipeline.
@@ -319,6 +329,7 @@ pub struct TornadoAssets {
     pub tube: StormPiece,
     pub streamers: StormPiece,
     pub pieces: StormPiece,
+    pub genie: StormPiece,
     pipe_none: wgpu::RenderPipeline,
     /// cull front → the far side of the tube (drawn dim, behind).
     pipe_back: wgpu::RenderPipeline,
@@ -340,7 +351,7 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
-fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 5]) {
+fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 6]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     let mut first = idx.len() as u32;
@@ -349,6 +360,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 5]) {
     let tube_piece;
     let streamers_piece;
     let pieces_piece;
+    let genie_piece;
 
     // -- window quad grid (kind 0): uv = capture coordinates ------------
     {
@@ -502,9 +514,38 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 5]) {
             }
         }
         pieces_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
     }
 
-    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece])
+    // -- genie grid (kind 5): the window liquefies into the drain ------
+    // Fine grid over unit window uv; the vertex shader bends each row
+    // toward the drain with genie row-staggering (bottom rows first),
+    // neck narrowing, and ripple waves. No per-vertex data needed.
+    {
+        const GCOLS: u32 = 28;
+        const GROWS: u32 = 20;
+        let base = verts.len() as u32;
+        for j in 0..=GROWS {
+            for i in 0..=GCOLS {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 5.0,
+                    uv: [i as f32 / GCOLS as f32, j as f32 / GROWS as f32],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..GROWS {
+            for i in 0..GCOLS {
+                let v = base + j * (GCOLS + 1) + i;
+                idx.extend_from_slice(&[v, v + 1, v + GCOLS + 1, v + GCOLS + 1, v + 1, v + GCOLS + 2]);
+            }
+        }
+        genie_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+    }
+
+    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece])
 }
 
 impl Gpu {
@@ -574,7 +615,7 @@ impl Gpu {
             let pipe_none = make(None);
             let pipe_back = make(Some(wgpu::Face::Front));
             let pipe_front = make(Some(wgpu::Face::Back));
-            let [window, debris, tube, streamers, pieces] = pieces;
+            let [window, debris, tube, streamers, pieces, genie] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
                 verts.len(),
@@ -592,6 +633,7 @@ impl Gpu {
                 tube,
                 streamers,
                 pieces,
+                genie,
                 pipe_none,
                 pipe_back,
                 pipe_front,
@@ -734,7 +776,7 @@ impl Gpu {
                         pass.draw(0..3, 0..1);
                         slot += 1;
                     }
-                    DrawOp::Tornado { texture, uniforms, deconstruct } => {
+                    DrawOp::Tornado { texture, uniforms, style } => {
                         // Ensure built (short mutable borrow), then shared.
                         self.tornado_assets();
                         let assets = self.tornado.as_ref().expect("tornado assets built");
@@ -787,21 +829,36 @@ impl Gpu {
                         // Painter's order: window raster → drain debris →
                         // tube far side → tube near side → streamers.
                         pass.set_pipeline(&assets.pipe_none);
-                        if !*deconstruct {
-                            pass.draw_indexed(
-                                assets.window.first_index
-                                    ..assets.window.first_index + assets.window.count,
-                                0, 0..1,
-                            );
+                        match style {
+                            StormStyle::Flat => {
+                                pass.draw_indexed(
+                                    assets.window.first_index
+                                        ..assets.window.first_index + assets.window.count,
+                                    0, 0..1,
+                                );
+                            }
+                            StormStyle::Pieces => {
+                                pass.draw_indexed(
+                                    assets.pieces.first_index
+                                        ..assets.pieces.first_index + assets.pieces.count,
+                                    0, 0..1,
+                                );
+                            }
+                            StormStyle::Genie => {
+                                pass.draw_indexed(
+                                    assets.genie.first_index
+                                        ..assets.genie.first_index + assets.genie.count,
+                                    0, 0..1,
+                                );
+                            }
                         }
                         pass.draw_indexed(
                             assets.debris.first_index..assets.debris.first_index + assets.debris.count,
                             0, 0..1,
                         );
-                        // Deconstruct pieces fly into the funnel: drawn
-                        // before the near-side tube so arriving pieces
-                        // slot behind it.
-                        if *deconstruct {
+                        // Pieces arrive behind the near-side tube.
+                        if *style == StormStyle::Pieces {
+                            pass.set_pipeline(&assets.pipe_none);
                             pass.draw_indexed(
                                 assets.pieces.first_index
                                     ..assets.pieces.first_index + assets.pieces.count,
@@ -963,11 +1020,37 @@ mod tests {
     use super::*;
     #[test]
     fn storm_mesh_shape() {
-        let (verts, idx, [w, d, t, s, pc]) = build_storm_mesh();
-        println!("verts={} idx={} w={:?} d={:?} t={:?} s={:?} pc={:?}", verts.len(), idx.len(),
-            (w.first_index, w.count), (d.first_index, d.count), (t.first_index, t.count), (s.first_index, s.count), (pc.first_index, pc.count));
+        let (verts, idx, [w, d, t, s, pc, g]) = build_storm_mesh();
+        println!("verts={} idx={} w={:?} d={:?} t={:?} s={:?} pc={:?} g={:?}", verts.len(), idx.len(),
+            (w.first_index, w.count), (d.first_index, d.count), (t.first_index, t.count), (s.first_index, s.count), (pc.first_index, pc.count), (g.first_index, g.count));
         let max_i = idx.iter().copied().max().unwrap();
         println!("max index={} (verts={})", max_i, verts.len());
         assert!((max_i as usize) < verts.len(), "index out of vertex range!");
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn tornado_shader_parses() {
+        let source = include_str!("../shaders/tornado.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("tornado.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        let info = validator.validate(&module).expect("tornado.wgsl validation error");
+        println!("tornado.wgsl OK");
+    }
+
+    #[test]
+    fn ghost_shader_parses() {
+        let source = include_str!("../shaders/ghost.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("ghost.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("ghost.wgsl validation error");
     }
 }

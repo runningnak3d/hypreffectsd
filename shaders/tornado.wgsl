@@ -63,6 +63,10 @@ fn funnel_radius(h: f32, r_mouth: f32, form: f32, collapse: f32) -> f32 {
     let r = mix(7.0, r_mouth, pow(clamp(h, 0.0, 1.0), 0.62));
     return r * form * (1.0 - 0.85 * collapse);
 }
+// the portal swells as it feeds (the video's magnification beat)
+fn mouth_r(p: f32) -> f32 {
+    return st.geom.z * (1.0 + 0.45 * sstep(0.12, 0.92, p));
+}
 fn axis_x(h: f32, t: f32, turb: f32, form: f32) -> f32 {
     return st.geom.x + snake(h, t, turb, form);
 }
@@ -127,7 +131,7 @@ fn vs(
 
     if (kind < 1.5) {
         // funnel tube surface
-        let r0 = funnel_radius(h, st.geom.z, form, collapse);
+        let r0 = funnel_radius(h, mouth_r(p), form, collapse);
         let y = axis_y(h, collapse);
         let tear = (fbm(vec2<f32>(y / 22.0 + t * 1.4, cos(theta) * 20.0)) - 0.5)
                  * r0 * 0.35 * (0.5 + 0.8 * h);
@@ -142,7 +146,7 @@ fn vs(
         // helical streamer strip on the column surface
         let spin = t * (1.4 + st.params.x * 0.3);
         let th = theta + spin * (0.6 + 0.8 * h);
-        let r0 = funnel_radius(h, st.geom.z, form, collapse);
+        let r0 = funnel_radius(h, mouth_r(p), form, collapse);
         let r = r0 * 1.04 + aux.y * (5.0 + r0 * 0.05);
         let ax = axis_x(h, t, st.params.y, form);
         let y = axis_y(h, collapse);
@@ -157,7 +161,7 @@ fn vs(
         let frac = aux.y;
         let ang = phase + t * (1.8 + frac * 1.6);
         // Orbit scaled to the funnel, so the cloud hugs small storms too.
-        let rm = max(st.geom.z, 90.0);
+        let rm = max(mouth_r(p), 90.0);
         let rr = rm * (0.10 + frac * 0.42) * form * (1.0 - 0.65 * collapse);
         let cy = st.geom.w - rm * 0.03 - frac * rm * 0.14
                + sin(t * 2.2 + phase * 7.0) * rm * 0.03;
@@ -175,55 +179,63 @@ fn vs(
         return out;
     }
 
-    // kind 4: deconstruct pieces — the window shatters into fragments
-    // that spiral into the funnel. Each vertex: uv = its texture patch
-    // corner, h = departure delay, theta = impact angle, aux.x = seed.
-    let d = h;
-    let start = 0.10 + d * 0.45;
-    let span = 0.22;
-    let s = sstep(start, start + span, p);
+    if (kind < 4.5) {
+        // kind 4: deconstruct pieces — fragments spiral into the funnel.
+        let d = h;
+        let start = 0.10 + d * 0.45;
+        let s = sstep(start, start + 0.22, p);
+        let rect = st.rect;
+        let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
+        let pc = (floor(uv * vec2<f32>(14.0, 10.0)) + vec2<f32>(0.5)) / vec2<f32>(14.0, 10.0);
+        let off = vec2<f32>((uv.x - pc.x) * rect.z, (uv.y - pc.y) * rect.w);
+        let dx0 = base.x - st.geom.x;
+        let theta0 = select(0.0, 3.14159265, dx0 < 0.0);
+        let r0 = abs(dx0);
+        let h_e = mix(0.30, 0.72, aux.x);
+        let th_e = theta;
+        let r_e = funnel_radius(h_e, mouth_r(p), 1.0, 0.0) * 1.02;
+        let y_e = mix(st.geom.w, st.geom.y, h_e);
+        let ang = mix(theta0, th_e, s) + s * (2.0 + aux.x * 3.0) + t * 0.7 * s;
+        let rr = mix(r0, r_e, s);
+        let yy = mix(base.y, y_e, s * s);
+        let axc = axis_x(h_e, t, st.params.y, form);
+        let center = vec3<f32>(axc + rr * cos(ang), yy, rr * sin(ang));
+        let tumble = aux.x * 6.2831853 + s * (9.0 + aux.x * 14.0);
+        let cs = cos(tumble);
+        let sn = sin(tumble);
+        let off_r = vec2<f32>(off.x * cs - off.y * sn, off.x * sn + off.y * cs)
+                  * (1.0 - 0.4 * s);
+        out.pos = to_clip(center + vec3<f32>(off_r.x, off_r.y, 0.0));
+        out.uv = uv;
+        out.h = s;
+        return out;
+    }
+
+    // kind 5: genie — the window liquefies into the drain portal.
+    // Each row (gy: 0 top, 1 bottom-nearest-the-drain) bends toward the
+    // drain point with staggered timing, neck narrowing, and the
+    // classic rippling stream.
+    let gy = uv.y;
+    let sweep = sstep(0.12, 0.92, p);
+    let pull = sstep(0.0, 1.0, sweep * (1.0 + 0.45) - gy * 0.45);
     let rect = st.rect;
-
-    // In-place position and piece-center offset (for tumbling).
     let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
-    let pc = (floor(uv * vec2<f32>(14.0, 10.0)) + vec2<f32>(0.5)) / vec2<f32>(14.0, 10.0);
-    let off = vec2<f32>((uv.x - pc.x) * rect.z, (uv.y - pc.y) * rect.w);
-
-    // Cylindrical start around the storm axis.
-    let dx0 = base.x - st.geom.x;
-    let theta0 = select(0.0, 3.14159265, dx0 < 0.0);
-    let r0 = abs(dx0);
-    let y0 = base.y;
-
-    // Impact point on the funnel surface.
-    let h_e = mix(0.30, 0.72, aux.x);
-    let th_e = theta;
-    let r_e = funnel_radius(h_e, st.geom.z, 1.0, 0.0) * 1.02;
-    let y_e = mix(st.geom.w, st.geom.y, h_e);
-
-    // Spiral converge: radius eases in, angle sweeps, height drops late
-    // (the piece gets sucked down the throat).
-    let se = s * s;
-    let ang = mix(theta0, th_e, s) + s * (2.0 + aux.x * 3.0) + t * 0.7 * s;
-    let rr = mix(r0, r_e, s);
-    let yy = mix(y0, y_e, se);
-
-    let axc = axis_x(h_e, t, st.params.y, form);
-    let center = vec3<f32>(axc + rr * cos(ang), yy, rr * sin(ang));
-
-    // Tumble the fragment around its center while flying; shrink a
-    // little as it's absorbed.
-    let tumble = aux.x * 6.2831853 + s * (9.0 + aux.x * 14.0);
-    let cs = cos(tumble);
-    let sn = sin(tumble);
-    let off_r = vec2<f32>(off.x * cs - off.y * sn, off.x * sn + off.y * cs)
-              * (1.0 - 0.4 * s);
-
-    out.pos = to_clip(center + vec3<f32>(off_r.x, off_r.y, 0.0));
+    let drain = vec2<f32>(st.geom.x, st.geom.w + 12.0); // a touch inside the portal mouth
+    // neck narrowing: the window pinches into the stream as it pulls
+    let px = mix(base.x, drain.x + (base.x - drain.x) * (1.0 - 0.88 * pull), pull);
+    // the bend accelerates into the throat
+    let py = mix(base.y, drain.y, pull * pull);
+    // the rippling stream edges
+    let ripple = sin(gy * 36.0 - sweep * 24.0 + uv.x * 5.0)
+               * 14.0 * pull * (1.0 - pull) * 4.0;
+    // gentle dive toward the viewer as it enters the portal
+    let world = vec3<f32>(px + ripple, py, pull * 60.0);
+    out.pos = to_clip(world);
     out.uv = uv;
-    out.h = s; // fragment fades on absorption
+    out.h = pull;
     return out;
 }
+
 
 @fragment
 fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
@@ -307,13 +319,25 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(col * a, a);
     }
 
-    // kind 4: deconstruct piece — its texture patch, tumbling, fading
-    // as the funnel absorbs it.
-    let s = in.h;
+    if (kind < 4.5) {
+        // kind 4: deconstruct piece — its texture patch, tumbling,
+        // fading as the funnel absorbs it.
+        let s = in.h;
+        let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
+        let shade = 1.0 - 0.35 * s * st.params.y;
+        let fade = 1.0 - sstep(0.85, 1.0, s);
+        let flicker = 0.92 + 0.08 * fbm(vec2<f32>(in.uv.y * 8.0 + in.aux.x * 5.0, t * 4.0));
+        let a = clamp(smp.a * fade * flicker, 0.0, 1.0);
+        return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
+    }
+
+    // kind 5: genie stream — the window's own pixels, stretched and
+    // rippling into the portal, fading at the very point of absorption.
+    let pull = in.h;
     let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
-    let shade = 1.0 - 0.35 * s * st.params.y; // darkens slightly on approach
-    let fade = 1.0 - sstep(0.85, 1.0, s);
-    let flicker = 0.92 + 0.08 * fbm(vec2<f32>(in.uv.y * 8.0 + in.aux.x * 5.0, t * 4.0));
-    let a = clamp(smp.a * fade * flicker, 0.0, 1.0);
+    let fade = 1.0 - sstep(0.965, 1.0, pull);
+    let shade = 1.0 - 0.3 * pull;
+    let shimmer = 0.9 + 0.1 * fbm(vec2<f32>(in.uv.x * 7.0, in.uv.y * 10.0 - t * 6.0));
+    let a = clamp(smp.a * fade * shimmer, 0.0, 1.0);
     return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
 }
