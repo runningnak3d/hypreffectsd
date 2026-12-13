@@ -193,6 +193,8 @@ struct OverlayState {
     /// Open flow: move the real window back at this moment (the ghost
     /// raster is ~complete by then, so the swap is seamless).
     pending_unhide: Option<(Instant, SiloEntry)>,
+    /// Timing probe for the close/stash chain (debug).
+    chain_started: Option<Instant>,
 
     layer_closed: bool,
     shutdown: bool,
@@ -245,6 +247,7 @@ impl OverlayState {
             after_capture: None,
             after_anim: None,
             pending_unhide: None,
+            chain_started: None,
             layer_closed: false,
             shutdown: false,
             gpu_error: None,
@@ -547,6 +550,9 @@ impl OverlayState {
             rect: pending.rect,
         };
         self.textures.insert(pending.tex_id, entry);
+        if let Some(t0) = self.chain_started {
+            log::debug!("chain: capture landed {} ms in", t0.elapsed().as_millis());
+        }
 
         // A lifecycle chain (close/stash) takes the capture from here;
         // the client's `done` comes at the end of the storm instead.
@@ -610,8 +616,7 @@ impl OverlayState {
 
     /// Open flow: the ghost raster is complete — swap the real window
     /// back in underneath.
-    fn run_pending_unhide(&mut self) {
-        let due = self
+    fn run_pending_unhide(&mut self) {        let due = self
             .pending_unhide
             .as_ref()
             .is_some_and(|(when, _)| *when <= Instant::now());
@@ -627,6 +632,11 @@ impl OverlayState {
     /// SUPER+Q: storm over the just-captured window, kill at the end.
     /// Called from finish_capture with the pending capture taken out.
     /// The client is answered here on any rejection.
+    ///
+    /// Ordering matters: the ghost's FIRST frame is presented BEFORE the
+    /// window is teleported away. At p≈0 that frame is a pixel-identical
+    /// copy of the window (form=0 → no funnel yet), so the vanish is
+    /// invisible — no desktop blink.
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
@@ -634,18 +644,6 @@ impl OverlayState {
         workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
-            api::respond(&pending.notify, &api::err_response(&e));
-            return Err(e);
-        }
-        self.silo.push(SiloEntry {
-            address: address.clone(),
-            workspace: workspace.clone(),
-            rect: pending.rect,
-            tex_id: pending.tex_id,
-            when: Instant::now(),
-        });
         let texture = match self.textures.get(&pending.tex_id) {
             Some(e) => e.tex.texture.clone(),
             None => {
@@ -664,22 +662,40 @@ impl OverlayState {
         let buffer = self.buffer_size();
         let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
             TornadoParams::default(), duration);
-        // begin_anim answers the client itself on failure.
+        // 1. Ghost frame on the overlay (begin_anim answers the client
+        //    itself on failure; the window is untouched so a reject is
+        //    clean).
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
-            Ok(()) => {
-                self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
-                Ok(())
-            }
-            Err(e) => {
-                // Give the window back — the storm never showed.
-                self.silo.pop();
-                let _ = hypr::move_window(&address, &workspace);
-                Err(e)
-            }
+            Ok(()) => {}
+            Err(e) => return Err(e),
         }
+        // 2. Now make the real window vanish under the identical ghost.
+        if let Some(t0) = self.chain_started {
+            log::info!("close chain: ghost presented {} ms in, hiding window", t0.elapsed().as_millis());
+        }
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            log::warn!("close: {e}; cancelling storm");
+            self.after_anim = None;
+            let notify = self.stop_anim();
+            if let Some(s) = notify {
+                api::respond(&s, &api::err_response(&e));
+            }
+            return Err(e);
+        }
+        self.silo.push(SiloEntry {
+            address: address.clone(),
+            workspace,
+            rect: pending.rect,
+            tex_id: pending.tex_id,
+            when: Instant::now(),
+        });
+        self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+        Ok(())
     }
 
     /// Storm-minimize: like close but the window survives in the silo.
+    /// Ghost frame first, then the vanish (see execute_close).
     fn execute_stash(
         &mut self,
         pending: &PendingCapture,
@@ -687,18 +703,6 @@ impl OverlayState {
         workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
-            api::respond(&pending.notify, &api::err_response(&e));
-            return Err(e);
-        }
-        self.silo.push(SiloEntry {
-            address: address.clone(),
-            workspace: workspace.clone(),
-            rect: pending.rect,
-            tex_id: pending.tex_id,
-            when: Instant::now(),
-        });
         let texture = match self.textures.get(&pending.tex_id) {
             Some(e) => e.tex.texture.clone(),
             None => {
@@ -718,16 +722,28 @@ impl OverlayState {
         let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
             TornadoParams::default(), duration);
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
-            Ok(()) => {
-                self.after_anim = None;
-                Ok(())
-            }
-            Err(e) => {
-                self.silo.pop();
-                let _ = hypr::move_window(&address, &workspace);
-                Err(e)
-            }
+            Ok(()) => {}
+            Err(e) => return Err(e),
         }
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            log::warn!("stash: {e}; cancelling storm");
+            self.after_anim = None;
+            let notify = self.stop_anim();
+            if let Some(s) = notify {
+                api::respond(&s, &api::err_response(&e));
+            }
+            return Err(e);
+        }
+        self.silo.push(SiloEntry {
+            address,
+            workspace,
+            rect: pending.rect,
+            tex_id: pending.tex_id,
+            when: Instant::now(),
+        });
+        self.after_anim = None;
+        Ok(())
     }
 
     /// Reverse storm: materialize a siloed window back onto its
@@ -1157,6 +1173,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             log::info!("close: storming {} ({})", win.address, win.class);
             match state.begin_capture(Some(win.rect), stream) {
                 Ok(()) => {
+                    state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
                         workspace: win.workspace,
