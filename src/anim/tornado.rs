@@ -60,12 +60,31 @@ pub struct TornadoAnim {
     /// bottom-center — the window gets sucked INTO the tornado instead
     /// of the storm hugging the window.
     centered: bool,
-    /// The window shatters into fragments that fly into the funnel
-    /// (no flat window quad).
-    deconstruct: bool,
+    style: crate::gpu::StormStyle,
 }
 
 impl TornadoAnim {
+    fn with_style(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+        centered: bool,
+        style: crate::gpu::StormStyle,
+    ) -> Self {
+        Self {
+            texture,
+            rect,
+            buffer,
+            params,
+            duration,
+            reverse: false,
+            centered,
+            style,
+        }
+    }
+
     pub fn new(
         texture: wgpu::Texture,
         rect: [f32; 4],
@@ -73,37 +92,32 @@ impl TornadoAnim {
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self {
-            texture,
-            rect,
-            buffer,
-            params,
-            duration,
-            reverse: false,
-            centered: false,
-            deconstruct: false,
-        }
+        Self::with_style(texture, rect, buffer, params, duration, false, crate::gpu::StormStyle::Flat)
     }
 
-    /// Close style: storm at screen center, window deconstructs into
-    /// pieces and is sucked in.
-    pub fn centered_deconstruct(
+    /// Close style: storm at screen center, window liquefies into the
+    /// bottom portal (macOS genie reference).
+    pub fn genie(
         texture: wgpu::Texture,
         rect: [f32; 4],
         buffer: [f32; 2],
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self {
-            texture,
-            rect,
-            buffer,
-            params,
-            duration,
-            reverse: false,
-            centered: true,
-            deconstruct: true,
-        }
+        Self::with_style(texture, rect, buffer, params, duration, true, crate::gpu::StormStyle::Genie)
+    }
+
+    /// Close style, shatter variant: fragments fly into the funnel
+    /// (alternative to genie — Brian picks).
+    #[allow(dead_code)]
+    pub fn centered_pieces(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self::with_style(texture, rect, buffer, params, duration, true, crate::gpu::StormStyle::Pieces)
     }
 
     pub fn reversed(
@@ -113,16 +127,13 @@ impl TornadoAnim {
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self {
-            texture,
-            rect,
-            buffer,
-            params,
-            duration,
-            reverse: true,
-            centered: false,
-            deconstruct: false,
-        }
+        Self::with_style(texture, rect, buffer, params, duration, true, crate::gpu::StormStyle::Flat)
+            .reverse_timeline()
+    }
+
+    fn reverse_timeline(mut self) -> Self {
+        self.reverse = true;
+        self
     }
 
     /// Storm geometry. Window-local by default; `centered` puts the
@@ -180,7 +191,7 @@ impl Animation for TornadoAnim {
         ops.push(DrawOp::Tornado {
             texture: &self.texture,
             uniforms: Box::new(uniforms),
-            deconstruct: self.deconstruct,
+            style: self.style,
         });
         true
     }
