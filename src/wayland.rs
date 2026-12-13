@@ -44,6 +44,13 @@ use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
 use crate::gpu::{self, Capture, DrawOp, Gpu};
+use crate::hypr;
+
+/// The hidden workspace storm-closed windows wait in.
+const SILO_WS: &str = "special:storm";
+/// Open flow: move the real window back this long before the end (the
+/// ghost raster is complete by then; the swap is invisible).
+const UNHIDE_LEAD: Duration = Duration::from_millis(250);
 
 /// Poller keys.
 const TOK_WAYLAND: usize = 0;
@@ -110,6 +117,37 @@ struct PendingCapture {
     started: Instant,
 }
 
+/// A window the storm has hidden in `special:storm`.
+#[derive(Debug, Clone)]
+struct SiloEntry {
+    address: String,
+    /// Workspace to restore to on open (name as Hyprland reports it).
+    workspace: String,
+    /// Capture rect (logical px) — where the ghost and the restored
+    /// window live.
+    rect: api::Rect,
+    tex_id: u64,
+    #[allow(dead_code)] // silo-age ordering lands with M4
+    when: Instant,
+}
+
+/// What to do once the pending capture lands.
+enum AfterCapture {
+    /// Silo the window, storm it, kill it at the end (SUPER+Q).
+    Close { address: String, workspace: String, duration: Duration },
+    /// Silo the window, storm it, keep it hidden (storm-minimize).
+    Stash { address: String, workspace: String, duration: Duration },
+}
+
+/// What to do when the running animation completes.
+enum AnimAfter {
+    /// Kill the siloed window (close flow).
+    Kill { address: String, tex_id: u64 },
+    /// Drop the silo record + texture (open flow — the window was
+    /// already moved back near the end).
+    Drop { address: String, tex_id: u64 },
+}
+
 /// Per-session overlay state (also the sctk dispatch target).
 struct OverlayState {
     registry_state: RegistryState,
@@ -145,6 +183,16 @@ struct OverlayState {
     textures: HashMap<u64, TextureEntry>,
     next_tex_id: u64,
     pending: Option<PendingCapture>,
+
+    /// Windows hidden in `special:storm` (ordered; last = newest).
+    silo: Vec<SiloEntry>,
+    /// Chain: capture just finished → silo + storm this window.
+    after_capture: Option<AfterCapture>,
+    /// Chain: animation just finished → kill/drop the silo record.
+    after_anim: Option<AnimAfter>,
+    /// Open flow: move the real window back at this moment (the ghost
+    /// raster is ~complete by then, so the swap is seamless).
+    pending_unhide: Option<(Instant, SiloEntry)>,
 
     layer_closed: bool,
     shutdown: bool,
@@ -193,6 +241,10 @@ impl OverlayState {
             textures: HashMap::new(),
             next_tex_id: 1,
             pending: None,
+            silo: Vec::new(),
+            after_capture: None,
+            after_anim: None,
+            pending_unhide: None,
             layer_closed: false,
             shutdown: false,
             gpu_error: None,
@@ -259,6 +311,10 @@ impl OverlayState {
         notify: UnixStream,
     ) -> Result<(), String> {
         if self.anim.is_some() {
+            // A superseded lifecycle chain still completes its tail:
+            // un-hide an open mid-flight, kill/drop per the old flow.
+            self.run_pending_unhide();
+            self.run_after_anim();
             let old = self.stop_anim();
             if let Some(s) = old {
                 api::respond(&s, &api::ok_response("superseded"));
@@ -281,12 +337,15 @@ impl OverlayState {
     }
 
     /// Cancel the animation, restore the transparent idle frame and
-    /// return the client that was waiting for "done".
+    /// return the client that was waiting for "done". Any lifecycle
+    /// tail (kill / unhide / silo cleanup) executes here.
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
+        self.run_pending_unhide();
         if self.gpu.is_some() && let Err(e) = self.render_current_frame() {
             log::error!("restoring idle frame failed: {e}");
         }
+        self.run_after_anim();
         self.notify.take()
     }
 
@@ -489,7 +548,25 @@ impl OverlayState {
         };
         self.textures.insert(pending.tex_id, entry);
 
-        api::respond(&pending.notify, &api::captured_response(pending.tex_id, [width, height], &pending.rect));
+        // A lifecycle chain (close/stash) takes the capture from here;
+        // the client's `done` comes at the end of the storm instead.
+        let chained = self.after_capture.take();
+        match chained {
+            Some(AfterCapture::Close { address, workspace, duration }) => {
+                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
+                    log::warn!("close chain failed: {e}");
+                }
+            }
+            Some(AfterCapture::Stash { address, workspace, duration }) => {
+                if let Err(e) = self.execute_stash(&pending, address, workspace, duration) {
+                    log::warn!("stash chain failed: {e}");
+                }
+            }
+            None => {
+                api::respond(&pending.notify,
+                    &api::captured_response(pending.tex_id, [width, height], &pending.rect));
+            }
+        }
         pending.frame.destroy();
         if let Some(b) = pending.buffer.take() {
             b.destroy();
@@ -506,6 +583,194 @@ impl OverlayState {
         if let Some(b) = pending.buffer.take() {
             b.destroy();
         }
+        self.after_capture = None;
+    }
+
+    // -- lifecycle chains (close / stash / open) --------------------------
+
+    /// Execute the action queued for the moment an animation ends.
+    fn run_after_anim(&mut self) {
+        let Some(after) = self.after_anim.take() else { return };
+        match after {
+            AnimAfter::Kill { address, tex_id } => {
+                match hypr::close_window(&address) {
+                    Ok(()) => log::info!("lifecycle: killed {address}"),
+                    Err(e) => log::warn!("kill {address} failed: {e}"),
+                }
+                self.textures.remove(&tex_id);
+                self.silo.retain(|s| s.address != address);
+            }
+            AnimAfter::Drop { address, tex_id } => {
+                log::info!("lifecycle: dropped {address} from silo");
+                self.textures.remove(&tex_id);
+                self.silo.retain(|s| s.address != address);
+            }
+        }
+    }
+
+    /// Open flow: the ghost raster is complete — swap the real window
+    /// back in underneath.
+    fn run_pending_unhide(&mut self) {
+        let due = self
+            .pending_unhide
+            .as_ref()
+            .is_some_and(|(when, _)| *when <= Instant::now());
+        if !due {
+            return;
+        }
+        let Some((_, entry)) = self.pending_unhide.take() else { return };
+        if let Err(e) = hypr::move_window(&entry.address, &entry.workspace) {
+            log::warn!("unhide {} failed: {e}", entry.address);
+        }
+    }
+
+    /// SUPER+Q: storm over the just-captured window, kill at the end.
+    /// Called from finish_capture with the pending capture taken out.
+    /// The client is answered here on any rejection.
+    fn execute_close(
+        &mut self,
+        pending: &PendingCapture,
+        address: String,
+        workspace: String,
+        duration: Duration,
+    ) -> Result<(), String> {
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            api::respond(&pending.notify, &api::err_response(&e));
+            return Err(e);
+        }
+        self.silo.push(SiloEntry {
+            address: address.clone(),
+            workspace: workspace.clone(),
+            rect: pending.rect,
+            tex_id: pending.tex_id,
+            when: Instant::now(),
+        });
+        let texture = match self.textures.get(&pending.tex_id) {
+            Some(e) => e.tex.texture.clone(),
+            None => {
+                let e = "capture tex missing";
+                api::respond(&pending.notify, &api::err_response(e));
+                return Err(e.into());
+            }
+        };
+        let scale = self.scale as f32;
+        let rect_px = [
+            pending.rect.x as f32 * scale,
+            pending.rect.y as f32 * scale,
+            pending.rect.w as f32 * scale,
+            pending.rect.h as f32 * scale,
+        ];
+        let buffer = self.buffer_size();
+        let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
+            TornadoParams::default(), duration);
+        // begin_anim answers the client itself on failure.
+        match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
+            Ok(()) => {
+                self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+                Ok(())
+            }
+            Err(e) => {
+                // Give the window back — the storm never showed.
+                self.silo.pop();
+                let _ = hypr::move_window(&address, &workspace);
+                Err(e)
+            }
+        }
+    }
+
+    /// Storm-minimize: like close but the window survives in the silo.
+    fn execute_stash(
+        &mut self,
+        pending: &PendingCapture,
+        address: String,
+        workspace: String,
+        duration: Duration,
+    ) -> Result<(), String> {
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            api::respond(&pending.notify, &api::err_response(&e));
+            return Err(e);
+        }
+        self.silo.push(SiloEntry {
+            address: address.clone(),
+            workspace: workspace.clone(),
+            rect: pending.rect,
+            tex_id: pending.tex_id,
+            when: Instant::now(),
+        });
+        let texture = match self.textures.get(&pending.tex_id) {
+            Some(e) => e.tex.texture.clone(),
+            None => {
+                let e = "capture tex missing";
+                api::respond(&pending.notify, &api::err_response(e));
+                return Err(e.into());
+            }
+        };
+        let scale = self.scale as f32;
+        let rect_px = [
+            pending.rect.x as f32 * scale,
+            pending.rect.y as f32 * scale,
+            pending.rect.w as f32 * scale,
+            pending.rect.h as f32 * scale,
+        ];
+        let buffer = self.buffer_size();
+        let anim = TornadoAnim::new(texture, rect_px, [buffer.0 as f32, buffer.1 as f32],
+            TornadoParams::default(), duration);
+        match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
+            Ok(()) => {
+                self.after_anim = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.silo.pop();
+                let _ = hypr::move_window(&address, &workspace);
+                Err(e)
+            }
+        }
+    }
+
+    /// Reverse storm: materialize a siloed window back onto its
+    /// workspace. No capture — the stored texture is the source.
+    fn execute_open(
+        &mut self,
+        address: Option<String>,
+        duration: Duration,
+        notify: UnixStream,
+    ) -> Result<(), String> {
+        let idx = match address {
+            Some(a) => self.silo.iter().position(|s| s.address == a),
+            None if !self.silo.is_empty() => Some(self.silo.len() - 1),
+            _ => None,
+        };
+        let Some(idx) = idx else {
+            api::respond(&notify, &api::err_response("silo is empty (stash a window first)"));
+            return Ok(());
+        };
+        let entry = self.silo[idx].clone();
+        let Some(stored) = self.textures.get(&entry.tex_id) else {
+            api::respond(&notify, &api::err_response("siloed capture texture is gone"));
+            return Ok(());
+        };
+        let scale = self.scale as f32;
+        let rect_px = [
+            entry.rect.x as f32 * scale,
+            entry.rect.y as f32 * scale,
+            entry.rect.w as f32 * scale,
+            entry.rect.h as f32 * scale,
+        ];
+        let buffer = self.buffer_size();
+        let anim = TornadoAnim::reversed(stored.tex.texture.clone(), rect_px,
+            [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
+        // The real window returns just before the storm finishes; the
+        // ghost raster is complete underneath it by then.
+        let unhide_at = Instant::now() + duration.saturating_sub(UNHIDE_LEAD);
+        self.pending_unhide = Some((unhide_at, entry.clone()));
+        self.after_anim = Some(AnimAfter::Drop {
+            address: entry.address.clone(),
+            tex_id: entry.tex_id,
+        });
+        self.begin_anim(Box::new(anim), notify)
     }
 }
 
@@ -712,7 +977,10 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
             log::warn!("frame render failed: {e}");
         }
 
-        // Animation finished?
+        // Open flow: ghost complete — bring the real window back.
+        state.run_pending_unhide();
+
+        // Animation finished? (Its lifecycle tail runs in stop_anim.)
         if state
             .anim_deadline()
             .is_some_and(|deadline| deadline <= Instant::now())
@@ -737,7 +1005,8 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         }
     };
 
-    // Answer a client that was still waiting for "done" / a capture.
+    // Answer a client that was still waiting for "done" / a capture,
+    // and run any lifecycle tail (a close mid-storm still kills).
     if let Some(s) = state.stop_anim() {
         api::respond(&s, &api::err_response("daemon session ended"));
     }
@@ -864,7 +1133,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     )) as Box<dyn Animation>)
                 }
                 other => Err(format!(
-                    "unknown anim {other:?} (M2 supports \"ghost\", \"tornado\")"
+                    "unknown anim {other:?} (M3 supports \"ghost\", \"tornado\")"
                 )),
             };
             match result {
@@ -874,6 +1143,54 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     }
                 }
                 Err(e) => api::respond(&stream, &api::err_response(&e)),
+            }
+        }
+        api::Request::Close { duration_ms } => {
+            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            let win = match hypr::focused_window() {
+                Ok(w) => w,
+                Err(e) => {
+                    api::respond(&stream, &api::err_response(&e));
+                    return;
+                }
+            };
+            log::info!("close: storming {} ({})", win.address, win.class);
+            match state.begin_capture(Some(win.rect), stream) {
+                Ok(()) => {
+                    state.after_capture = Some(AfterCapture::Close {
+                        address: win.address,
+                        workspace: win.workspace,
+                        duration,
+                    });
+                }
+                Err(e) => log::warn!("close rejected: {e}"),
+            }
+        }
+        api::Request::Stash { duration_ms } => {
+            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            let win = match hypr::focused_window() {
+                Ok(w) => w,
+                Err(e) => {
+                    api::respond(&stream, &api::err_response(&e));
+                    return;
+                }
+            };
+            log::info!("stash: storming {} ({})", win.address, win.class);
+            match state.begin_capture(Some(win.rect), stream) {
+                Ok(()) => {
+                    state.after_capture = Some(AfterCapture::Stash {
+                        address: win.address,
+                        workspace: win.workspace,
+                        duration,
+                    });
+                }
+                Err(e) => log::warn!("stash rejected: {e}"),
+            }
+        }
+        api::Request::Open { address, duration_ms } => {
+            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            if let Err(e) = state.execute_open(address, duration, stream) {
+                log::warn!("open rejected: {e}");
             }
         }
         api::Request::Stop => {
@@ -915,6 +1232,10 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "buffer_size": [w, h],
                 "anim": if state.anim.is_some() { json!("anim") } else { json!(null) },
                 "textures": textures,
+                "silo": state.silo.iter().map(|s| json!({
+                    "address": s.address,
+                    "workspace": s.workspace,
+                })).collect::<Vec<_>>(),
                 "capturing": state.pending.is_some(),
             });
             api::respond(&stream, &body.to_string());
