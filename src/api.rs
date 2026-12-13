@@ -1,0 +1,243 @@
+//! Unix-socket JSON API + CLI client.
+//!
+//! Socket: `$XDG_RUNTIME_DIR/stormd.sock` (override: `STORMD_SOCKET`).
+//!
+//! Requests (one JSON object, newline-terminated):
+//!   {"cmd":"flash","color":"red","duration_ms":600}
+//!   {"cmd":"stop"}
+//!   {"cmd":"status"}
+//!   {"cmd":"shutdown"}
+//!
+//! Responses (one JSON object per reply):
+//!   {"ok":true,"event":"done"}          flash completed (reply waits for it)
+//!   {"ok":true,"event":"superseded"}    this flash was replaced by a newer one
+//!   {"ok":false,"error":"..."}          request failed
+//!
+//! The `flash` shape anticipates the full protocol from the spec
+//! (`{"cmd":"play","anim":"tornado","rect":{...},"tex":<id>,...}`) —
+//! capture textures + rects arrive with M1/M2.
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::json;
+
+/// Default flash duration (matches the spec's example animation length).
+pub const DEFAULT_DURATION_MS: u64 = 600;
+
+/// Hard cap so a bad client can't pin the overlay forever.
+pub const MAX_DURATION_MS: u64 = 60_000;
+
+pub fn socket_path() -> PathBuf {
+    if let Ok(p) = std::env::var("STORMD_SOCKET") {
+        return PathBuf::from(p);
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(dir).join("stormd.sock")
+}
+
+/// Bind the API socket, refusing to run twice and cleaning up stale
+/// sockets from a dead daemon.
+pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(std::io::Error::other(format!(
+                "stormd is already running (socket {} answers)",
+                path.display()
+            )));
+        }
+        // Stale socket from a dead daemon — remove and rebind.
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    UnixListener::bind(path)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    /// Fill the overlay with a color for a duration, then return to
+    /// transparent idle.
+    Flash {
+        color: ColorSpec,
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
+    /// Cancel any running animation.
+    Stop,
+    /// Daemon info.
+    Status,
+    /// Stop the daemon (mainly for tests / manual lifecycle control).
+    Shutdown,
+}
+
+fn default_duration_ms() -> u64 {
+    DEFAULT_DURATION_MS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ColorSpec {
+    /// [r, g, b, a] — 0..1
+    Rgba([f32; 4]),
+    /// [r, g, b] — 0..1
+    Rgb([f32; 3]),
+    /// name | #hex
+    Named(String),
+}
+
+impl ColorSpec {
+    pub fn resolve(&self) -> Result<[f32; 4], String> {
+        match self {
+            ColorSpec::Rgba([r, g, b, a]) => Ok([clamp(*r), clamp(*g), clamp(*b), clamp(*a)]),
+            ColorSpec::Rgb([r, g, b]) => Ok([clamp(*r), clamp(*g), clamp(*b), 1.0]),
+            ColorSpec::Named(s) => resolve_named(s),
+        }
+    }
+}
+
+fn clamp(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+fn resolve_named(s: &str) -> Result<[f32; 4], String> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        return resolve_hex(hex);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "red" => Ok([1.0, 0.0, 0.0, 1.0]),
+        "green" => Ok([0.0, 1.0, 0.0, 1.0]),
+        "blue" => Ok([0.0, 0.0, 1.0, 1.0]),
+        "white" => Ok([1.0, 1.0, 1.0, 1.0]),
+        "black" => Ok([0.0, 0.0, 0.0, 1.0]),
+        "yellow" => Ok([1.0, 1.0, 0.0, 1.0]),
+        "cyan" => Ok([0.0, 1.0, 1.0, 1.0]),
+        "magenta" => Ok([1.0, 0.0, 1.0, 1.0]),
+        "orange" => Ok([1.0, 0.55, 0.0, 1.0]),
+        "purple" => Ok([0.5, 0.0, 0.5, 1.0]),
+        "pink" => Ok([1.0, 0.41, 0.71, 1.0]),
+        "gray" | "grey" => Ok([0.5, 0.5, 0.5, 1.0]),
+        "transparent" => Ok([0.0, 0.0, 0.0, 0.0]),
+        other => Err(format!(
+            "unknown color {other:?} — use a name, #hex, or [r,g,b(,a)] array"
+        )),
+    }
+}
+
+fn resolve_hex(hex: &str) -> Result<[f32; 4], String> {
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("bad hex color #{hex}"));
+    }
+    let byte = |n: &str| -> Result<f32, String> {
+        u8::from_str_radix(n, 16)
+            .map(|v| v as f32 / 255.0)
+            .map_err(|_| format!("bad hex color #{hex}"))
+    };
+    // #rgb #rgba #rrggbb #rrggbbaa — short forms duplicate each nibble.
+    let parts: Vec<String> = if hex.len() <= 4 {
+        hex.chars().map(|c| c.to_string().repeat(2)).collect()
+    } else {
+        (0..hex.len()).step_by(2).take_while(|&i| i + 2 <= hex.len()).map(|i| hex[i..i + 2].to_string()).collect()
+    };
+    match parts.len() {
+        3 => Ok([byte(&parts[0])?, byte(&parts[1])?, byte(&parts[2])?, 1.0]),
+        4 => Ok([byte(&parts[0])?, byte(&parts[1])?, byte(&parts[2])?, byte(&parts[3])?]),
+        _ => Err(format!("unsupported hex color #{hex} (use #rgb, #rgba, #rrggbb, #rrggbbaa)")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+pub fn ok_response(event: &str) -> String {
+    json!({ "ok": true, "event": event }).to_string()
+}
+
+pub fn done_response() -> String {
+    ok_response("done")
+}
+
+pub fn err_response(error: &str) -> String {
+    json!({ "ok": false, "error": error }).to_string()
+}
+
+/// Write one JSON response line to a client.
+pub fn respond(stream: &UnixStream, line: &str) {
+    // Responses can arrive long after the request; restore blocking mode.
+    let _ = stream.set_nonblocking(false);
+    let mut out = line.as_bytes().to_vec();
+    out.push(b'\n');
+    // `&UnixStream` implements Write.
+    let mut sink = stream;
+    let _ = sink.write_all(&out).and_then(|_| sink.flush());
+}
+
+// ---------------------------------------------------------------------------
+// CLI client
+// ---------------------------------------------------------------------------
+
+/// Send a request to the daemon and print its reply. Returns a process
+/// exit code. `flash` blocks until the animation completes.
+pub fn run_client(request: &serde_json::Value) -> i32 {
+    let path = socket_path();
+    let mut stream = None;
+    // Retry ~2.5 s: the daemon may still be starting up.
+    for _ in 0..25 {
+        match UnixStream::connect(&path) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let Some(mut stream) = stream else {
+        eprintln!("stormd: cannot connect to {} (daemon running?)", path.display());
+        return 2;
+    };
+
+    if let Err(e) = stream
+        .write_all(request.to_string().as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+    {
+        eprintln!("stormd: send failed: {e}");
+        return 2;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+
+    let mut resp = String::new();
+    if let Err(e) = stream.read_to_string(&mut resp) {
+        eprintln!("stormd: read failed: {e}");
+        return 2;
+    }
+    let line = resp.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(v) if v.get("ok") == Some(&json!(true)) => {
+            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                println!("{pretty}");
+            }
+            0
+        }
+        Ok(v) => {
+            let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("request failed");
+            eprintln!("stormd: {err}");
+            1
+        }
+        Err(_) => {
+            eprintln!("stormd: unparsable daemon response: {resp:?}");
+            2
+        }
+    }
+}

@@ -1,0 +1,123 @@
+//! stormd — compositor-independent animation overlay daemon (M0 skeleton).
+//!
+//! One binary, two roles (hyprctl-style):
+//!   stormd daemon                 run the daemon (foreground; systemd unit
+//!                                 handles Restart=on-failure in production)
+//!   stormd flash <color> [ms]     flash the overlay over the API
+//!   stormd status | stop | shutdown
+//!
+//! M0 deliverable: `stormd flash red` paints the screen red briefly.
+//! M1 adds window capture, M2 the tornado, M3 the hyprland lifecycle.
+
+mod anim;
+mod api;
+mod gpu;
+mod wayland;
+
+use std::process::ExitCode;
+
+use serde_json::json;
+
+const HELP: &str = "\
+stormd {version} — animation overlay daemon (M0)
+
+USAGE:
+  stormd [daemon]              run the daemon (foreground)
+  stormd flash <color> [ms]    flash the overlay; waits for completion
+  stormd status                daemon state
+  stormd stop                  cancel the running animation
+  stormd shutdown              stop the daemon
+
+COLORS:
+  red green blue white black yellow cyan magenta orange purple pink gray
+  transparent | #rgb #rgba #rrggbb #rrggbbaa | [r,g,b(,a)]  (0..1)
+
+ENV:
+  STORMD_SOCKET   socket path (default $XDG_RUNTIME_DIR/stormd.sock)
+  WGPU_BACKEND    vulkan | gl     (default: vulkan, gl fallback)
+  RUST_LOG        log filter      (default: info)
+";
+
+fn main() -> ExitCode {
+    // Daemons should say something on startup without extra env config.
+    if std::env::var("RUST_LOG").is_err() {
+        // SAFETY: single-threaded at this point (env_logger not yet built).
+        unsafe { std::env::set_var("RUST_LOG", "info") };
+    }
+    env_logger::init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("daemon") => daemon(),
+        Some("flash") if args.len() >= 2 => {
+            // Colors may be names ("red"), hex ("#ff8800"), or JSON
+            // arrays ("[0.2,0.4,0.9,0.5]") — pass arrays through as JSON.
+            let color: serde_json::Value =
+                serde_json::from_str(&args[1]).unwrap_or_else(|_| json!(args[1]));
+            let mut req = json!({"cmd": "flash", "color": color});
+            if let Some(ms) = args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("flash") => {
+            eprintln!("usage: stormd flash <color> [duration_ms]");
+            ExitCode::FAILURE
+        }
+        Some("status") => ExitCode::from(api::run_client(&json!({"cmd": "status"})) as u8),
+        Some("stop") => ExitCode::from(api::run_client(&json!({"cmd": "stop"})) as u8),
+        Some("shutdown") => ExitCode::from(api::run_client(&json!({"cmd": "shutdown"})) as u8),
+        Some("-h" | "--help" | "help") => {
+            print!("{}", HELP.replace("{version}", env!("CARGO_PKG_VERSION")));
+            ExitCode::SUCCESS
+        }
+        Some("--version" | "version") => {
+            println!("stormd {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("stormd: unknown command {other:?}\n\n{}", HELP.replace("{version}", env!("CARGO_PKG_VERSION")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The daemon: bind the API socket, then loop wayland sessions until a
+/// Shutdown request. A dead compositor connection (hyprland restart,
+/// session end) is retried with a short backoff.
+fn daemon() -> ExitCode {
+    let path = api::socket_path();
+    let listener = match api::bind_socket(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("cannot bind {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    log::info!("stormd {} listening on {}", env!("CARGO_PKG_VERSION"), path.display());
+
+    loop {
+        let session_listener = match listener.try_clone() {
+            Ok(l) => l,
+            Err(e) => {
+                log::error!("cannot clone listener: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match wayland::run_session(session_listener) {
+            Ok(wayland::LoopExit::Shutdown) => break,
+            Ok(reason) => {
+                log::warn!("wayland session ended ({reason:?}); reconnecting in 1 s");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            Err(e) => {
+                log::error!("wayland session failed: {e}; reconnecting in 1 s");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&path);
+    log::info!("stormd stopped");
+    ExitCode::SUCCESS
+}
