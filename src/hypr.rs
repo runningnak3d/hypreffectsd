@@ -99,8 +99,11 @@ pub fn window_by_address(address: &str) -> Result<WindowInfo, String> {
 /// Silently teleport a window to a workspace (`"special:storm"`…).
 pub fn move_window(address: &str, workspace: &str) -> Result<(), String> {
     // Addresses are `0x` + hex — safe to inline into the Lua chunk.
+    // `silent` keeps the view on the current workspace: without it the
+    // compositor switches to the target workspace (a lone siloed window
+    // reads as "the window went fullscreen").
     eval(&format!(
-        "hl.dispatch(hl.dsp.window.move({{ address = '{}', workspace = '{}' }}))",
+        "hl.dispatch(hl.dsp.window.move({{ address = '{}', workspace = '{}', silent = true }}))",
         address, workspace
     ))
 }

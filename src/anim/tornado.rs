@@ -131,11 +131,14 @@ impl TornadoAnim {
     fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
         let (axis_x, mouth_y, drain_y, r_mouth) = if self.centered {
+            // Bottom-portal proportions (Brian spec): the vortex occupies
+            // the bottom sixth of the screen, centered — a drain opens at
+            // the bottom and sucks the window in.
             (
                 w * 0.5,
-                h * 0.10,
-                h * 0.94 - self.params.tip_depth,
-                (w * 0.26).max(320.0) * self.params.width,
+                h * (5.0 / 6.0),
+                h * 0.985 - self.params.tip_depth,
+                (w / 12.0).max(110.0) * self.params.width,
             )
         } else {
             let axis_x = self.rect[0] + self.rect[2] * 0.5;
