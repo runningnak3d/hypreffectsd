@@ -1,0 +1,253 @@
+// tornado — the 3D storm (M2).
+//
+// A screen-aligned perspective camera (D px out of the screen; z=0
+// projects 1:1 onto overlay pixels, so the storm stays anchored to the
+// window rect). Geometry is parametric: the vertex shader rebuilds the
+// funnel from genie's math every frame — S-snake axis, concave taper
+// (h^0.62), live turbulence, form/collapse lifecycle. Fragments shade
+// genie-style: rotating striations, FBM billows, backlit wisps, the
+// window's own colors streaming down the column, drain debris + rim
+// glow. Everything outputs premultiplied.
+
+struct Storm {
+    rect: vec4<f32>,     // window rect x,y,w,h (buffer px)
+    out_time: vec4<f32>, // overlay W, H, time_s, progress
+    geom: vec4<f32>,     // axis_x, mouth_y, r_mouth, drain_y
+    params: vec4<f32>,   // twist, turbulence, darkness, feed
+    params2: vec4<f32>,  // bands, width, horizon, rim_glow
+};
+
+@group(0) @binding(0) var<uniform> st: Storm;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+const CAM_D: f32 = 2200.0;
+const STORM_DARK = vec3<f32>(0.07, 0.08, 0.115);
+const STORM_LIGHT = vec3<f32>(0.24, 0.27, 0.34);
+
+// ---- genie noise (ported verbatim) -----------------------------------
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(p * vec2(0.3183099, 0.7153988));
+    q += dot(q, q.yx + 19.19);
+    return fract((q.x + q.y) * q.x);
+}
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+fn fbm(p: vec2<f32>) -> f32 {
+    return vnoise(p) * 0.55 + vnoise(p * 2.3 + 11.0) * 0.28
+         + vnoise(p * 5.1 + 29.0) * 0.17;
+}
+
+// smoothstep that tolerates reversed edges (genie used GLSL's de-facto
+// inverted behavior; WGSL leaves sstep(low>high) indeterminate)
+fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// ---- funnel math (genie port) -----------------------------------------
+// S-snake: thin end (drain, h→0) snakes hard, mouth stays put.
+fn snake(h: f32, t: f32, turb: f32, form: f32) -> f32 {
+    let amp = mix(14.0, 90.0, (1.0 - h) * (1.0 - h)) * (0.4 + 0.6 * turb);
+    return (sin(h * 5.5 + t * 1.3) * amp
+            + fbm(vec2(h * 3.0, t * 0.9)) * 40.0 * (1.0 - h))
+         * sstep(1.02, 0.2, h) * form;
+}
+// concave taper: wide mouth, thin rope at the drain
+fn funnel_radius(h: f32, r_mouth: f32, form: f32, collapse: f32) -> f32 {
+    let r = mix(7.0, r_mouth, pow(clamp(h, 0.0, 1.0), 0.62));
+    return r * form * (1.0 - 0.85 * collapse);
+}
+fn axis_x(h: f32, t: f32, turb: f32, form: f32) -> f32 {
+    return st.geom.x + snake(h, t, turb, form);
+}
+fn axis_y(h: f32, collapse: f32) -> f32 {
+    // collapse drags the mouth down into the drain
+    return mix(st.geom.w, st.geom.y, h) + collapse * h * h * 80.0;
+}
+
+// screen-aligned perspective: z=0 maps 1:1 to overlay pixels
+fn to_clip(p: vec3<f32>) -> vec4<f32> {
+    let w = st.out_time.x;
+    let h = st.out_time.y;
+    let persp = CAM_D / (CAM_D - p.z);
+    let nx = (p.x - w * 0.5) / (w * 0.5) * persp;
+    let ny = -(p.y - h * 0.5) / (h * 0.5) * persp;
+    return vec4<f32>(nx, ny, 0.0, 1.0);
+}
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) h: f32,
+    @location(1) theta: f32,
+    @location(2) uv: vec2<f32>,
+    @location(3) aux: vec2<f32>,   // x: kind, y: kind extra
+};
+
+@vertex
+fn vs(
+    @location(0) h: f32,
+    @location(1) theta: f32,
+    @location(2) kind: f32,
+    @location(3) uv: vec2<f32>,
+    @location(4) aux: vec2<f32>,
+) -> VOut {
+    let t = st.out_time.z;
+    let p = st.out_time.w;
+    let form = sstep(0.02, 0.16, p);
+    let collapse = sstep(0.86, 1.0, p);
+    let feed_gate = sstep(0.04, 0.42, p);
+
+    var out: VOut;
+    out.h = h;
+    out.theta = theta;
+    out.uv = uv;
+    out.aux = vec2<f32>(kind, aux.y);
+
+    if (kind < 0.5) {
+        // window quad: shrink into the mouth + wobble (genie port)
+        let rect = st.rect;
+        var world = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
+        let mouth = vec2<f32>(axis_x(0.5, t, st.params.y, form),
+                              mix(st.geom.y, st.geom.w, 0.1));
+        let shrink = 1.0 - st.params.w * feed_gate * 0.95;
+        world = mouth + (world - mouth) * shrink;
+        let wob = vec2<f32>(
+            vnoise(world / 15.0 + vec2<f32>(0.0, t * 2.4)),
+            vnoise(world / 15.0 + vec2<f32>(8.2, t * 1.9))) - vec2<f32>(0.5);
+        world += wob * 26.0 * st.params.w * feed_gate * st.params.y;
+        out.pos = to_clip(vec3<f32>(world, 0.0));
+        return out;
+    }
+
+    if (kind < 1.5) {
+        // funnel tube surface
+        let r0 = funnel_radius(h, st.geom.z, form, collapse);
+        let y = axis_y(h, collapse);
+        let tear = (fbm(vec2<f32>(y / 22.0 + t * 1.4, cos(theta) * 20.0)) - 0.5)
+                 * r0 * 0.35 * (0.5 + 0.8 * h);
+        let r = r0 + tear;
+        let ax = axis_x(h, t, st.params.y, form);
+        let world = vec3<f32>(ax + r * cos(theta), y, r * sin(theta));
+        out.pos = to_clip(world);
+        return out;
+    }
+
+    if (kind < 2.5) {
+        // helical streamer strip on the column surface
+        let spin = t * (1.4 + st.params.x * 0.3);
+        let th = theta + spin * (0.6 + 0.8 * h);
+        let r0 = funnel_radius(h, st.geom.z, form, collapse);
+        let r = r0 * 1.04 + aux.y * (5.0 + r0 * 0.05);
+        let ax = axis_x(h, t, st.params.y, form);
+        let y = axis_y(h, collapse);
+        let world = vec3<f32>(ax + r * cos(th), y + sin(th * 2.0) * 3.0, r * sin(th));
+        out.pos = to_clip(world);
+        return out;
+    }
+
+    // drain debris billboard (kind 3): orbit in 3D, screen-space expand
+    let phase = aux.x;
+    let frac = aux.y;
+    let ang = phase + t * (1.8 + frac * 1.6);
+    let rr = (26.0 + frac * 160.0) * form * (1.0 - 0.65 * collapse);
+    let cy = st.geom.w - 12.0 - frac * 46.0 + sin(t * 2.2 + phase * 7.0) * 12.0;
+    let center = vec3<f32>(
+        axis_x(0.0, t, st.params.y, form) + cos(ang) * rr,
+        cy,
+        sin(ang) * rr * 0.55,
+    );
+    let persp = CAM_D / (CAM_D - center.z);
+    let size = (4.0 + frac * 11.0) * persp;
+    out.pos = to_clip(center);
+    out.pos.x += uv.x * size / (st.out_time.x * 0.5);
+    out.pos.y -= uv.y * size / (st.out_time.y * 0.5);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+    let kind = in.aux.x;
+    let t = st.out_time.z;
+    let p = st.out_time.w;
+    let form = sstep(0.02, 0.16, p);
+    let collapse = sstep(0.86, 1.0, p);
+    let dim = select(1.0, 0.45, !ff); // far side of the tube reads darker
+
+    if (kind < 0.5) {
+        // window raster: genie shrink (vertex) + fragment tear/erosion
+        var suv = in.uv;
+        suv += (vec2<f32>(
+                    vnoise(in.uv * 9.0 + vec2<f32>(0.0, t * 2.4)),
+                    vnoise(in.uv * 9.0 + vec2<f32>(3.7, t * 1.9))) - vec2<f32>(0.5))
+             * 0.03 * st.params.w;
+        let s = textureSampleLevel(tex, samp, clamp(suv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
+        // rows eaten from the bottom (drain side) as the feed advances
+        let eaten = sstep(0.55, 1.02,
+            in.uv.y * (0.6 + 0.9 * st.params.w * sstep(0.04, 0.5, p)));
+        let win_a = s.a * (1.0 - eaten)
+            * (1.0 - 0.35 * sstep(0.55, 1.0, p) * st.params.w);
+        let a = clamp(win_a * form, 0.0, 1.0);
+        return vec4<f32>(vec3<f32>(s.rgb) * a, a);
+    }
+
+    if (kind < 1.5) {
+        // genie column shading over (h, θ)
+        let facing = abs(sin(in.theta));
+        let edge = sstep(0.0, 0.55, facing);
+        let stripe = sin(cos(in.theta) * (0.05 + 0.012 * st.params2.x)
+                         + in.h * 7.0 - t * (1.4 + st.params.x * 0.3));
+        let billow = fbm(vec2<f32>(in.theta * 2.2 + in.h * 8.0 - t * 1.1,
+                                   in.h * 6.0 - t * 2.0));
+        let wisp_n = fbm(vec2<f32>(in.theta * 1.7 + t * 1.2,
+                                   in.h * 9.0 - t * 2.4) + st.params.x * 3.0);
+        let body_a = (0.34 + 0.62 * edge) * (0.5 + 0.5 * wisp_n);
+        let dens = body_a * (0.66 + 0.2 * stripe + 0.30 * billow);
+        let shade = mix(0.45, 1.0, sstep(0.0, 1.0, in.h));
+        var fcol = mix(STORM_DARK, STORM_LIGHT,
+                       clamp(0.25 + 0.5 * wisp_n + 0.25 * billow, 0.0, 1.0)) * shade;
+        // the window's own material wraps in as bright backlit streamers
+        let feed_uv = vec2<f32>(clamp(0.5 + cos(in.theta) * 0.45, 0.03, 0.97),
+                                clamp(1.0 - in.h, 0.02, 0.98));
+        let tint = textureSampleLevel(tex, samp, feed_uv, 0.0);
+        let tint_l = max(tint.a, 0.04);
+        let tint_c = vec3<f32>(tint.rgb) / tint_l;
+        let streamer = sstep(0.35, 0.95, in.h) * (0.5 + 0.5 * billow);
+        fcol = mix(fcol, tint_c * 1.1 + vec3<f32>(0.05),
+                   0.5 * streamer * tint_l * st.params.w);
+        let tip_fade = 1.0 - collapse * sstep(0.9, 1.0, in.h);
+        let a = clamp(dens, 0.0, 1.0) * st.params.z * form * dim * tip_fade;
+        return vec4<f32>(fcol * a, a);
+    }
+
+    if (kind < 2.5) {
+        // streamer strip: window pixels flowing down, thinning as they fall
+        let suv = vec2<f32>(
+            clamp(0.12 + 0.76 * in.aux.y * 0.5, 0.02, 0.98),
+            clamp(1.0 - in.uv.x - t * 0.05, 0.02, 0.98));
+        let s = textureSampleLevel(tex, samp, suv, 0.0);
+        let flicker = 0.6 + 0.4 * fbm(vec2<f32>(in.uv.x * 6.0 - t * 3.0,
+                                                 in.aux.x * 9.0));
+        let width_edge = 1.0 - in.uv.y * in.uv.y;
+        let a = clamp(s.a * st.params.w * form
+                      * (1.0 - in.uv.x * 0.55) * flicker * width_edge, 0.0, 1.0)
+              * (1.0 - 0.5 * sstep(0.86, 1.0, p));
+        let col = vec3<f32>(s.rgb) * 1.25 + vec3<f32>(0.06);
+        return vec4<f32>(col * a, a);
+    }
+
+    // drain debris sprite
+    let d = length(in.uv);
+    let swirl = fbm(vec2<f32>(in.aux.y * 12.0, t * 1.5));
+    let a = sstep(1.0, 0.2, d) * (0.3 + 0.55 * swirl)
+          * st.params.z * form;
+    let col = mix(STORM_LIGHT, STORM_DARK, 0.55)
+            * (1.0 + st.params2.w * 0.6 * (0.5 + 0.5 * swirl));
+    return vec4<f32>(col * a, a);
+}

@@ -105,6 +105,23 @@ fn main() -> ExitCode {
             eprintln!("usage: stormd ghost <tex> [ms]");
             ExitCode::FAILURE
         }
+        Some("tornado") if args.len() >= 2 => match args[1].parse::<u64>() {
+            Ok(tex) => {
+                let mut req = json!({"cmd": "play", "anim": "tornado", "tex": tex});
+                if let Some(ms) = args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                    req["duration_ms"] = json!(ms);
+                }
+                ExitCode::from(api::run_client(&req) as u8)
+            }
+            Err(_) => {
+                eprintln!("usage: stormd tornado <tex> [ms]");
+                ExitCode::FAILURE
+            }
+        },
+        Some("tornado") => {
+            eprintln!("usage: stormd tornado <tex> [ms]");
+            ExitCode::FAILURE
+        }
         Some("release") if args.len() == 2 => match args[1].parse::<u64>() {
             Ok(t) => ExitCode::from(api::run_client(&json!({"cmd": "release", "tex": t})) as u8),
             Err(_) => {

@@ -1,0 +1,115 @@
+//! `tornado` — M2: the storm. A real 3D funnel over the overlay:
+//! perspective camera, parametric tube mesh along genie's S-snake axis,
+//! helical window-content streamers, drain debris billboards, and the
+//! captured window itself shrinking into the mouth.
+//!
+//! Geometry is parametric: vertices carry (h, θ, kind, uv, aux) and the
+//! vertex shader computes world position every frame — live turbulence,
+//! form and collapse fall out of uniforms, the mesh never changes.
+
+use std::time::Duration;
+
+use crate::gpu::{DrawOp, StormUniforms};
+
+use super::Animation;
+
+/// Tuning knobs (spec: twist/width/darkness/feed/turbulence/bands +
+/// genie's horizon/rim_glow/tip_depth).
+#[derive(Debug, Clone, Copy)]
+pub struct TornadoParams {
+    pub twist: f32,
+    pub bands: f32,
+    pub darkness: f32,
+    pub feed: f32,
+    pub turbulence: f32,
+    pub width: f32,
+    pub horizon: f32,
+    pub rim_glow: f32,
+    pub tip_depth: f32,
+}
+
+impl Default for TornadoParams {
+    fn default() -> Self {
+        Self {
+            twist: 1.0,
+            bands: 3.0,
+            darkness: 1.0,
+            feed: 1.0,
+            turbulence: 1.0,
+            width: 1.0,
+            horizon: 1.0,
+            rim_glow: 0.6,
+            tip_depth: 24.0,
+        }
+    }
+}
+
+pub struct TornadoAnim {
+    texture: wgpu::Texture,
+    /// Window rect in buffer pixels (the capture's rect, scaled).
+    rect: [f32; 4],
+    /// Overlay buffer size.
+    buffer: [f32; 2],
+    params: TornadoParams,
+    duration: Duration,
+}
+
+impl TornadoAnim {
+    pub fn new(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self { texture, rect, buffer, params, duration }
+    }
+
+    /// Genie geometry: column axis at screen center-x, mouth just above
+    /// the window, drain at bottom-center minus tip_depth.
+    fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
+        let (w, h) = (self.buffer[0], self.buffer[1]);
+        let axis_x = w * 0.5;
+        let drain_y = h - self.params.tip_depth;
+        let mouth_y = (self.rect[1] - 30.0).clamp(60.0, drain_y - 260.0);
+        let r_mouth = (self.rect[2] * 0.75).max(160.0) * self.params.width;
+        StormUniforms {
+            rect: self.rect,
+            out_time: [w, h, time_s, progress],
+            geom: [axis_x, mouth_y, r_mouth, drain_y],
+            params: [
+                self.params.twist,
+                self.params.turbulence,
+                self.params.darkness,
+                self.params.feed,
+            ],
+            params2: [
+                self.params.bands,
+                self.params.width,
+                self.params.horizon,
+                self.params.rim_glow,
+            ],
+        }
+    }
+}
+
+impl Animation for TornadoAnim {
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, elapsed: Duration) -> bool {
+        if elapsed >= self.duration {
+            return false;
+        }
+        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let uniforms = self.uniforms(elapsed.as_secs_f32(), progress);
+        ops.push(DrawOp::Clear([0.0; 4]));
+        ops.push(DrawOp::Tornado { texture: &self.texture, uniforms: Box::new(uniforms) });
+        true
+    }
+
+    fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    fn animated(&self) -> bool {
+        true
+    }
+}
