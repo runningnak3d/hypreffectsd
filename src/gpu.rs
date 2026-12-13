@@ -20,6 +20,7 @@ use raw_window_handle::{
 };
 
 const GHOST_SHADER: &str = include_str!("../shaders/ghost.wgsl");
+const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 const MAX_DRAWS: usize = 8;
@@ -32,6 +33,8 @@ pub enum DrawOp<'a> {
     Clear([f32; 4]),
     /// Draw a captured texture at `rect` = [x, y, w, h] in buffer pixels.
     Texture { texture: &'a wgpu::Texture, rect: [f32; 4], alpha: f32 },
+    /// The 3D storm: parametric mesh + window texture + per-frame state.
+    Tornado { texture: &'a wgpu::Texture, uniforms: Box<StormUniforms> },
 }
 
 /// GPU-pushed uniforms for the ghost pipeline.
@@ -42,6 +45,22 @@ struct GhostUniforms {
     rect: [f32; 4],
     /// overlay w,h, global alpha, unused.
     overlay: [f32; 4],
+}
+
+/// GPU-pushed state for the tornado (genie geometry + tuning), 128 B.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct StormUniforms {
+    /// window rect x,y,w,h in buffer pixels.
+    pub rect: [f32; 4],
+    /// overlay W, H, time_s, progress.
+    pub out_time: [f32; 4],
+    /// axis_x, mouth_y, r_mouth, drain_y.
+    pub geom: [f32; 4],
+    /// twist, turbulence, darkness, feed.
+    pub params: [f32; 4],
+    /// bands, width, horizon, rim_glow.
+    pub params2: [f32; 4],
 }
 
 /// The GPU context for one wayland session's overlay surface.
@@ -61,6 +80,10 @@ pub struct Gpu {
     ghost_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
+
+    /// Lazily-built storm assets (shared across tornado animations —
+    /// the parametric mesh never changes, animation lives in uniforms).
+    tornado: Option<TornadoAssets>,
 }
 
 /// A captured window texture, ready for animation modules to reference.
@@ -118,6 +141,11 @@ pub unsafe fn create_gpu(
         ..Default::default()
     }))
     .map_err(|e| format!("wgpu device request failed: {e}"))?;
+    // Validation problems must log, not kill the daemon (wgpu's default
+    // handler panics).
+    let error_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
+        std::sync::Arc::new(|e| log::error!("wgpu error: {e}"));
+    device.on_uncaptured_error(error_handler);
 
     let caps = surface.get_capabilities(&adapter);
     if caps.formats.is_empty() {
@@ -139,12 +167,17 @@ pub unsafe fn create_gpu(
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                // Ghost samples in the fragment stage; the tornado vertex
+                // stage also reads the uniform (funnel math).
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<GhostUniforms>()
-                        as u64),
+                    // Largest consumer wins: the storm struct (5 vec4 =
+                    // 80 B) — the ghost's 32 B binds a bigger range.
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<StormUniforms>() as u64,
+                    ),
                 },
                 count: None,
             },
@@ -234,7 +267,296 @@ pub unsafe fn create_gpu(
         ghost_layout,
         uniforms,
         sampler,
+        tornado: None,
     })
+}
+
+/// Per-vertex data for the storm: parametric, computed into world space
+/// by the vertex shader every frame.
+///
+/// - `h`: height along the funnel (0 = drain, 1 = mouth)
+/// - `theta`: base angle around the axis (streamers add helix in-shader)
+/// - `kind`: 0 window quad, 1 funnel tube, 2 streamer strip, 3 debris
+/// - `uv`: texture/grid coordinates (meaning depends on kind)
+/// - `aux`: kind-dependent extras (debris phase/fraction, streamer seed)
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct StormVertex {
+    h: f32,
+    theta: f32,
+    kind: f32,
+    uv: [f32; 2],
+    aux: [f32; 2],
+}
+
+/// Index ranges into the shared storm mesh, in painter's order.
+pub struct StormPiece {
+    pub first_index: u32,
+    pub count: u32,
+}
+
+const STORM_ATTRS: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0, shader_location: 0 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4, shader_location: 1 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 8, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 3 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 20, shader_location: 4 },
+];
+
+const STORM_VBL: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<StormVertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &STORM_ATTRS,
+};
+
+pub struct TornadoAssets {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    pub window: StormPiece,
+    pub debris: StormPiece,
+    pub tube: StormPiece,
+    pub streamers: StormPiece,
+    pipe_none: wgpu::RenderPipeline,
+    /// cull front → the far side of the tube (drawn dim, behind).
+    pipe_back: wgpu::RenderPipeline,
+    /// cull back → the near side.
+    pipe_front: wgpu::RenderPipeline,
+}
+
+/// Deterministic LCG — no rand dependency needed for debris scatter.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 11
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() % (1 << 24)) as f32 / (1 << 24) as f32
+    }
+}
+
+/// Build the parametric storm mesh. Topology is static forever; all
+/// shape and animation live in uniforms inside the vertex shader.
+fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 4]) {
+    let mut verts: Vec<StormVertex> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let mut first = idx.len() as u32;
+    let window_piece;
+    let debris_piece;
+    let tube_piece;
+    let streamers_piece;
+
+    // -- window quad grid (kind 0): uv = capture coordinates ------------
+    {
+        const SUB_W: u32 = 24;
+        const SUB_H: u32 = 16;
+        let base = verts.len() as u32;
+        for j in 0..=SUB_H {
+            for i in 0..=SUB_W {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 0.0,
+                    uv: [i as f32 / SUB_W as f32, j as f32 / SUB_H as f32],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..SUB_H {
+            for i in 0..SUB_W {
+                let v = base + j * (SUB_W + 1) + i;
+                idx.extend_from_slice(&[v, v + 1, v + SUB_W + 1, v + SUB_W + 1, v + 1, v + SUB_W + 2]);
+            }
+        }
+        window_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- drain debris billboards (kind 3) --------------------------------
+    {
+        const N: u32 = 240;
+        let base = verts.len() as u32;
+        let mut rng = Lcg(0x5eed_cafe_f00d_0001);
+        for _i in 0..N {
+            let phase = rng.unit() * std::f32::consts::TAU;
+            let frac = rng.unit();
+            // four corner vertices per billboard
+            for (cx, cy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 3.0,
+                    uv: [cx, cy],
+                    aux: [phase, frac],
+                });
+            }
+        }
+        for i in 0..N {
+            let v = base + i * 4;
+            idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+        }
+        debris_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- funnel tube (kind 1): rings drain→mouth, wrapped in θ -----------
+    {
+        const SEG_T: u32 = 110;
+        const SEG_R: u32 = 26;
+        let base = verts.len() as u32;
+        for j in 0..=SEG_T {
+            let h = j as f32 / SEG_T as f32;
+            for i in 0..SEG_R {
+                let theta = i as f32 / SEG_R as f32 * std::f32::consts::TAU;
+                verts.push(StormVertex {
+                    h,
+                    theta,
+                    kind: 1.0,
+                    uv: [theta / std::f32::consts::TAU, h],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..SEG_T {
+            for i in 0..SEG_R {
+                let v = base + j * SEG_R + i;
+                let vn = base + j * SEG_R + (i + 1) % SEG_R;
+                let vu = v + SEG_R;
+                let vun = vn + SEG_R;
+                idx.extend_from_slice(&[v, vu, vn, vn, vu, vun]);
+            }
+        }
+        tube_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- helical window-content streamers (kind 2) -----------------------
+    {
+        const STRIPS: u32 = 16;
+        const SEG: u32 = 50;
+        let base = verts.len() as u32;
+        let mut rng = Lcg(0xabcd_1234_5678_9eff);
+        for s in 0..STRIPS {
+            let seed = rng.unit();
+            let theta0 = seed * std::f32::consts::TAU;
+            let helix_turns = 1.5 + seed * 1.5;
+            let row = base + s * (SEG + 1) * 2;
+            for i in 0..=SEG {
+                // h: 1 at the mouth (born from the window) → 0 at the drain
+                let h = 1.0 - i as f32 / SEG as f32;
+                let theta = theta0 + (1.0 - h) * helix_turns * std::f32::consts::TAU;
+                for w in [-1.0f32, 1.0] {
+                    verts.push(StormVertex {
+                        h,
+                        theta,
+                        kind: 2.0,
+                        uv: [h, w],
+                        aux: [seed, w],
+                    });
+                }
+            }
+            for i in 0..SEG {
+                let v = row + i * 2;
+                idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+            }
+        }
+        streamers_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+    }
+
+    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece])
+}
+
+impl Gpu {
+    /// Build (once) the storm mesh + pipelines.
+    fn tornado_assets(&mut self) -> &TornadoAssets {
+        if self.tornado.is_none() {
+            let (verts, idx, pieces) = build_storm_mesh();
+            let vertex = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stormd-tornado-verts"),
+                size: (verts.len() as u64) * std::mem::size_of::<StormVertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(
+                &vertex,
+                0,
+                bytemuck::cast_slice(&verts),
+            );
+            let index = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stormd-tornado-idx"),
+                size: (idx.len() as u64) * 4,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&index, 0, bytemuck::cast_slice(&idx));
+
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("stormd-tornado-shader"),
+                source: wgpu::ShaderSource::Wgsl(TORNADO_SHADER.into()),
+            });
+            let layout =
+                self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("stormd-tornado-layout"),
+                    bind_group_layouts: &[Some(&self.ghost_layout)],
+                    immediate_size: 0,
+                });
+            let make = |cull_mode: Option<wgpu::Face>| -> wgpu::RenderPipeline {
+                self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("stormd-tornado-pipe"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(STORM_VBL)],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let pipe_none = make(None);
+            let pipe_back = make(Some(wgpu::Face::Front));
+            let pipe_front = make(Some(wgpu::Face::Back));
+            let [window, debris, tube, streamers] = pieces;
+            log::info!(
+                "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
+                verts.len(),
+                idx.len(),
+                (window.first_index, window.count),
+                (debris.first_index, debris.count),
+                (tube.first_index, tube.count),
+                (streamers.first_index, streamers.count),
+            );
+            self.tornado = Some(TornadoAssets {
+                vertex,
+                index,
+                window,
+                debris,
+                tube,
+                streamers,
+                pipe_none,
+                pipe_back,
+                pipe_front,
+            });
+        }
+        self.tornado.as_ref().expect("tornado assets built")
+    }
 }
 
 impl Gpu {
@@ -289,7 +611,7 @@ impl Gpu {
             .iter()
             .find_map(|op| match op {
                 DrawOp::Clear(c) => Some(premultiply(*c)),
-                DrawOp::Texture { .. } => None,
+                DrawOp::Texture { .. } | DrawOp::Tornado { .. } => None,
             })
             .map(|c| wgpu::Color {
                 r: c[0] as f64,
@@ -347,9 +669,7 @@ impl Gpu {
                                             wgpu::BufferBinding {
                                                 buffer: &self.uniforms,
                                                 offset: 0,
-                                                size: wgpu::BufferSize::new(
-                                                    std::mem::size_of::<GhostUniforms>() as u64,
-                                                ),
+                                                size: None, // ≥ StormUniforms; slot offset positions it
                                             },
                                         ),
                                     },
@@ -371,6 +691,85 @@ impl Gpu {
                         pass.set_pipeline(&self.ghost_pipeline);
                         pass.set_bind_group(0, &bind_group, &[(slot * UNIFORM_SLOT) as u32]);
                         pass.draw(0..3, 0..1);
+                        slot += 1;
+                    }
+                    DrawOp::Tornado { texture, uniforms } => {
+                        // Ensure built (short mutable borrow), then shared.
+                        self.tornado_assets();
+                        let assets = self.tornado.as_ref().expect("tornado assets built");
+                        log::debug!(
+                            "storm uniforms: rect={:?} out_time={:?} geom={:?} params={:?} params2={:?}",
+                            uniforms.rect, uniforms.out_time, uniforms.geom, uniforms.params,
+                            uniforms.params2
+                        );
+                        // Storm uniforms use one ring slot (128B < 256B stride).
+                        let storm_slot = slot.max(0) % MAX_DRAWS;
+                        self.queue.write_buffer(
+                            &self.uniforms,
+                            (storm_slot * UNIFORM_SLOT) as u64,
+                            bytemuck::bytes_of(&**uniforms),
+                        );
+                        let bind_group = self.device.create_bind_group(
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("stormd-tornado-bind"),
+                                layout: &self.ghost_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &self.uniforms,
+                                                offset: 0,
+                                                size: None,
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &texture.create_view(
+                                                &wgpu::TextureViewDescriptor::default(),
+                                            ),
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                    },
+                                ],
+                            },
+                        );
+                        let dyn_off = [(storm_slot * UNIFORM_SLOT) as u32];
+                        pass.set_vertex_buffer(0, assets.vertex.slice(..));
+                        pass.set_index_buffer(assets.index.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_bind_group(0, &bind_group, &dyn_off);
+                        // Painter's order: window raster → drain debris →
+                        // tube far side → tube near side → streamers.
+                        pass.set_pipeline(&assets.pipe_none);
+                        pass.draw_indexed(
+                            assets.window.first_index..assets.window.first_index + assets.window.count,
+                            0, 0..1,
+                        );
+                        pass.draw_indexed(
+                            assets.debris.first_index..assets.debris.first_index + assets.debris.count,
+                            0, 0..1,
+                        );
+                        pass.set_pipeline(&assets.pipe_back);
+                        pass.draw_indexed(
+                            assets.tube.first_index..assets.tube.first_index + assets.tube.count,
+                            0, 0..1,
+                        );
+                        pass.set_pipeline(&assets.pipe_front);
+                        pass.draw_indexed(
+                            assets.tube.first_index..assets.tube.first_index + assets.tube.count,
+                            0, 0..1,
+                        );
+                        pass.set_pipeline(&assets.pipe_none);
+                        pass.draw_indexed(
+                            assets.streamers.first_index
+                                ..assets.streamers.first_index + assets.streamers.count,
+                            0, 0..1,
+                        );
                         slot += 1;
                     }
                 }
@@ -502,5 +901,19 @@ impl HasDisplayHandle for DisplayHolder {
         // SAFETY: borrow_raw is sound here because the returned
         // DisplayHandle borrows `self`, which keeps the raw handle alive.
         Ok(unsafe { DisplayHandle::borrow_raw(self.0) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn storm_mesh_shape() {
+        let (verts, idx, [w, d, t, s]) = build_storm_mesh();
+        println!("verts={} idx={} w={:?} d={:?} t={:?} s={:?}", verts.len(), idx.len(),
+            (w.first_index, w.count), (d.first_index, d.count), (t.first_index, t.count), (s.first_index, s.count));
+        let max_i = idx.iter().copied().max().unwrap();
+        println!("max index={} (verts={})", max_i, verts.len());
+        assert!((max_i as usize) < verts.len(), "index out of vertex range!");
     }
 }

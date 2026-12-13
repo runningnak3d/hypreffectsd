@@ -40,6 +40,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
+use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
 use crate::gpu::{self, Capture, DrawOp, Gpu};
@@ -449,7 +450,9 @@ impl OverlayState {
             return Err("ready before copy".into());
         }
 
-        // Gather tight BGRA rows, honoring stride and y_invert.
+        // Gather tight BGRA rows, honoring stride and y_invert. The
+        // screencopy buffer is XRGB (alpha byte is garbage) — force it
+        // opaque or every texture-driven alpha term dies.
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         {
             let Some(pool) = self.pool.as_mut() else {
@@ -463,6 +466,9 @@ impl OverlayState {
                 let to = row * width as usize * 4;
                 pixels[to..to + width as usize * 4]
                     .copy_from_slice(&src[from..from + width as usize * 4]);
+                for px in pixels[to..to + width as usize * 4].chunks_exact_mut(4) {
+                    px[3] = 0xff;
+                }
             }
         }
 
@@ -645,12 +651,21 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
 
         // Block until: wayland traffic, API traffic, or a deadline
         // (idle = no timeout = zero CPU).
-        let timeout = state
+        // Block until: wayland traffic, API traffic, or a deadline.
+        // Animated pieces render at ~60fps via a 16 ms poll timeout
+        // (FIFO present backpressure keeps it vsync-locked); idle has
+        // no timeout at all = zero CPU.
+        let animated_active =
+            state.anim.as_ref().is_some_and(|a| a.animated());
+        let mut timeout = state
             .anim_deadline()
             .into_iter()
             .chain(state.capture_deadline())
             .min()
             .map(|d| d.saturating_duration_since(Instant::now()));
+        if animated_active {
+            timeout = Some(timeout.unwrap_or(Duration::ZERO).min(Duration::from_millis(16)));
+        }
         events.clear();
         poller
             .wait(&mut events, timeout)
@@ -688,6 +703,13 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                 TOK_CLIENT => handle_client(&mut core, &mut state),
                 _ => {}
             }
+        }
+
+        // Animated piece: render the next frame (timer-paced).
+        if state.anim.as_ref().is_some_and(|a| a.animated())
+            && let Err(e) = state.render_current_frame()
+        {
+            log::warn!("frame render failed: {e}");
         }
 
         // Animation finished?
@@ -792,11 +814,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 log::warn!("capture rejected: {e}");
             }
         }
-        api::Request::Play { anim, tex, rect, duration_ms } => {
-            if anim != api::GHOST_ANIM {
-                api::respond(&stream, &api::err_response(&format!("unknown anim {anim:?} (M1 supports \"ghost\")")));
-                return;
-            }
+        api::Request::Play { anim, tex, rect, duration_ms, params } => {
             let Some(id) = tex else {
                 api::respond(&stream, &api::err_response("play requires tex (capture first)"));
                 return;
@@ -805,13 +823,57 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 api::respond(&stream, &api::err_response(&format!("unknown tex id {id}")));
                 return;
             };
+            let duration = if duration_ms == 0 {
+                match anim.as_str() {
+                    "tornado" => Duration::from_millis(1200),
+                    _ => Duration::from_millis(api::DEFAULT_DURATION_MS),
+                }
+            } else {
+                Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS))
+            };
+            let scale = state.scale as f32;
             let rect = rect.unwrap_or(entry.rect);
-            let s = state.scale as f32;
-            let rect_px = [rect.x as f32 * s, rect.y as f32 * s, rect.w as f32 * s, rect.h as f32 * s];
-            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
-            let ghost = GhostAnim::new(entry.tex.texture.clone(), rect_px, duration);
-            if let Err(e) = state.begin_anim(Box::new(ghost), stream) {
-                log::warn!("ghost rejected: {e}");
+            let rect_px = [rect.x as f32 * scale, rect.y as f32 * scale,
+                           rect.w as f32 * scale, rect.h as f32 * scale];
+            let buffer = state.buffer_size();
+            let result = match anim.as_str() {
+                api::GHOST_ANIM => Ok(Box::new(GhostAnim::new(
+                    entry.tex.texture.clone(),
+                    rect_px,
+                    duration,
+                )) as Box<dyn Animation>),
+                api::TORNADO_ANIM => {
+                    let p = params.unwrap_or_default();
+                    let p = TornadoParams {
+                        twist: p.twist.unwrap_or(1.0),
+                        bands: p.bands.unwrap_or(3.0),
+                        darkness: p.darkness.unwrap_or(1.0),
+                        feed: p.feed.unwrap_or(1.0),
+                        turbulence: p.turbulence.unwrap_or(1.0),
+                        width: p.width.unwrap_or(1.0),
+                        horizon: p.horizon.unwrap_or(1.0),
+                        rim_glow: p.rim_glow.unwrap_or(0.6),
+                        tip_depth: p.tip_depth.unwrap_or(24.0),
+                    };
+                    Ok(Box::new(TornadoAnim::new(
+                        entry.tex.texture.clone(),
+                        rect_px,
+                        [buffer.0 as f32, buffer.1 as f32],
+                        p,
+                        duration,
+                    )) as Box<dyn Animation>)
+                }
+                other => Err(format!(
+                    "unknown anim {other:?} (M2 supports \"ghost\", \"tornado\")"
+                )),
+            };
+            match result {
+                Ok(a) => {
+                    if let Err(e) = state.begin_anim(a, stream) {
+                        log::warn!("play rejected: {e}");
+                    }
+                }
+                Err(e) => api::respond(&stream, &api::err_response(&e)),
             }
         }
         api::Request::Stop => {
@@ -960,8 +1022,10 @@ impl CompositorHandler for OverlayState {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        // Static animations render on their start/end edges; per-frame
-        // redraws (tornado, M2) will hook in here.
+        // Vsync tick for animated overlays (tornado). Static pieces
+        // (flash/ghost) never register callbacks and stay 2-commit idle.
+        // (Frame callbacks proved unreliable under Hyprland for a
+        // Vulkan-WSI overlay — the loop times animated frames instead.)
     }
 
     fn surface_enter(

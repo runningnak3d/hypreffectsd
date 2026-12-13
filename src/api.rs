@@ -65,6 +65,9 @@ pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
 /// The M1 test: "flash the captured image back on the overlay".
 pub const GHOST_ANIM: &str = "ghost";
 
+/// M2: the storm.
+pub const TORNADO_ANIM: &str = "tornado";
+
 /// A rectangle in overlay-output coordinates (logical pixels).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Rect {
@@ -72,6 +75,21 @@ pub struct Rect {
     pub y: i32,
     pub w: u32,
     pub h: u32,
+}
+
+/// Tornado tuning; every field optional, unspecified = default.
+/// All values are unitless multipliers except `tip_depth` (px).
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct TornadoParams {
+    pub twist: Option<f32>,
+    pub bands: Option<f32>,
+    pub darkness: Option<f32>,
+    pub feed: Option<f32>,
+    pub turbulence: Option<f32>,
+    pub width: Option<f32>,
+    pub horizon: Option<f32>,
+    pub rim_glow: Option<f32>,
+    pub tip_depth: Option<f32>,
 }
 
 impl Rect {
@@ -105,8 +123,8 @@ pub enum Request {
         #[serde(default)]
         rect: Option<Rect>,
     },
-    /// Play an animation over the overlay. M1 supports `anim: "ghost"`
-    /// (draw a captured texture back at its rect).
+    /// Play an animation over the overlay. M2 supports `anim: "ghost"`
+    /// and `anim: "tornado"` (a capture is required as source material).
     Play {
         anim: String,
         #[serde(default)]
@@ -114,8 +132,11 @@ pub enum Request {
         /// Override the draw rect; default is the capture's own rect.
         #[serde(default)]
         rect: Option<Rect>,
-        #[serde(default = "default_duration_ms")]
+        /// 0 = per-animation default (ghost 600 ms, tornado 1200 ms).
+        #[serde(default)]
         duration_ms: u64,
+        #[serde(default)]
+        params: Option<TornadoParams>,
     },
     /// Cancel any running animation.
     Stop,
