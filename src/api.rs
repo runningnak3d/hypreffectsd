@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Default flash duration (matches the spec's example animation length).
@@ -62,6 +62,33 @@ pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
 // Protocol types
 // ---------------------------------------------------------------------------
 
+/// The M1 test: "flash the captured image back on the overlay".
+pub const GHOST_ANIM: &str = "ghost";
+
+/// A rectangle in overlay-output coordinates (logical pixels).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    /// Intersection with `other`; None when empty.
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.w as i32).min(other.x + other.w as i32);
+        let y2 = (self.y + self.h as i32).min(other.y + other.h as i32);
+        if x2 <= x1 || y2 <= y1 {
+            None
+        } else {
+            Some(Rect { x: x1, y: y1, w: (x2 - x1) as u32, h: (y2 - y1) as u32 })
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -72,8 +99,28 @@ pub enum Request {
         #[serde(default = "default_duration_ms")]
         duration_ms: u64,
     },
+    /// Capture screen pixels into a texture.
+    /// Default rect: the focused window (`hyprctl activewindow`).
+    Capture {
+        #[serde(default)]
+        rect: Option<Rect>,
+    },
+    /// Play an animation over the overlay. M1 supports `anim: "ghost"`
+    /// (draw a captured texture back at its rect).
+    Play {
+        anim: String,
+        #[serde(default)]
+        tex: Option<u64>,
+        /// Override the draw rect; default is the capture's own rect.
+        #[serde(default)]
+        rect: Option<Rect>,
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
     /// Cancel any running animation.
     Stop,
+    /// Free a captured texture.
+    Release { tex: u64 },
     /// Daemon info.
     Status,
     /// Stop the daemon (mainly for tests / manual lifecycle control).
@@ -170,6 +217,18 @@ pub fn done_response() -> String {
 
 pub fn err_response(error: &str) -> String {
     json!({ "ok": false, "error": error }).to_string()
+}
+
+/// Response to a successful capture.
+pub fn captured_response(tex: u64, size: [u32; 2], rect: &Rect) -> String {
+    json!({
+        "ok": true,
+        "event": "captured",
+        "tex": tex,
+        "size": size,
+        "rect": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h },
+    })
+    .to_string()
 }
 
 /// Write one JSON response line to a client.

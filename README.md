@@ -8,7 +8,7 @@ output. An API (unix socket, JSON) drives animations over it — the plan
 is that a window's own pixels (captured via screencopy) become the
 source material: **windows don't close, they dissolve into a storm.**
 
-Status: **M0 — skeleton daemon** (per the spec in
+Status: **M1 — capture** (per the spec in
 `~/.opencode/storm-engine-spec.md`).
 
 - [x] M0 wayland connect → layer-shell surface (top layer, fullscreen,
@@ -16,7 +16,10 @@ Status: **M0 — skeleton daemon** (per the spec in
       transparent idle frame → unix-socket API → `flash` animation.
       **Zero CPU/GPU between animations** (blocking poll, no commits
       when idle; verified 0 CPU ticks while idle).
-- [ ] M1 screencopy a window region → GPU texture; flash the capture back.
+- [x] M1 **capture**: `zwlr_screencopy_v1` → SHM pool → wgpu texture.
+      `capture` grabs the focused window (or any rect); `ghost` plays
+      the pixels back pixel-perfect at their rect (verified live:
+      screencopy → texture → overlay, crop-diff ≈ 0), then transparent.
 - [ ] M2 tornado module (port `genie.frag` storm math into a wgpu
       fragment shader; source = captured window texture).
 - [ ] M3 hyprland lifecycle: hidden-workspace handoff, SUPER+Q wrapper,
@@ -41,7 +44,10 @@ cargo build --release
 ```
 stormd [daemon]              run the daemon (foreground)
 stormd flash <color> [ms]    flash the overlay; waits for completion
-stormd status                daemon state
+stormd capture [x y w h]     capture the focused window (or rect) → tex id
+stormd ghost <tex> [ms]      draw a capture back at its rect; waits
+stormd release <tex>         free a captured texture
+stormd status                daemon state (also lists stored textures)
 stormd stop                  cancel the running animation
 stormd shutdown              stop the daemon
 ```
@@ -57,12 +63,23 @@ One JSON object per request/response, newline-terminated.
 
 ```jsonc
 {"cmd":"flash","color":"red","duration_ms":600}   // reply: done (after it finishes)
+{"cmd":"capture"}                                 // focused window → captured{tex,size,rect}
+{"cmd":"capture","rect":{"x":0,"y":0,"w":400,"h":300}}
+{"cmd":"play","anim":"ghost","tex":1,"duration_ms":800}  // reply: done
+{"cmd":"play","anim":"ghost","tex":1,"rect":{...}}       // draw elsewhere
+{"cmd":"release","tex":1}                         // reply: released
 {"cmd":"stop"}                                    // reply: done (or idle)
-{"cmd":"status"}                                  // reply: version/output/overlay/anim
+{"cmd":"status"}                                  // version/output/overlay/textures/…
 {"cmd":"shutdown"}                                // reply: shutdown
 ```
 
-A running flash replaced by a newer one replies `{"event":"superseded"}`.
+A running animation replaced by a newer one replies
+`{"event":"superseded"}`; rejections are `{"ok":false,"error":…}`.
+
+`capture` works against the overlay's output, pre-clipped to its
+bounds; the compositor's screencopy delivers into a SHM pool and the
+pixels upload as a `Bgra8Unorm` texture (`y_invert` honored). Captures
+live in the daemon until `release`d (or the session ends).
 
 The `flash` shape anticipates the full play protocol
 (`{"cmd":"play","anim":"tornado","rect":{...},"tex":<id>,...}`) —
@@ -73,11 +90,16 @@ capture textures and rects arrive with M1/M2.
 ```
 stormd (daemon, single-threaded event loop)
 ├── src/wayland.rs  layer-shell surface (sctk 0.21) + poll loop:
-│                   wayland socket ⇄ API socket ⇄ animation deadline
+│                   wayland socket ⇄ API socket ⇄ animation/capture
+│                   deadlines; screencopy capture state machine
+│                   (frame → shm pool → upload → captured reply)
 ├── src/gpu.rs      wgpu (RADV/Vulkan, GL fallback) on the wl_surface;
-│                   clear-only passes in M0, pipeline in M2
-├── src/anim/       Animation trait + flash module (tornado = M2)
+│                   ghost pipeline (rect-cropped texture draw),
+│                   256-byte-padded texture upload
+├── src/anim/       Animation trait; flash (M0), ghost (M1);
+│                   tornado = M2
 ├── src/api.rs      JSON protocol, socket lifecycle, CLI client
+├── shaders/ghost.wgsl  fullscreen-triangle + rect crop + sample
 └── src/main.rs     CLI dispatch + daemon loop (reconnects on
                     compositor loss → survives hyprland restarts)
 ```
@@ -120,11 +142,15 @@ systemctl --user enable --now stormd
 restarts. Remove the unit's `ExecStart` path assumptions if you move
 the binary.
 
-## Known M0 limitations
+## Known M1 limitations
 
 - Integer buffer scale only (`wl_surface.set_buffer_scale`); fractional
   scaling via viewporter is future work. Fine on scale-1 outputs (this
   machine: eDP-1 1920×1200 @ 1).
 - One client connection at a time (concurrent clients get a `busy`
   error). The API thread model may change with M2.
-- `flash` caps duration at 60 s.
+- One capture in flight at a time; captures must be on the overlay's
+  output (single-monitor assumption until M4).
+- Capture uses the SHM path (~9 MB memcpy for a fullscreen grab);
+  dmabuf zero-copy is a future optimization.
+- Animation/capture durations cap at 60 s.
