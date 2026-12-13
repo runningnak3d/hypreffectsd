@@ -140,6 +140,27 @@ pub enum Request {
     },
     /// Cancel any running animation.
     Stop,
+    /// Storm-close: capture the focused window, teleport it to the
+    /// hidden silo, play the tornado over the ghost, kill it at the end.
+    /// This is the SUPER+Q flow.
+    Close {
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
+    /// Storm-stash: like close but the window survives, hidden in the
+    /// silo, ready for `open`.
+    Stash {
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
+    /// Reverse storm: materialize the most recently stashed window (or
+    /// `address`) back onto its workspace and drop the silo record.
+    Open {
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
     /// Free a captured texture.
     Release { tex: u64 },
     /// Daemon info.

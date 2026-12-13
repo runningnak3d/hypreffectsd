@@ -52,6 +52,10 @@ pub struct TornadoAnim {
     buffer: [f32; 2],
     params: TornadoParams,
     duration: Duration,
+    /// Reversed timeline (open): the shader state runs p → 1-p, so the
+    /// storm is born at the drain, grows up, and the window
+    /// materializes as the feed phase unwinds.
+    reverse: bool,
 }
 
 impl TornadoAnim {
@@ -62,7 +66,17 @@ impl TornadoAnim {
         params: TornadoParams,
         duration: Duration,
     ) -> Self {
-        Self { texture, rect, buffer, params, duration }
+        Self { texture, rect, buffer, params, duration, reverse: false }
+    }
+
+    pub fn reversed(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self { texture, rect, buffer, params, duration, reverse: true }
     }
 
     /// Genie geometry: column axis at screen center-x, mouth just above
@@ -98,7 +112,8 @@ impl Animation for TornadoAnim {
         if elapsed >= self.duration {
             return false;
         }
-        let progress = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let raw = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let progress = if self.reverse { 1.0 - raw } else { raw };
         let uniforms = self.uniforms(elapsed.as_secs_f32(), progress);
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Tornado { texture: &self.texture, uniforms: Box::new(uniforms) });

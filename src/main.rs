@@ -12,6 +12,7 @@
 mod anim;
 mod api;
 mod gpu;
+mod hypr;
 mod wayland;
 
 use std::process::ExitCode;
@@ -121,6 +122,31 @@ fn main() -> ExitCode {
         Some("tornado") => {
             eprintln!("usage: stormd tornado <tex> [ms]");
             ExitCode::FAILURE
+        }
+        Some("close") => {
+            let mut req = json!({"cmd": "close"});
+            if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("stash") => {
+            let mut req = json!({"cmd": "stash"});
+            if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("open") => {
+            let mut req = json!({"cmd": "open"});
+            if let Some(addr) = args.get(1) {
+                if addr.starts_with("0x") {
+                    req["address"] = json!(addr);
+                } else if let Ok(ms) = addr.parse::<u64>() {
+                    req["duration_ms"] = json!(ms);
+                }
+            }
+            ExitCode::from(api::run_client(&req) as u8)
         }
         Some("release") if args.len() == 2 => match args[1].parse::<u64>() {
             Ok(t) => ExitCode::from(api::run_client(&json!({"cmd": "release", "tex": t})) as u8),

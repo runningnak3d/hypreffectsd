@@ -25,8 +25,12 @@ Status: **M2 — tornado** (per the spec in
       taper), the window's own pixels streaming down as helical
       streamers, drain debris, form/feed/collapse lifecycle, ~60 fps
       while animated, transparent idle after.
-- [ ] M3 hyprland lifecycle: hidden-workspace handoff, SUPER+Q wrapper,
-      open (reverse) module.
+- [x] M3 **lifecycle**: SUPER+Q storms the focused window away —
+      capture → teleport to a hidden silo workspace → tornado over the
+      ghost → kill on completion. `stash`/`open` pair for the reverse:
+      the storm keeps the window hidden; a reversed tornado
+      materializes it back onto its workspace. Verified with real
+      SUPER+Q keypresses (ydotool).
 - [ ] M4 move-storm, workspace transitions, more modules.
 
 ## Quick start
@@ -46,15 +50,22 @@ cargo build --release
 
 ```
 stormd [daemon]              run the daemon (foreground)
+stormd close [ms]            SUPER+Q flow: storm-close the focused window
+stormd stash [ms]            storm-minimize the focused window (kept hidden)
+stormd open [ms] [0xADDR]    reverse-storm: materialize the last stash
 stormd flash <color> [ms]    flash the overlay; waits for completion
 stormd capture [x y w h]     capture the focused window (or rect) → tex id
 stormd ghost <tex> [ms]      draw a capture back at its rect; waits
 stormd tornado <tex> [ms]    the 3D storm eats the capture; waits
 stormd release <tex>         free a captured texture
-stormd status                daemon state (also lists stored textures)
+stormd status                daemon state (textures + silo)
 stormd stop                  cancel the running animation
 stormd shutdown              stop the daemon
 ```
+
+The SUPER+Q binding lives in `~/.config/hypr/bindings.lua`
+(`o.bind("SUPER + Q", "Storm close (stormd)", ".../stormd close")`).
+The daemon must be running — systemd user unit in `packaging/`.
 
 Colors: names (`red green blue white black yellow cyan magenta orange
 purple pink gray transparent`), `#rgb`/`#rrggbb`/`#rrggbbaa`, or
@@ -67,6 +78,9 @@ One JSON object per request/response, newline-terminated.
 
 ```jsonc
 {"cmd":"flash","color":"red","duration_ms":600}   // reply: done (after it finishes)
+{"cmd":"close","duration_ms":600}                 // storm-close focused: silo → tornado → kill
+{"cmd":"stash","duration_ms":600}                 // storm-minimize: silo → tornado → keep
+{"cmd":"open","duration_ms":600,"address":"0x.."} // reverse tornado → unhide (default: last stash)
 {"cmd":"capture"}                                 // focused window → captured{tex,size,rect}
 {"cmd":"capture","rect":{"x":0,"y":0,"w":400,"h":300}}
 {"cmd":"play","anim":"ghost","tex":1,"duration_ms":800}  // reply: done
@@ -75,7 +89,7 @@ One JSON object per request/response, newline-terminated.
  "params":{"twist":1.2,"darkness":1.1,"turbulence":1.4}} // all optional
 {"cmd":"release","tex":1}                         // reply: released
 {"cmd":"stop"}                                    // reply: done (or idle)
-{"cmd":"status"}                                  // version/output/overlay/textures/…
+{"cmd":"status"}                                  // version/output/overlay/textures/silo/…
 {"cmd":"shutdown"}                                // reply: shutdown
 ```
 
@@ -159,13 +173,13 @@ systemctl --user enable --now stormd
 restarts. Remove the unit's `ExecStart` path assumptions if you move
 the binary.
 
-## Known M2 limitations
+## Known M3 limitations
 
 - Integer buffer scale only (`wl_surface.set_buffer_scale`); fractional
   scaling via viewporter is future work. Fine on scale-1 outputs (this
   machine: eDP-1 1920×1200 @ 1).
 - One client connection at a time (concurrent clients get a `busy`
-  error). The API thread model may change with M3.
+  error).
 - One capture in flight at a time; captures must be on the overlay's
   output (single-monitor assumption until M4).
 - Capture uses the SHM path (~9 MB memcpy for a fullscreen grab);
@@ -177,3 +191,9 @@ the binary.
   backpressure keeps the timer vsync-locked in practice.
 - Drain is always screen bottom-center (genie rule); per-window drain
   targeting is M4 territory.
+- Silo records live in the daemon: a daemon restart orphans windows
+  hidden in `special:storm` (they're still killable/recoverable via
+  plain hyprctl — check `special:storm`).
+- The `close` flow kills the window when the storm ends. If the daemon
+  dies mid-storm, the reconnect loop's session teardown still runs the
+  kill (the close completes even across a compositor hiccup).
