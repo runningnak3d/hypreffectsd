@@ -79,14 +79,18 @@ impl TornadoAnim {
         Self { texture, rect, buffer, params, duration, reverse: true }
     }
 
-    /// Genie geometry: column axis at screen center-x, mouth just above
-    /// the window, drain at bottom-center minus tip_depth.
+    /// Genie geometry, but window-local (the storm hugs the window):
+    /// column axis at the window's center-x, mouth flaring just above
+    /// the window top, drain at the window's bottom edge.
     fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
-        let axis_x = w * 0.5;
-        let drain_y = h - self.params.tip_depth;
-        let mouth_y = (self.rect[1] - 30.0).clamp(60.0, drain_y - 260.0);
-        let r_mouth = (self.rect[2] * 0.75).max(160.0) * self.params.width;
+        let _ = w;
+        let axis_x = self.rect[0] + self.rect[2] * 0.5;
+        let r_mouth = (self.rect[2] * 0.55).max(140.0) * self.params.width;
+        let drain_y = (self.rect[1] + self.rect[3] - self.params.tip_depth).min(h - 6.0);
+        // Mouth flares above the window; keep a minimum funnel height.
+        let cap = (drain_y - 120.0).max(4.0);
+        let mouth_y = (self.rect[1] - r_mouth * 0.35).clamp(4.0, cap);
         StormUniforms {
             rect: self.rect,
             out_time: [w, h, time_s, progress],

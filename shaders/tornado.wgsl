@@ -155,15 +155,18 @@ fn vs(
     let phase = aux.x;
     let frac = aux.y;
     let ang = phase + t * (1.8 + frac * 1.6);
-    let rr = (26.0 + frac * 160.0) * form * (1.0 - 0.65 * collapse);
-    let cy = st.geom.w - 12.0 - frac * 46.0 + sin(t * 2.2 + phase * 7.0) * 12.0;
+    // Orbit scaled to the funnel, so the cloud hugs small storms too.
+    let rm = max(st.geom.z, 90.0);
+    let rr = rm * (0.10 + frac * 0.42) * form * (1.0 - 0.65 * collapse);
+    let cy = st.geom.w - rm * 0.03 - frac * rm * 0.14
+           + sin(t * 2.2 + phase * 7.0) * rm * 0.03;
     let center = vec3<f32>(
         axis_x(0.0, t, st.params.y, form) + cos(ang) * rr,
         cy,
         sin(ang) * rr * 0.55,
     );
     let persp = CAM_D / (CAM_D - center.z);
-    let size = (4.0 + frac * 11.0) * persp;
+    let size = clamp(rm * 0.035, 3.0, 12.0) * (0.5 + frac * 0.9) * persp;
     out.pos = to_clip(center);
     out.pos.x += uv.x * size / (st.out_time.x * 0.5);
     out.pos.y -= uv.y * size / (st.out_time.y * 0.5);
