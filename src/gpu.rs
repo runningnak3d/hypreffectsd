@@ -594,7 +594,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 6]) {
     // toward the drain with genie row-staggering (bottom rows first),
     // neck narrowing, and ripple waves. No per-vertex data needed.
     {
-        const GCOLS: u32 = 28;
+        const GCOLS: u32 = 36;
         const GROWS: u32 = 20;
         let base = verts.len() as u32;
         for j in 0..=GROWS {
