@@ -142,9 +142,11 @@ enum AfterCapture {
 
 /// What to do when the running animation completes.
 enum AnimAfter {
+    /// Kill the siloed window (close flow — it has been hidden since
+    /// the storm started, so the kill is invisible).
+    Kill { address: String, tex_id: u64 },
     /// Drop the silo record + texture (open flow — the window was
-    /// already moved back near the end; also the close flow's tex
-    /// cleanup — the kill itself is `pending_kill`).
+    /// already moved back near the end).
     Drop { address: String, tex_id: u64 },
 }
 
@@ -604,10 +606,21 @@ impl OverlayState {
     /// Execute the action queued for the moment an animation ends.
     fn run_after_anim(&mut self) {
         let Some(after) = self.after_anim.take() else { return };
-        let AnimAfter::Drop { address, tex_id } = after;
-        log::info!("lifecycle: dropped {address} from silo");
-        self.textures.remove(&tex_id);
-        self.silo.retain(|s| s.address != address);
+        match after {
+            AnimAfter::Kill { address, tex_id } => {
+                match hypr::close_window(&address) {
+                    Ok(()) => log::info!("lifecycle: killed {address}"),
+                    Err(e) => log::warn!("kill {address} failed: {e}"),
+                }
+                self.textures.remove(&tex_id);
+                self.silo.retain(|s| s.address != address);
+            }
+            AnimAfter::Drop { address, tex_id } => {
+                log::info!("lifecycle: dropped {address} from silo");
+                self.textures.remove(&tex_id);
+                self.silo.retain(|s| s.address != address);
+            }
+        }
     }
 
     /// Close flow: the window has been visually consumed — kill it so
@@ -643,16 +656,17 @@ impl OverlayState {
         }
     }
 
-    /// SUPER+Q: the storm materializes as a drain portal at the bottom
-    /// of the screen and the window liquefies into it — macOS genie,
-    /// tornado edition. Called from finish_capture with the pending
-    /// capture taken out. The client is answered here on any rejection.
+    /// SUPER+Q: the drain portal opens at the bottom of the screen and
+    /// the window — as cloth — is sucked into it. Called from
+    /// finish_capture with the pending capture taken out. The client is
+    /// answered here on any rejection.
     ///
-    /// The window is NOT hidden during the morph: the deforming raster
-    /// plays over the live window (macOS genie keeps the window visible
-    /// too). The kill lands at the anim's end — the window disappears
-    /// exactly as the last of it drains, and the layout reflow plays on
-    /// the clean desktop.
+    /// Ordering is the whole trick: the cloth's FIRST frame is
+    /// presented before anything else — at rest the cloth sheet is a
+    /// pixel-identical copy of the window — and only then does the
+    /// window teleport to the silo. The swap is invisible; from that
+    /// moment the vortex consumes the cloth, revealing the desktop
+    /// behind it. The siloed window is killed as the storm ends.
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
@@ -677,16 +691,29 @@ impl OverlayState {
         let buffer = self.buffer_size();
         let anim = TornadoAnim::cloth(texture, rect_px,
             [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
+        // 1. Cloth at rest on the overlay (begin_anim answers the
+        //    client itself on failure; the window is untouched).
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
-            Ok(()) => {
-                // Kill exactly as the genie finishes; tex cleanup follows.
-                let kill_at = self.anim_start + duration;
-                self.pending_kill = Some((kill_at, address.clone()));
-                self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
-                Ok(())
-            }
-            Err(e) => Err(e), // window untouched — clean reject
+            Ok(()) => {}
+            Err(e) => return Err(e),
         }
+        // 2. Vanish the real window under the identical cloth sheet.
+        if let Err(e) = hypr::move_window(&address, SILO_WS) {
+            let e = format!("could not hide window: {e}");
+            log::warn!("close: {e}; cancelling storm");
+            self.pending_kill = None;
+            let notify = self.stop_anim();
+            if let Some(s) = notify {
+                api::respond(&s, &api::err_response(&e));
+            }
+            return Err(e);
+        }
+        // 3. Kill the hidden window as the storm ends (it never came
+        //    back, so this is invisible).
+        let kill_at = self.anim_start + duration;
+        self.pending_kill = Some((kill_at, address.clone()));
+        self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+        Ok(())
     }
 
     /// Storm-minimize: like close but the window survives in the silo.
