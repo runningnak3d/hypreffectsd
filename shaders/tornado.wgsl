@@ -264,7 +264,28 @@ fn vs(
     // Ripple along the tail.
     let ripple = sin(gy * 26.0 - sweep * 20.0 + uv.x * 4.0) * 10.0 * eased * (1.0 - eased) * 4.0;
 
-    out.pos = to_clip(vec3<f32>(x + ripple, ty + shadow_drop, eased * 40.0));
+    // THE TWIST: as a row's pour completes it wraps around the funnel
+    // axis — the sheet corkscrews into the drain like ribbon around a
+    // drill bit. The wrap reuses the funnel math (radius, S-snake
+    // axis), so the twist reads as one continuous vortex; rows at
+    // different heights wrap at different funnel depths, forming a
+    // spiral staircase into the throat. aux.y carries the wrap amount
+    // to the fragment stage (far side of the wrap dims).
+    let wrap = sstep(0.30, 0.95, eased);
+    let h_row = mix(0.85, 0.06, eased);
+    let th = (uv.x - 0.5) * 6.2831853 * (1.7 * wrap + 0.4)
+           + t * 2.2 * wrap
+           + 3.14159265 * wrap;
+    let rr = funnel_radius(h_row, mouth_r(p), form, collapse) * (1.0 + 0.12 * wrap);
+    let axc = axis_x(h_row, t, st.params.y, form);
+    let yc = axis_y(h_row, collapse);
+    let helix = vec3<f32>(
+        axc + rr * cos(th),
+        yc + sin(th * 2.0) * rr * 0.10,
+        rr * sin(th));
+    let flat = vec3<f32>(x + ripple, ty + shadow_drop, eased * 40.0);
+    out.pos = to_clip(mix(flat, helix, wrap));
+    out.aux = vec2<f32>(kind, wrap);
     out.uv = uv;
     out.h = pull;
     return out;
@@ -369,11 +390,16 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(0.0, 0.0, 0.0) * 0.32, 0.32);
     }
     // kind 5: genie — the window's own pixels compressing into the
-    // narrowing tail. Content brightens as it compresses (energy).
+    // narrowing tail. Content brightens as it compresses (energy);
+    // once the sheet wraps the funnel, the ribbon's far side dims so
+    // the corkscrew reads in 3D.
     let pull = in.h;
+    let wrap = in.aux.y;
     let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
     let energize = 1.0 + 0.7 * pull * (0.6 + 0.4 * fbm(in.uv * 6.0 + vec2<f32>(t * 3.0)));
+    let face_dim = select(1.0, 0.55, !ff);
+    let twist_dim = mix(1.0, face_dim, wrap);
     let fade = 1.0 - sstep(0.97, 1.0, pull);
     let a = clamp(smp.a * fade, 0.0, 1.0);
-    return vec4<f32>(vec3<f32>(smp.rgb) * energize * a, a);
+    return vec4<f32>(vec3<f32>(smp.rgb) * energize * twist_dim * a, a);
 }
