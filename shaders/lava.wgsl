@@ -100,12 +100,14 @@ fn vs(
     if (kind < 0.5) {
         // POOL: rises from the bottom edge, spreads as it heats, the
         // surface line waves. Sinks back away at cool-down.
+        // the pool SWELLS upward as the melt feeds it
+        let feed = sstep(0.10, 0.70, p) * 70.0 * (1.0 - cool);
         let form_gate = sstep(0.02, 0.22, p) * (1.0 - cool);
-        let spread = (0.75 + 0.35 * sstep(0.10, 0.60, p)) * lv.params2.x;
+        let spread = (0.75 + 0.35 * sstep(0.10, 0.70, p)) * lv.params2.x;
         let half_w = lv.geom.z * spread;
         let bottom = lv.geom.w + 30.0;
-        let surf = pool_surface(lv.geom.x, t) + (1.0 - form_gate) * 80.0
-                 + cool * 60.0;
+        let surf = pool_surface(lv.geom.x, t) - feed
+                 + (1.0 - form_gate) * 80.0 + cool * 60.0;
         let x = lv.geom.x + (uv.x - 0.5) * 2.0 * half_w;
         let wave = (sin(uv.x * 9.0 + t * 2.2) + sin(uv.x * 17.0 - t * 3.1) * 0.5)
                  * 7.0 * form_gate * (1.0 - uv.y);
@@ -116,30 +118,28 @@ fn vs(
     }
 
     if (kind < 1.5) {
-        // MELTING SHEET — an in-place transformation, not a movement.
-        // A molten front climbs the window bottom-up; everything below
-        // the front SAGS like heated taffy, stretches into drips and
-        // burns away. out.h = local melt amount for the fragment.
+        // MELTING SHEET — a transformation, not a flow. The window
+        // STAYS PUT; a molten front climbs it bottom-up; everything
+        // below the front has turned to lava (the fragment stage does
+        // the conversion). No sag, no tail — the only geometry is a
+        // 3px liquid shimmer and small drips on a few columns.
+        // out.h = local melt amount for the fragment.
         let rect = lv.rect;
         let melt_rate = lv.params.w;
         let melt_p = sstep(0.10, 0.72, p * melt_rate);
         let row_y = rect.y + uv.y * rect.w;
-        let melt_front = rect.y + rect.w * (0.15 + 0.95 * melt_p) - 10.0;
+        let melt_front = rect.y + rect.w * (0.15 + 0.95 * melt_p) - 6.0;
         let below = row_y - melt_front;
         let total = sstep(0.70, 0.88, p);
-        let m = clamp(below / (rect.w * 0.30) + total, 0.0, 1.0);
+        let m = clamp(below / (rect.w * 0.22) + total, 0.0, 1.0);
 
-        // SAG: molten material droops downward, quadratically.
-        let sag = m * m * (rect.w * 0.55) * sstep(0.10, 0.95, p);
-        // LIQUID WOBBLE: molten rows slosh horizontally.
-        let wob = sin(uv.y * 9.0 + t * 4.2 + uv.x * 6.0) * 10.0 * m;
-        // DRIPS: per-column random strands stretch down hard.
+        let shimmer = sin(uv.y * 10.0 + t * 5.0 + uv.x * 7.0) * 3.0 * m;
         let col_h = fract(sin((floor(uv.x * 7.0) + 1.7) * 91.17) * 43758.55);
-        let is_drip = step(0.55, col_h);
-        let drip = is_drip * m * m * (rect.w * 0.42) * col_h;
+        let is_drip = step(0.7, col_h);
+        let drip = is_drip * m * (rect.w * 0.10) * col_h;
 
-        let x = rect.x + uv.x * rect.z + wob;
-        let y = row_y + sag + drip;
+        let x = rect.x + uv.x * rect.z + shimmer;
+        let y = row_y + drip;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
         out.h = m;
         return out;
@@ -200,6 +200,9 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         col = mix(col, vec3<f32>(0.07, 0.04, 0.04), crust * 0.85);
         col += vec3<f32>(1.0, 0.42, 0.05) * crust * heat * 0.55;
         col += vec3<f32>(1.0, 0.55, 0.10) * (1.0 - in.uv.y) * 0.55;
+        // fed by the melt: brighter while the window is dissolving
+        let feeding = sstep(0.10, 0.60, p) * (1.0 - sstep(0.70, 0.90, p));
+        col *= 1.0 + feeding * 0.35;
         // cool-down: crusts over and dims out
         col = mix(col, vec3<f32>(0.05, 0.045, 0.05), cool * 0.9);
         col *= (1.0 - cool * 0.55);
