@@ -148,6 +148,10 @@ pub enum Request {
         /// longer than flash/stash.
         #[serde(default = "default_close_duration_ms")]
         duration_ms: u64,
+        /// Which close effect: "genie" (tornado corkscrew, default) or
+        /// "lava" (pool + melt + flames).
+        #[serde(default)]
+        effect: Option<String>,
     },
     /// Storm-stash: like close but the window survives, hidden in the
     /// silo, ready for `open`.
