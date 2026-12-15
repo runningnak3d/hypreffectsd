@@ -1116,12 +1116,18 @@ impl Gpu {
                                 0, 0..1,
                             );
                         }
-                        pass.set_pipeline(&assets.pipe_none);
-                        pass.draw_indexed(
-                            assets.streamers.first_index
-                                ..assets.streamers.first_index + assets.streamers.count,
-                            0, 0..1,
-                        );
+                        // Lava style: the streamers are funnel
+                        // machinery — with lava's geom (mouth radius =
+                        // half the window width) they render as giant
+                        // white rings around the pool. Stay home.
+                        if *style != StormStyle::Lava {
+                            pass.set_pipeline(&assets.pipe_none);
+                            pass.draw_indexed(
+                                assets.streamers.first_index
+                                    ..assets.streamers.first_index + assets.streamers.count,
+                                0, 0..1,
+                            );
+                        }
                         slot += 1;
                     }
                 }

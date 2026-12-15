@@ -41,7 +41,9 @@ impl Animation for PoolAnim {
             // A rect whose bottom band is the puddle strip: the
             // shader anchors the pool to rect.y + rect.w - 48.
             rect: [0.0, self.pool_h - 56.0, self.pool_w, 56.0],
-            out_time: [self.pool_w, 56.0, t, p],
+            // out_time.xy = BUFFER dims (to_clip maps screen px with
+            // them) — NOT the strip size, or the pool lands off-screen.
+            out_time: [self.pool_w, self.pool_h, t, p],
             geom: [self.pool_w * 0.5, self.pool_h - 48.0, self.pool_w * 0.5, self.pool_h + 8.0],
             params: [0.8, 1.0, 0.5, 1.0],
             params2: [1.0, 1.0, 0.0, 0.0],
