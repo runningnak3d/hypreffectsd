@@ -181,15 +181,16 @@ impl TornadoAnim {
     fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
         let (axis_x, mouth_y, drain_y, r_mouth) = if self.style == crate::gpu::StormStyle::Lava {
-            // Lava pool geometry: the pool forms beneath the window
-            // (per-window targeting, like the genie drain), surface at
-            // 80% height, bottom bleeding past the screen edge.
+            // Lava pool geometry: a SHALLOW puddle at the bottom of
+            // the window's own rect (per-window targeting) — ~48px
+            // tall, window width plus a small overhang. The melting
+            // window collapses down INTO it.
             let win_cx = self.rect[0] + self.rect[2] * 0.5;
-            let half_w = self.rect[2] * 0.75 + 140.0;
+            let half_w = self.rect[2] * 0.5 + 20.0;
             (
-                win_cx.clamp(half_w * 0.5, w - half_w * 0.5),
-                h * 0.80,
-                h * 1.03,
+                win_cx,
+                self.rect[1] + self.rect[3] - 48.0,
+                self.rect[1] + self.rect[3] + 8.0,
                 half_w,
             )
         } else if self.centered {

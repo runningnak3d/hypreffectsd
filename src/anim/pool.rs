@@ -38,12 +38,11 @@ impl Animation for PoolAnim {
         // Steady molten state: past formation, before cool-down.
         let p = 0.55_f32;
         let uniforms = StormUniforms {
-            // A shifted "window" rect: the fill formula then puts the
-            // pool surface near the top of the screen and the bottom
-            // well past it — most of the screen becomes lava lake.
-            rect: [0.0, -self.pool_h * 0.55, self.pool_w, self.pool_h * 1.5],
-            out_time: [self.pool_w, self.pool_h * 1.5, t, p],
-            geom: [self.pool_w * 0.5, 0.0, self.pool_w * 0.55, self.pool_h * 1.5 + 40.0],
+            // A rect whose bottom band is the puddle strip: the
+            // shader anchors the pool to rect.y + rect.w - 48.
+            rect: [0.0, self.pool_h - 56.0, self.pool_w, 56.0],
+            out_time: [self.pool_w, 56.0, t, p],
+            geom: [self.pool_w * 0.5, self.pool_h - 48.0, self.pool_w * 0.5, self.pool_h + 8.0],
             params: [0.8, 1.0, 0.5, 1.0],
             params2: [1.0, 1.0, 0.0, 0.0],
             // extra.x = 1 → pool-only: lava.wgsl mutes the melting

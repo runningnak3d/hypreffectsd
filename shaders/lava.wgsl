@@ -93,11 +93,15 @@ fn to_clip(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(nx, ny, 0.0, 1.0);
 }
 
+// Puddle height in buffer px: a SHALLOW lake — ~48px, not a
+// screen-filling flood.
+const POOL_H: f32 = 48.0;
+
 // The PUDDLE SURFACE: stays a shallow puddle near the bottom of the
 // window — it deepens slightly as it drinks the melt, but it never
 // stops being a puddle.
 fn pool_surface_y(p: f32) -> f32 {
-    return lv.rect.y + lv.rect.w * (0.92 - 0.22 * sstep(0.10, 0.75, p));
+    return lv.rect.y + lv.rect.w - POOL_H + 8.0 * sstep(0.10, 0.75, p);
 }
 
 fn pool_surface(x: f32, p: f32, t: f32) -> f32 {
@@ -137,12 +141,12 @@ fn vs(
         // sinks away at cool-down.
         let rect = lv.rect;
         let surface = pool_surface_y(p);
-        let bottom = rect.y + rect.w + 8.0;
+        let bottom = surface + POOL_H;
         let form_gate = sstep(0.02, 0.18, p) * (1.0 - cool);
         let x = rect.x - 14.0 + uv.x * (rect.z + 28.0);
         let wave = (sin(uv.x * 11.0 + t * 2.4) + sin(uv.x * 19.0 - t * 3.3) * 0.5)
-                 * 6.0 * (1.0 - uv.y);
-        let y = surface + uv.y * (bottom - surface) + wave;
+                 * 5.0 * (1.0 - uv.y);
+        let y = surface + uv.y * POOL_H + wave;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
         out.h = sstep(0.10, 0.75, p);
         return out;
@@ -215,16 +219,15 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let crust_amt = lv.params.z;
         let rect = lv.rect;
         let pool_w = rect.z + 28.0;
-        let band = rect.y + rect.w + 8.0 - pool_surface_y(p);
         let px = in.uv.x * pool_w;
-        let py = in.uv.y * band;
+        let py = in.uv.y * POOL_H;
 
         let heat = clamp(fbm(vec2<f32>(px * 0.006 + t * 0.04, py * 0.006)) * 0.8
             + fbm(vec2<f32>(px * 0.018 - t * 0.06, py * 0.018)) * 0.45, 0.0, 1.0);
 
         let edge = min(
-            worley_f2f1(px, py, 150.0, t),
-            worley_f2f1(px, py, 75.0, t));
+            worley_f2f1(px, py, 48.0, t),
+            worley_f2f1(px, py, 24.0, t));
         let plate = sstep(4.0, 16.0, edge);
         let crack_glow = 1.0 - sstep(3.0, 12.0, edge);
 
@@ -246,11 +249,11 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
             let seed = fi * 7.31 + 3.7;
             let bx = (fract(sin(seed) * 43758.55) * 0.84 + 0.08) * pool_w
                    + t * 6.0 * fract(seed * 1.7);
-            let by = band * (0.30 + fract(sin(seed * 2.1) * 999.7) * 0.45);
-            let d = length(vec2<f32>(bx - px, by - py) / max(band, 1.0));
+            let by = POOL_H * (0.30 + fract(sin(seed * 2.1) * 999.7) * 0.45);
+            let d = length(vec2<f32>(bx - px, by - py) / POOL_H);
             let life = fract(t * (0.07 + fract(seed * 3.3) * 0.08) + fi * 0.37);
             let swell = sstep(0.05, 0.65, life) * (1.0 - sstep(0.65, 0.75, life));
-            let r = 0.10 + swell * 0.14;   // ~28-56 px on a 270px band
+            let r = 0.15 + swell * 0.25;   // 7-19 px on the 48px band
             dark = max(dark, (1.0 - sstep(r * 0.62, r * 1.05, d)) * swell);
             let rim = (1.0 - sstep(r * 0.8, r * 1.08, d))
                     * sstep(r * 0.55, r * 0.95, d) * swell * sstep(0.45, 0.72, life);
@@ -262,7 +265,7 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         col += vec3<f32>(1.0, 0.65, 0.12) * pop_glow;
 
         // waterline glow + fed-by-melt brightness
-        col += vec3<f32>(1.0, 0.6, 0.12) * 0.6 * (1.0 - py / max(band, 1.0));
+        col += vec3<f32>(1.0, 0.6, 0.12) * 0.8 * (1.0 - py / POOL_H);
         let feeding = sstep(0.10, 0.60, p) * (1.0 - sstep(0.70, 0.90, p));
         col *= 1.0 + feeding * 0.35;
         // cool-down: crusts over, dims, sinks
