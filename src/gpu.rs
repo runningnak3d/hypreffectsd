@@ -1130,7 +1130,7 @@ mod shader_tests {
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         );
-        let info = validator.validate(&module).expect("tornado.wgsl validation error");
+        validator.validate(&module).expect("tornado.wgsl validation error");
         println!("tornado.wgsl OK");
     }
 

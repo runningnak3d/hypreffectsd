@@ -4,14 +4,19 @@
 //! Verified by side effect on this machine:
 //! - `hl.dsp.window.move({ address, workspace })` — silent teleport,
 //!   works for focused and non-focused windows, special workspaces
-//!   named `special:<name>` included
+//!   named `special:<name>` included. UNRELIABLE: the bridge answers
+//!   `ok` even when it drops the dispatch — callers MUST verify the
+//!   window actually moved (`window_workspace`) and retry.
 //! - `hl.dsp.window.close({ address })` — kill by address (defaults to
 //!   the focused window if the table has no known key — always pass an
-//!   address)
+//!   address). Observed reliable, but verify anyway.
 //! - `hl.dsp.focus({ workspace })` — focus a workspace
 //!
 //! Note: `hl.dsp` exposes only a curated set (no plain dispatch names);
 //! `hyprctl eval` prints `ok` on success and swallows return values.
+//! Other address-targeted bridge calls (`window.set_prop`,
+//! `window.fullscreen_state`, `exec_cmd`) are INERT on this build —
+//! `ok` with no effect. Do not build on them.
 
 use std::process::Command;
 
@@ -82,7 +87,6 @@ pub fn focused_window() -> Result<WindowInfo, String> {
 }
 
 /// A window by address (hex string with 0x prefix).
-#[allow(dead_code)] // open-by-address lands with M4 app hooks
 pub fn window_by_address(address: &str) -> Result<WindowInfo, String> {
     let out = hyprctl(&["clients", "-j"])?;
     let v: Value = serde_json::from_slice(&out)
@@ -106,6 +110,15 @@ pub fn move_window(address: &str, workspace: &str) -> Result<(), String> {
         "hl.dispatch(hl.dsp.window.move({{ address = '{}', workspace = '{}', silent = true }}))",
         address, workspace
     ))
+}
+
+/// Where the window is mapped right now (`None` = not mapped). This is
+/// the verification half of every hide: the 0.57 Lua bridge answers
+/// `ok` even when it silently drops the dispatch (observed for
+/// `window.move` in particular), so a hide is never trusted on its
+/// return value — it is confirmed against a fresh `clients` query.
+pub fn window_workspace(address: &str) -> Option<String> {
+    window_by_address(address).ok().map(|w| w.workspace)
 }
 
 /// Close (kill) a window by address.
