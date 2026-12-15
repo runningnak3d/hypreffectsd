@@ -197,13 +197,13 @@ pub fn focus_direction(dir: &str) -> Result<(), String> {
 }
 
 /// Register the chrome-kill window rule for the ghost placeholder
-/// class: no border, no rounding — the resident ghost must be
-/// completely invisible. Runtime + session-scoped: re-registered on
-/// every daemon (re)connect.
+/// class: no blur, no shadow, no border, no rounding — the resident
+/// ghost must be completely invisible. Runtime + session-scoped:
+/// re-registered on every daemon (re)connect.
 pub fn set_ghost_chrome_rule() -> Result<(), String> {
     eval(
         "hl.window_rule({ name = 'stormd-ghost-chrome', match = { class = 'stormd-ghost' }, \
-         border_size = 0, rounding = 0, enabled = true })",
+         no_blur = true, no_shadow = true, border_size = 0, rounding = 0, enabled = true })",
     )
 }
 
