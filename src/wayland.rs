@@ -355,6 +355,16 @@ impl OverlayState {
         self.anim.as_ref().map(|a| self.anim_start + a.duration())
     }
 
+    /// The 1x1 transparent texture for animations that never capture
+    /// (the lava pool ignores its texture binding).
+    fn dummy_texture(&self) -> wgpu::Texture {
+        self.gpu
+            .as_ref()
+            .expect("dummy texture requires gpu")
+            .dummy_tex()
+            .clone()
+    }
+
     fn capture_deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|p| p.started + CAPTURE_TIMEOUT)
     }
@@ -1682,6 +1692,19 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let anim = Box::new(FlashAnim::new(color, duration));
             if let Err(e) = state.begin_anim(anim, stream) {
                 log::warn!("flash rejected: {e}");
+            }
+        }
+        api::Request::Puddle { duration_ms } => {
+            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            let (w, h) = state.buffer_size();
+            let anim = crate::anim::pool::PoolAnim::new(
+                duration,
+                w as f32,
+                h as f32,
+                state.dummy_texture(),
+            );
+            if let Err(e) = state.begin_anim(Box::new(anim), stream) {
+                log::warn!("puddle rejected: {e}");
             }
         }
         api::Request::Capture { rect } => {
