@@ -133,6 +133,10 @@ fn vs(
     var out: VOut;
     out.theta = theta;
     out.uv = uv;
+    // the fragment stage branches on aux.x = kind — the mesh only
+    // carries kind in the vertex attribute (flames overwrite aux
+    // below with (kind, life)).
+    out.aux = vec2<f32>(kind, aux.y);
 
     if (kind < 0.5) {
         // PUDDLE: a lava lake at the bottom of the melting window's
@@ -146,34 +150,45 @@ fn vs(
         let x = rect.x - 14.0 + uv.x * (rect.z + 28.0);
         let wave = (sin(uv.x * 11.0 + t * 2.4) + sin(uv.x * 19.0 - t * 3.3) * 0.5)
                  * 5.0 * (1.0 - uv.y);
-        let y = surface + uv.y * POOL_H + wave;
+        // cool-down sink: the crusted lake slides below the window edge
+        let y = surface + uv.y * POOL_H + wave + cool * cool * 70.0;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
         out.h = sstep(0.10, 0.75, p);
         return out;
     }
 
     if (kind < 1.5) {
-        // MELTING SHEET — no front, no line, no climb. The whole
-        // window simply COLLAPSES downward into the puddle: bottom
-        // rows liquefy and flow in first, top rows trail behind, and
-        // the content compresses into the shrinking band above the
-        // lava. Like a sheet of ice sliding into water.
-        // out.h = local liquefaction (0 = solid, 1 = merged).
+        // MELTING SHEET — a melt LINE climbs the window from the pool
+        // surface to the top edge. Rows below it are gone (collapsed
+        // onto the line; the fragment stage takes their alpha to 0).
+        // A narrow conversion band just above the line scorches ->
+        // glows molten -> sags into the line as it arrives. Above the
+        // band the window is intact and untouched. At any moment only
+        // ~band-height of the window is bright — no flame wall.
+        // out.h = local melt (0 = solid, 1 = melted/gone).
         let rect = lv.rect;
         let surf = pool_surface_y(p);
         let row_y = rect.y + uv.y * rect.w;
+        let rel = (row_y - rect.y) / rect.w;        // 0 = top, 1 = bottom
 
-        // liquefaction wave: bottom rows lead, top rows trail.
-        let mp = sstep(0.10, 0.90, p);
-        let rel = (row_y - rect.y) / rect.w;
-        let m = clamp(mp * 1.3 - (1.0 - rel) * 0.3, 0.0, 1.0);
+        // the line starts at the pool surface and climbs to the top
+        // edge between p 0.10 and 0.88.
+        let rel_surf = clamp((surf - rect.y) / rect.w, 0.0, 1.0);
+        let mp = sstep(0.10, 0.88, p);
+        let line = mix(rel_surf, 0.0, mp);
+        let band = 0.10;                            // conversion band (rel units)
 
-        // collapse toward the puddle surface (slightly past it — the
-        // pool fragment paints over the submerged rows).
-        let y = row_y + m * m * (surf + 6.0 - row_y);
+        // local melt: 0 above the band (intact), ramping 0->1 through
+        // the band, 1 at/below the line (melted).
+        let m = clamp((rel - line) / band + 1.0, 0.0, 1.0);
+
+        // collapse: band rows sag quadratically INTO the pool as the
+        // line arrives; melted rows lie on the surface (the pool
+        // fragment paints over the submerged strip).
+        let m2 = m * m;
         let wob = sin(row_y * 0.02 + t * 4.5 + uv.x * 6.0) * 5.0 * m;
 
-        out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, y, 0.0));
+        out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, mix(row_y, surf, m2), 0.0));
         out.h = m;
         return out;
     }
@@ -268,10 +283,11 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         col += vec3<f32>(1.0, 0.6, 0.12) * 0.8 * (1.0 - py / POOL_H);
         let feeding = sstep(0.10, 0.60, p) * (1.0 - sstep(0.70, 0.90, p));
         col *= 1.0 + feeding * 0.35;
-        // cool-down: crusts over, dims, sinks
-        col = mix(col, vec3<f32>(0.05, 0.045, 0.05), cool * 0.9);
-        col *= (1.0 - cool * 0.55);
-        let a = 1.0 - cool * 0.4;
+        // cool-down: crusts over to a roasted matte, dims, sinks
+        // below the window edge.
+        col = mix(col, vec3<f32>(0.16, 0.085, 0.07), cool * 0.92);
+        col *= (1.0 - cool * 0.35);
+        let a = 1.0 - cool * 0.3;
         return vec4<f32>(col * a, a);
     }
 
@@ -280,21 +296,22 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         if (lv.extra.x > 0.5) {
             return vec4<f32>(0.0);
         }
-        // Melt shading by LOCAL melt m (in.h):
-        //   m 0.0-0.4   solid — content intact
-        //   m 0.4-0.75  molten — scorch into glowing lava
-        //   m 0.75-1.0  dissolve — the pixels break up and vanish
-        //   (they have melted INTO the puddle at the bottom).
+        // Melt shading by LOCAL melt m (in.h) — m sweeps 0->1 across
+        // the narrow conversion band as the line passes:
+        //   m 0.0-0.4   solid — content intact, slight char
+        //   m 0.4-0.8   molten — scorch into glowing lava
+        //   m 0.6-1.0   dissolve — pixels break up with noise and are
+        //               GONE at m = 1 (nothing persists, no wall)
         let m = clamp(in.h, 0.0, 1.0);
         let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
         let sizzle = fbm(in.uv * 11.0 + vec2<f32>(t * 2.4, t * 0.7));
         var col = vec3<f32>(smp.rgb);
-        col = mix(col, col * vec3<f32>(0.55, 0.3, 0.12), sstep(0.1, 0.4, m));
+        col = mix(col, col * vec3<f32>(0.55, 0.3, 0.12), sstep(0.15, 0.5, m));
         let lava_col = mix(vec3<f32>(1.0, 0.38, 0.03), vec3<f32>(1.0, 0.85, 0.3), sizzle);
-        col = mix(col, lava_col * (0.85 + 0.8 * sizzle), sstep(0.35, 0.75, m));
-        col += vec3<f32>(1.0, 0.65, 0.15) * sstep(0.4, 0.7, m) * sizzle * 0.7;
-        // dissolve: molten pixels break up and vanish into the puddle
-        let dis = sstep(0.78, 1.0, m) * sstep(0.35, 0.8, sizzle);
+        col = mix(col, lava_col * (0.85 + 0.8 * sizzle), sstep(0.45, 0.85, m));
+        col += vec3<f32>(1.0, 0.65, 0.15) * sstep(0.5, 0.85, m) * sizzle * 0.7;
+        // dissolve: noise breakup through the band, complete at the line
+        let dis = max(sstep(0.55, 0.95, m) * sstep(0.25, 0.85, sizzle), sstep(0.97, 1.0, m));
         let a = clamp(smp.a * (1.0 - dis), 0.0, 1.0);
         return vec4<f32>(col * a, a);
     }
