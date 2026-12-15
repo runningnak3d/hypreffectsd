@@ -66,17 +66,17 @@ fn to_clip(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(nx, ny, 0.0, 1.0);
 }
 
-// How full the puddle is, 0..1: rises from 85% of the window height
-// to its 15% as the window melts into it. This ONE curve is the
-// puddle surface AND the melt front — they are the same line.
-fn fill_amount(p: f32) -> f32 {
-    return sstep(0.15, 0.75, p);
+// The MELT FRONT: climbs the window from its bottom edge to its top
+// as the animation proceeds. Everything below it has melted.
+fn melt_front_y(p: f32) -> f32 {
+    return lv.rect.y + lv.rect.w * (1.0 - sstep(0.10, 0.85, p));
 }
 
-// The puddle surface line (y in buffer px): wobbles as it flows.
-// Lives at the bottom of the melting window's own rect.
+// The PUDDLE SURFACE: stays a shallow puddle near the bottom of the
+// window — it deepens slightly as it drinks the melt, but it never
+// stops being a puddle.
 fn pool_surface_y(p: f32) -> f32 {
-    return lv.rect.y + lv.rect.w * (0.85 - 0.70 * fill_amount(p));
+    return lv.rect.y + lv.rect.w * (0.92 - 0.22 * sstep(0.10, 0.75, p));
 }
 
 fn pool_surface(x: f32, p: f32, t: f32) -> f32 {
@@ -116,45 +116,47 @@ fn vs(
         // sinks away at cool-down.
         let rect = lv.rect;
         let surface = pool_surface_y(p);
-        let bottom = rect.y + rect.w + 8.0;
+        let bottom = melt_front_y(p) + 4.0;
         let form_gate = sstep(0.02, 0.18, p) * (1.0 - cool);
         let x = rect.x - 14.0 + uv.x * (rect.z + 28.0);
         let wave = (sin(uv.x * 11.0 + t * 2.4) + sin(uv.x * 19.0 - t * 3.3) * 0.5)
                  * 6.0 * (1.0 - uv.y);
         let y = surface + uv.y * (bottom - surface) + wave;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
-        out.h = fill_amount(p);
+        out.h = sstep(0.10, 0.75, p);
         return out;
     }
 
     if (kind < 1.5) {
-        // MELTING SHEET — the window liquefies INTO the puddle. The
-        // puddle's surface line is the melt front: rows below it are
-        // consumed (pulled onto the surface; the pool fragment paints
-        // that region as lava); rows just above it SAG toward it like
-        // heated taffy. out.h = local melt amount.
+        // MELTING SHEET — the window droops INTO the lava. The melt
+        // front climbs bottom-up; rows below it are consumed (pulled
+        // onto the puddle surface; the pool fragment paints over
+        // them). Rows above the front HEAT UP as it approaches and
+        // sag downward — the closer it gets, the deeper the droop —
+        // until they reach it and merge into the lava.
+        // out.h = local heat/melt amount (0 = cool, 1 = merging).
         let rect = lv.rect;
-        let front = pool_surface_y(p);
+        let front = melt_front_y(p);
+        let surf = pool_surface_y(p);
         let row_y = rect.y + uv.y * rect.w;
-        let band = rect.w * 0.30;
-        let above = front - row_y;
 
-        if (above < 0.0) {
+        if (row_y >= front) {
             // consumed: collapse onto the puddle surface (the pool
             // fragment paints this region as lava).
-            out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z, front + 2.0, 0.0));
+            out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z, surf + 2.0, 0.0));
             out.h = 1.0;
             return out;
         }
 
-        let m = clamp(1.0 - above / band, 0.0, 1.0);
-        // SAG toward the puddle, quadratic — liquid gravity.
-        let sag = m * m * above * 0.85;
-        // liquid shimmer
-        let wob = sin(uv.y * 10.0 + t * 4.6 + uv.x * 7.0) * 4.0 * m;
-        // small drips
+        // heat zone above the front: the lower half of the window
+        // droops progressively as the front climbs through it.
+        let band = rect.w * 0.55;
+        let dist = front - row_y;
+        let m = clamp(1.0 - dist / band, 0.0, 1.0);
+        let sag = m * m * dist * 0.92;
+        let wob = sin(row_y * 0.03 + t * 5.2 + uv.x * 6.0) * 6.0 * m;
         let col_h = fract(sin((floor(uv.x * 7.0) + 1.7) * 91.17) * 43758.55);
-        let drip = step(0.72, col_h) * m * above * 0.35 * col_h;
+        let drip = step(0.75, col_h) * m * m * dist * 0.4 * col_h;
 
         let x = rect.x + uv.x * rect.z + wob;
         let y = row_y + sag + drip;
