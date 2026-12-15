@@ -202,7 +202,7 @@ pub fn focus_direction(dir: &str) -> Result<(), String> {
 /// re-registered on every daemon (re)connect.
 pub fn set_ghost_chrome_rule() -> Result<(), String> {
     eval(
-        "hl.window_rule({ name = 'stormd-ghost-chrome', match = { class = 'stormd-ghost' }, \
+        "hl.window_rule({ name = 'hypreffectsd-ghost-chrome', match = { class = 'hypreffectsd-ghost' }, \
          no_blur = true, no_shadow = true, border_size = 0, rounding = 0, enabled = true })",
     )
 }

@@ -1,200 +1,271 @@
-# stormd
+# hypreffectsd
 
-A compositor-independent **animation overlay daemon** for Hyprland (and
-any wlroots-style Wayland compositor with layer-shell + screencopy).
+**A GPU animation overlay daemon for Hyprland.** A transparent fullscreen
+overlay lives above your desktop; a Wayland client captures windows with
+screencopy and replays their pixels through WGSL shaders. Windows don't
+close — they are **sucked into a tornado, corkscrewing into a drain**
+while a invisible ghost placeholder holds their tile so the layout never
+moves.
 
-A transparent fullscreen GPU-rendered overlay lives on the focused
-output. An API (unix socket, JSON) drives animations over it — the plan
-is that a window's own pixels (captured via screencopy) become the
-source material: **windows don't close, they dissolve into a storm.**
+```
+SUPER+Q  →  capture → cloth sheet (pixel-identical) → ghost placeholder
+         →  target dies under the sheet → pour: the sheet corkscrews
+            around the funnel into the drain → ghost released (or it
+            stays resident, invisibly holding an emptied workspace)
+```
 
-Status: **M2 — tornado** (per the spec in
-`~/.opencode/storm-engine-spec.md`).
+Works today on Hyprland 0.57. The overlay layer (layer-shell +
+screencopy) is wlroots-family portable; the window choreography uses
+Hyprland's Lua bridge.
 
-- [x] M0 wayland connect → layer-shell surface (top layer, fullscreen,
-      keyboard-free) on the focused output → wgpu on that surface →
-      transparent idle frame → unix-socket API → `flash` animation.
-      **Zero CPU/GPU between animations** (blocking poll, no commits
-      when idle; verified 0 CPU ticks while idle).
-- [x] M1 **capture**: `zwlr_screencopy_v1` → SHM pool → wgpu texture.
-      `capture` grabs the focused window (or any rect); `ghost` plays
-      the pixels back pixel-perfect at their rect (verified live:
-      screencopy → texture → overlay, crop-diff ≈ 0), then transparent.
-- [x] M2 **tornado**: a real 3D storm over the overlay — perspective
-      camera, parametric funnel mesh (genie's S-snake axis + concave
-      taper), the window's own pixels streaming down as helical
-      streamers, drain debris, form/feed/collapse lifecycle, ~60 fps
-      while animated, transparent idle after.
-- [x] M3 **lifecycle**: SUPER+Q storms the focused window away —
-      capture → teleport to a hidden silo workspace → tornado over the
-      ghost → kill on completion. `stash`/`open` pair for the reverse:
-      the storm keeps the window hidden; a reversed tornado
-      materializes it back onto its workspace. Verified with real
-      SUPER+Q keypresses (ydotool).
-- [ ] M4 move-storm, workspace transitions, more modules.
+---
 
-## Quick start
+## How it works
+
+One daemon, one Wayland connection, one wgpu surface, one thread.
+
+**The overlay.** A `zwlr_layer_shell_v1` surface on the top layer —
+fullscreen, transparent, zero keyboard interactivity, empty input
+region. wgpu (Vulkan) renders to it. When idle the daemon renders one
+transparent frame and blocks: **zero CPU/GPU between animations.**
+Animated frames are paced by a 16ms poll tick.
+
+**Capture.** `zwlr_screencopy_v1` copies a rect (a window, or the whole
+output) into a kernel-zeroed SHM pool, which uploads to a wgpu texture.
+That texture *is* the window — the overlay's first frame is a
+pixel-identical copy drawn at the window's exact rect, so the handoff
+from "real window" to "animation" is invisible.
+
+**The close flow** (SUPER+Q, or `close` on the socket):
+
+1. **Capture** the focused window → present the cloth sheet: a
+   pixel-identical ghost of the window at its exact rect.
+2. **Map the ghost placeholder** — a transparent toplevel owned by
+   hypreffectsd itself. Dwindle splits the focused tile, so the ghost
+   lands *inside* the old rect, invisible under the sheet. The ghost
+   requests client-side decorations and carries a window rule
+   (`no_blur`, `no_shadow`, `border_size 0`, `rounding 0`) — it is
+   completely invisible.
+3. **Vanish the target.** Focus is handed back to the target (verified
+   by class — the compositor's close dispatcher ignores addresses and
+   acts on the focused window), then it is closed. On its death the
+   compositor's refocus lands on the ghost: **the tile geometry never
+   changes, the view never moves, and no neighbor flows in.**
+4. **The pour.** The sheet drains into a funnel at the bottom of the
+   screen — bottom rows first, the whole sheet corkscrewing, the
+   content winding around the funnel in helical loops, accelerating
+   into the throat.
+5. **The endgame.** If other windows remain, the ghost releases and the
+   reflow happens once, as the finale. If the workspace is now empty,
+   the ghost **stays as a resident**: it holds the workspace open so
+   Hyprland never bounces the view away. You end on your empty
+   wallpapered workspace; the resident releases itself the moment a
+   window opens there, or when you switch away.
+
+**Workspace scoping.** The daemon subscribes to Hyprland's event socket
+(`socket2`). Storms are bound to their target workspace: if you switch
+away mid-pour, the overlay hides (renders clear); switch back and it
+resumes within one tick.
+
+**Ghost-focused close, and why.** The compositor's Lua bridge ignores
+addresses on `close`/`signal` — they act on the *focused* window. The
+close chain therefore always direction-refocuses the target (the ghost
+is adjacent by construction), verifies focus by class, closes, and
+verifies the death — retrying, degrading (destroy ghost →
+kill-under-sheet), and finally cancelling with an error rather than
+claiming a false success.
+
+---
+
+## Install
 
 ```sh
+git clone https://github.com/runningnak3d/hypreffectsd
+cd hypreffectsd
 cargo build --release
-./target/release/stormd daemon &        # the daemon (foreground process)
-./target/release/stormd flash red       # M0 deliverable: screen flashes red
-./target/release/stormd status
-./target/release/stormd shutdown
+cp packaging/hypreffectsd.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hypreffectsd
 ```
 
-`flash` waits until the animation completes (its reply is
-`{"event":"done"}`), so scripts can sequence on it.
+Bind a key in your Hyprland config (Omarchy Lua style):
 
-## CLI
-
-```
-stormd [daemon]              run the daemon (foreground)
-stormd close [ms]            SUPER+Q flow: storm-close the focused window
-stormd stash [ms]            storm-minimize the focused window (kept hidden)
-stormd open [ms] [0xADDR]    reverse-storm: materialize the last stash
-stormd flash <color> [ms]    flash the overlay; waits for completion
-stormd capture [x y w h]     capture the focused window (or rect) → tex id
-stormd ghost <tex> [ms]      draw a capture back at its rect; waits
-stormd tornado <tex> [ms]    the 3D storm eats the capture; waits
-stormd release <tex>         free a captured texture
-stormd status                daemon state (textures + silo)
-stormd stop                  cancel the running animation
-stormd shutdown              stop the daemon
+```lua
+o.bind("SUPER + Q", "Effect close",
+       "~/Work/hypreffectsd/target/release/hypreffectsd close")
 ```
 
-The SUPER+Q binding lives in `~/.config/hypr/bindings.lua`
-(`o.bind("SUPER + Q", "Storm close (stormd)", ".../stormd close")`).
-The daemon must be running — systemd user unit in `packaging/`.
+Requires: a wlroots-style compositor with layer-shell +
+`zwlr_screencopy_v1` (Hyprland ✓), Vulkan, and — for the window
+choreography — Hyprland's `hyprctl` Lua bridge.
 
-Colors: names (`red green blue white black yellow cyan magenta orange
-purple pink gray transparent`), `#rgb`/`#rrggbb`/`#rrggbbaa`, or
-`[r,g,b(,a)]` (0..1, sRGB).
+---
 
-## Protocol
+## The socket API
 
-Socket: `$XDG_RUNTIME_DIR/stormd.sock` (override `STORMD_SOCKET`).
-One JSON object per request/response, newline-terminated.
-
-```jsonc
-{"cmd":"flash","color":"red","duration_ms":600}   // reply: done (after it finishes)
-{"cmd":"close","duration_ms":600}                 // storm-close focused: silo → tornado → kill
-{"cmd":"stash","duration_ms":600}                 // storm-minimize: silo → tornado → keep
-{"cmd":"open","duration_ms":600,"address":"0x.."} // reverse tornado → unhide (default: last stash)
-{"cmd":"capture"}                                 // focused window → captured{tex,size,rect}
-{"cmd":"capture","rect":{"x":0,"y":0,"w":400,"h":300}}
-{"cmd":"play","anim":"ghost","tex":1,"duration_ms":800}  // reply: done
-{"cmd":"play","anim":"tornado","tex":1,"duration_ms":1200}
-{"cmd":"play","anim":"tornado","tex":1,
- "params":{"twist":1.2,"darkness":1.1,"turbulence":1.4}} // all optional
-{"cmd":"release","tex":1}                         // reply: released
-{"cmd":"stop"}                                    // reply: done (or idle)
-{"cmd":"status"}                                  // version/output/overlay/textures/silo/…
-{"cmd":"shutdown"}                                // reply: shutdown
-```
-
-Tornado params (all optional, unitless multipliers unless noted):
-`twist` spin speed, `bands` striation count, `darkness` column
-opacity, `feed` how hard the window tears in, `turbulence` axis
-bow + streak noise, `width` mouth radius factor, `horizon` drain
-consumption, `rim_glow` drain lip, `tip_depth` px above the bottom
-edge. duration_ms 0 = per-anim default (ghost 600, tornado 1200).
-
-A running animation replaced by a newer one replies
-`{"event":"superseded"}`; rejections are `{"ok":false,"error":…}`.
-
-`capture` works against the overlay's output, pre-clipped to its
-bounds; the compositor's screencopy delivers into a SHM pool and the
-pixels upload as a `Bgra8Unorm` texture (`y_invert` honored). Captures
-live in the daemon until `release`d (or the session ends).
-
-The `flash` shape anticipates the full play protocol
-(`{"cmd":"play","anim":"tornado","rect":{...},"tex":<id>,...}`) —
-capture textures and rects arrive with M1/M2.
-
-## Architecture
-
-```
-stormd (daemon, single-threaded event loop)
-├── src/wayland.rs  layer-shell surface (sctk 0.21) + poll loop:
-│                   wayland socket ⇄ API socket ⇄ animation/capture
-│                   deadlines; screencopy capture state machine;
-│                   animated pieces render on a 16ms poll timeout
-│                   (FIFO present backpressure = vsync lock)
-├── src/gpu.rs      wgpu (RADV/Vulkan, GL fallback) on the wl_surface;
-│                   ghost pipeline; tornado pipelines + parametric
-│                   storm mesh; 256B-aligned texture upload
-├── src/anim/       Animation trait; flash (M0), ghost (M1),
-│                   tornado (M2 — 3D funnel, streamers, debris)
-├── src/api.rs      JSON protocol, socket lifecycle, CLI client
-├── shaders/ghost.wgsl     fullscreen quad, rect crop + sample
-├── shaders/tornado.wgsl   3D storm: screen-aligned perspective
-│                   camera, genie funnel math in the vertex shader,
-│                   genie shading in the fragment stage
-└── src/main.rs     CLI dispatch + daemon loop (reconnects on
-                    compositor loss → survives hyprland restarts)
-```
-
-State machine per animation: Idle → Play(t) → transparent idle. The
-overlay commits only dirty frames — the Vulkan/GL WSI attaches and
-commits inside `present()`, and the loop has no timers when idle.
-
-## Hyprland specifics
-
-- The overlay targets the **focused output** (`hyprctl monitors -j`,
-  `focused: true`), falling back to the first output.
-- Layer: `Top`, anchored fullscreen, `exclusive_zone -1` (ignores
-  bars), keyboard interactivity `None` — it never steals focus.
-- Hyprland restart kills the wayland connection; the daemon logs it and
-  reconnects after 1 s (proven live during development).
-- Test on ws 6 with a WHITE background window once M1/M2 land (dark
-  terminals in occluded slots are invisible in screenshots).
-
-## Environment / debugging
-
-```
-STORMD_SOCKET   socket path override
-WGPU_BACKEND    vulkan | gl        (default: vulkan, gl fallback)
-RUST_LOG        log filter         (default: info)
-```
-
-Daemon logs: adapter, output, surface format/alpha mode, session
-lifecycle. Run the daemon with `RUST_LOG=debug` for more.
-
-## systemd user unit
+`$XDG_RUNTIME_DIR/hypreffectsd.sock` (override: `HYPREFFECTSD_SOCKET`).
+One JSON object per request; the CLI is a thin client.
 
 ```sh
-cp packaging/stormd.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now stormd
+hypreffectsd close                 # storm the focused window (2000ms)
+hypreffectsd close 700             # quick version
+hypreffectsd stash                 # storm it, but keep it in a hidden silo
+hypreffectsd open                  # reverse storm: materialize it back
+hypreffectsd flash 200 0x55aad8    # simple color flash
+hypreffectsd capture 100 100 800 600
+hypreffectsd status | jq
 ```
 
-`Restart=on-failure` + the in-daemon reconnect loop = survives hyprland
-restarts. Remove the unit's `ExecStart` path assumptions if you move
-the binary. Logs: `journalctl --user -u stormd -f`. (Installed and
-enabled on this machine as of M3.)
+JSON shapes (newline-delimited, one request per connection):
 
-## Known M3 limitations
+```json
+{"Close": {"duration_ms": 2000}}
+{"Flash": {"duration_ms": 200, "color": [0.33, 0.67, 0.85]}}
+```
 
-- Integer buffer scale only (`wl_surface.set_buffer_scale`); fractional
-  scaling via viewporter is future work. Fine on scale-1 outputs (this
-  machine: eDP-1 1920×1200 @ 1).
-- One client connection at a time (concurrent clients get a `busy`
-  error).
-- One capture in flight at a time; captures must be on the overlay's
-  output (single-monitor assumption until M4).
-- Capture uses the SHM path (~9 MB memcpy for a fullscreen grab);
-  dmabuf zero-copy is a future optimization.
-- Animation/capture durations cap at 60 s.
-- Animated frames are timer-paced (~16 ms) rather than frame-callback
-  paced: Hyprland + Mesa's WSI delivered callbacks unreliably for this
-  overlay (present commits race the client-queue frame request). FIFO
-  backpressure keeps the timer vsync-locked in practice.
-- Drain is always screen bottom-center (genie rule); per-window drain
-  targeting is M4 territory.
-- Silo records live in the daemon: a daemon restart orphans windows
-  hidden in `special:storm` (they're still killable/recoverable via
-  plain hyprctl — check `special:storm`).
-- The `close` flow kills the window when the storm ends. If the daemon
-  dies mid-storm, the reconnect loop's session teardown still runs the
-  kill (the close completes even across a compositor hiccup).
+Replies: `{"event": "done"}` at animation end, `{"event": "superseded"}`
+if another animation replaced this one, or `{"error": "..."}`.
+
+---
+
+## Writing shaders
+
+Everything visual is WGSL in [`shaders/`](shaders/). The daemon loads
+`shaders/tornado.wgsl` (the storm family) and `shaders/ghost.wgsl`
+(plain textured quads) at startup; naga parses and validates them —
+`cargo test` fails with an exact byte span on any syntax error, so
+shader mistakes never reach the GPU.
+
+### The model
+
+One static mesh, forever. All shape and motion live in the **vertex
+shader**, driven by a single uniform block:
+
+```wgsl
+struct Storm {
+    rect:     vec4<f32>,  // the target window: x, y, w, h (buffer px)
+    out_time: vec4<f32>,  // overlay W, H, time_s, progress 0..1
+    geom:     vec4<f32>,  // axis_x, mouth_y, r_mouth, drain_y
+    params:   vec4<f32>,  // twist, turbulence, darkness, feed
+    params2:  vec4<f32>,  // bands, width, horizon, rim_glow
+    extra:    vec4<f32>,  // effect-specific scratch (shadow pass, …)
+};
+```
+
+Each mesh vertex carries:
+
+```wgsl
+@location(0) h:     f32,          // 0 = drain, 1 = mouth
+@location(1) theta: f32,          // angle around the funnel axis
+@location(2) kind:  f32,          // which piece am I?
+@location(3) uv:    vec2<f32>,    // capture-texture coordinates
+@location(4) aux:   vec2<f32>,    // per-piece payload (seed, delay, …)
+```
+
+The mesh is built once (`build_storm_mesh` in `src/gpu.rs`) into six
+*pieces* — ranges of the index buffer. A draw selects a piece by index
+range; the vertex shader switches on `kind`:
+
+| kind | piece | what it is |
+|------|-------|------------|
+| 0 | window quad | flat capture playback (24×16 grid) |
+| 1 | funnel tube | the tornado body (110×26 θ×h rings) |
+| 2 | streamers | helical strips of the window's pixels |
+| 3 | drain debris | billboards orbiting the mouth |
+| 4 | deconstruct | the window shatters into 14×10 pieces |
+| 5 | genie | the close pour: structured rows → wrap |
+
+### The camera
+
+Everything projects through one helper — a screen-aligned perspective
+camera pinned at `CAM_D` pixels out of the screen:
+
+```wgsl
+fn to_clip(p: vec3<f32>) -> vec4<f32>
+```
+
+`z = 0` maps 1:1 onto overlay pixels, so screen-space geometry
+(rects, the drain) and 3D geometry (the funnel, wrapped ribbons) share
+one coordinate system. Anything with `z != 0` gets real perspective.
+
+### Adding an effect style
+
+A "style" is a pipeline choice + mesh piece + shader branches. To add
+one (say, lava):
+
+1. **Mesh piece** — push vertices into `build_storm_mesh` with your
+   `kind` id and vertex payload (`uv` = capture coordinates, `aux` =
+   per-vertex constants, `h`/`theta` = funnel coordinates if you want
+   them). Record the index range as a `StormPiece`.
+2. **Style enum** — add a variant to `StormStyle` (`src/gpu.rs`) and a
+   pipeline bound to your piece's index range. Same shader, same
+   uniform layout — only the entry point differs.
+3. **Vertex branch** — `if (kind < 6.5) { … }` in the storm `vs`:
+   compute per-vertex position from `uniforms`, `uv`, and `aux`.
+   Output `out.pos = to_clip(world)` plus whatever `out.h`/`out.aux`
+   the fragment stage needs.
+4. **Fragment branch** — sample the capture with `in.uv`, shade, and
+   return **premultiplied alpha** (`vec4(color * a, a)` — the overlay
+   surface is premultiplied).
+5. **Animate** — everything is a function of `st.out_time.z` (time)
+   and `st.out_time.w` (progress 0→1). Noise comes from the genie
+   hash/fbm helpers at the top of the file.
+
+`cargo test` runs naga over every shader in `shaders/` — syntax and
+type errors fail the build with spans before anything hits the GPU.
+
+### The genie dials
+
+The close pour's feel is six numbers in the kind-5 vertex branch of
+`shaders/tornado.wgsl`:
+
+| dial | default | meaning |
+|------|---------|---------|
+| `sstep(0.08, 0.85, eased)` | — | when the funnel wrap engages |
+| `3.2 * wrap` | — | full turns around the funnel |
+| `t * 2.8 * wrap` | — | live corkscrew spin |
+| `pow(eased, 1.5)` | — | descent curve (higher = harder end-swallow) |
+| `eased * 0.95` | — | whole-sheet pre-spin (rad, while still flat) |
+| `mouth_r(p) * 0.14` | — | throat tightness |
+
+Default close duration is 2000ms (`default_close_duration_ms` in
+`src/api.rs`); pass an explicit duration for snappier closes.
+
+---
+
+## Architecture notes
+
+- **One thread.** Wayland events, the API socket, capture state
+  machines, and the animation tick all multiplex through one `polling`
+  poller. Idle = blocking poll with no timeout.
+- **Present queue.** Frames present into a swapchain ring with dynamic
+  offsets; the bind groups bind explicit per-slot ranges (an unbounded
+  `size: None` + dynamic offsets overruns the ring and silently drops
+  every draw after the first — this bug cost a day).
+- **Ghost discipline.** The compositor's close/signal act on the
+  *focused* window regardless of any address. Every kill in the chain
+  is therefore preceded by a verified direction-refocus and followed by
+  an existence check; failures retry, degrade, and finally cancel with
+  an error rather than claiming a false success.
+- **Residents.** A ghost holding an emptied workspace is left mapped
+  until a window opens there (`openwindow` via socket2) or the view
+  moves on. It is invisible by rule (`no_blur`, `no_shadow`,
+  `border_size 0`, `rounding 0`) and requests client-side decorations.
+
+---
+
+## Status & roadmap
+
+- [x] overlay, capture, tornado, close/stash/open lifecycle
+- [x] genie corkscrew close (resident ghost hold, workspace scoping)
+- [x] invisible placeholders (CSD + chrome rules)
+- [ ] **lava** — a pool under the window that it melts into, flames
+      licking neighboring windows (the ghost architecture exists for
+      exactly this: effects that temporarily touch other windows)
+- [ ] genie-open — new windows materialize with the reverse storm
+- [ ] multi-output, dmabuf zero-copy capture
+- [ ] a focus/address plugin so closes never depend on compositor focus
+
+The genie math descends from [hyprimate](https://github.com/hyprland-community/hyprimate)'s
+genie effect (S-snake axis, concave taper, pixel streamers) — ported to
+WGSL and then mutated beyond recognition.

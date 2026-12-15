@@ -1,4 +1,4 @@
-//! Animation modules. Architecture (per the stormd spec):
+//! Animation modules. Architecture (per the hypreffectsd spec):
 //!
 //! ```text
 //! anim/   animation modules (trait: given texture+rect+params, render

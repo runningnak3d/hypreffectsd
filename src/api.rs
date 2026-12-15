@@ -1,6 +1,6 @@
 //! Unix-socket JSON API + CLI client.
 //!
-//! Socket: `$XDG_RUNTIME_DIR/stormd.sock` (override: `STORMD_SOCKET`).
+//! Socket: `$XDG_RUNTIME_DIR/hypreffectsd.sock` (override: `HYPREFFECTSD_SOCKET`).
 //!
 //! Requests (one JSON object, newline-terminated):
 //!   {"cmd":"flash","color":"red","duration_ms":600}
@@ -32,11 +32,11 @@ pub const DEFAULT_DURATION_MS: u64 = 600;
 pub const MAX_DURATION_MS: u64 = 60_000;
 
 pub fn socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("STORMD_SOCKET") {
+    if let Ok(p) = std::env::var("HYPREFFECTSD_SOCKET") {
         return PathBuf::from(p);
     }
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(dir).join("stormd.sock")
+    PathBuf::from(dir).join("hypreffectsd.sock")
 }
 
 /// Bind the API socket, refusing to run twice and cleaning up stale
@@ -45,7 +45,7 @@ pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
             return Err(std::io::Error::other(format!(
-                "stormd is already running (socket {} answers)",
+                "hypreffectsd is already running (socket {} answers)",
                 path.display()
             )));
         }
@@ -312,7 +312,7 @@ pub fn run_client(request: &serde_json::Value) -> i32 {
         }
     }
     let Some(mut stream) = stream else {
-        eprintln!("stormd: cannot connect to {} (daemon running?)", path.display());
+        eprintln!("hypreffectsd: cannot connect to {} (daemon running?)", path.display());
         return 2;
     };
 
@@ -321,14 +321,14 @@ pub fn run_client(request: &serde_json::Value) -> i32 {
         .and_then(|_| stream.write_all(b"\n"))
         .and_then(|_| stream.flush())
     {
-        eprintln!("stormd: send failed: {e}");
+        eprintln!("hypreffectsd: send failed: {e}");
         return 2;
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
 
     let mut resp = String::new();
     if let Err(e) = stream.read_to_string(&mut resp) {
-        eprintln!("stormd: read failed: {e}");
+        eprintln!("hypreffectsd: read failed: {e}");
         return 2;
     }
     let line = resp.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -341,11 +341,11 @@ pub fn run_client(request: &serde_json::Value) -> i32 {
         }
         Ok(v) => {
             let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("request failed");
-            eprintln!("stormd: {err}");
+            eprintln!("hypreffectsd: {err}");
             1
         }
         Err(_) => {
-            eprintln!("stormd: unparsable daemon response: {resp:?}");
+            eprintln!("hypreffectsd: unparsable daemon response: {resp:?}");
             2
         }
     }

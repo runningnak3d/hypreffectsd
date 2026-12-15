@@ -1,12 +1,12 @@
-//! stormd — compositor-independent animation overlay daemon (M0 skeleton).
+//! hypreffectsd — compositor-independent animation overlay daemon (M0 skeleton).
 //!
 //! One binary, two roles (hyprctl-style):
-//!   stormd daemon                 run the daemon (foreground; systemd unit
+//!   hypreffectsd daemon                 run the daemon (foreground; systemd unit
 //!                                 handles Restart=on-failure in production)
-//!   stormd flash <color> [ms]     flash the overlay over the API
-//!   stormd status | stop | shutdown
+//!   hypreffectsd flash <color> [ms]     flash the overlay over the API
+//!   hypreffectsd status | stop | shutdown
 //!
-//! M0 deliverable: `stormd flash red` paints the screen red briefly.
+//! M0 deliverable: `hypreffectsd flash red` paints the screen red briefly.
 //! M1 adds window capture, M2 the tornado, M3 the hyprland lifecycle.
 
 mod anim;
@@ -21,25 +21,25 @@ use std::process::ExitCode;
 use serde_json::json;
 
 const HELP: &str = "\
-stormd {version} — animation overlay daemon
+hypreffectsd {version} — animation overlay daemon
 
 USAGE:
-  stormd [daemon]              run the daemon (foreground)
-  stormd flash <color> [ms]    flash the overlay; waits for completion
-  stormd capture [x y w h]     capture the focused window (or a rect) to
+  hypreffectsd [daemon]              run the daemon (foreground)
+  hypreffectsd flash <color> [ms]    flash the overlay; waits for completion
+  hypreffectsd capture [x y w h]     capture the focused window (or a rect) to
                                a texture; prints the tex id
-  stormd ghost <tex> [ms]      draw a capture back at its rect; waits
-  stormd release <tex>         free a captured texture
-  stormd status                daemon state
-  stormd stop                  cancel the running animation
-  stormd shutdown              stop the daemon
+  hypreffectsd ghost <tex> [ms]      draw a capture back at its rect; waits
+  hypreffectsd release <tex>         free a captured texture
+  hypreffectsd status                daemon state
+  hypreffectsd stop                  cancel the running animation
+  hypreffectsd shutdown              stop the daemon
 
 COLORS:
   red green blue white black yellow cyan magenta orange purple pink gray
   transparent | #rgb #rgba #rrggbb #rrggbbaa | [r,g,b(,a)]  (0..1)
 
 ENV:
-  STORMD_SOCKET   socket path (default $XDG_RUNTIME_DIR/stormd.sock)
+  HYPREFFECTSD_SOCKET   socket path (default $XDG_RUNTIME_DIR/hypreffectsd.sock)
   WGPU_BACKEND    vulkan | gl     (default: vulkan, gl fallback)
   RUST_LOG        log filter      (default: info)
 ";
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
             ExitCode::from(api::run_client(&req) as u8)
         }
         Some("flash") => {
-            eprintln!("usage: stormd flash <color> [duration_ms]");
+            eprintln!("usage: hypreffectsd flash <color> [duration_ms]");
             ExitCode::FAILURE
         }
         Some("capture") => {
@@ -79,12 +79,12 @@ fn main() -> ExitCode {
                         req["rect"] = json!({"x": n[0], "y": n[1], "w": n[2], "h": n[3]});
                     }
                     _ => {
-                        eprintln!("usage: stormd capture [x y w h]");
+                        eprintln!("usage: hypreffectsd capture [x y w h]");
                         return ExitCode::FAILURE;
                     }
                 }
             } else if args.len() != 1 {
-                eprintln!("usage: stormd capture [x y w h]");
+                eprintln!("usage: hypreffectsd capture [x y w h]");
                 return ExitCode::FAILURE;
             }
             ExitCode::from(api::run_client(&req) as u8)
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
             let tex = match args[1].parse::<u64>() {
                 Ok(t) => t,
                 Err(_) => {
-                    eprintln!("usage: stormd ghost <tex> [ms]");
+                    eprintln!("usage: hypreffectsd ghost <tex> [ms]");
                     return ExitCode::FAILURE;
                 }
             };
@@ -104,7 +104,7 @@ fn main() -> ExitCode {
             ExitCode::from(api::run_client(&req) as u8)
         }
         Some("ghost") => {
-            eprintln!("usage: stormd ghost <tex> [ms]");
+            eprintln!("usage: hypreffectsd ghost <tex> [ms]");
             ExitCode::FAILURE
         }
         Some("tornado") if args.len() >= 2 => match args[1].parse::<u64>() {
@@ -116,12 +116,12 @@ fn main() -> ExitCode {
                 ExitCode::from(api::run_client(&req) as u8)
             }
             Err(_) => {
-                eprintln!("usage: stormd tornado <tex> [ms]");
+                eprintln!("usage: hypreffectsd tornado <tex> [ms]");
                 ExitCode::FAILURE
             }
         },
         Some("tornado") => {
-            eprintln!("usage: stormd tornado <tex> [ms]");
+            eprintln!("usage: hypreffectsd tornado <tex> [ms]");
             ExitCode::FAILURE
         }
         Some("close") => {
@@ -152,7 +152,7 @@ fn main() -> ExitCode {
         Some("release") if args.len() == 2 => match args[1].parse::<u64>() {
             Ok(t) => ExitCode::from(api::run_client(&json!({"cmd": "release", "tex": t})) as u8),
             Err(_) => {
-                eprintln!("usage: stormd release <tex>");
+                eprintln!("usage: hypreffectsd release <tex>");
                 ExitCode::FAILURE
             }
         },
@@ -164,11 +164,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--version" | "version") => {
-            println!("stormd {}", env!("CARGO_PKG_VERSION"));
+            println!("hypreffectsd {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("stormd: unknown command {other:?}\n\n{}", HELP.replace("{version}", env!("CARGO_PKG_VERSION")));
+            eprintln!("hypreffectsd: unknown command {other:?}\n\n{}", HELP.replace("{version}", env!("CARGO_PKG_VERSION")));
             ExitCode::FAILURE
         }
     }
@@ -186,7 +186,7 @@ fn daemon() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    log::info!("stormd {} listening on {}", env!("CARGO_PKG_VERSION"), path.display());
+    log::info!("hypreffectsd {} listening on {}", env!("CARGO_PKG_VERSION"), path.display());
 
     loop {
         let session_listener = match listener.try_clone() {
@@ -210,6 +210,6 @@ fn daemon() -> ExitCode {
     }
 
     let _ = std::fs::remove_file(&path);
-    log::info!("stormd stopped");
+    log::info!("hypreffectsd stopped");
     ExitCode::SUCCESS
 }

@@ -1007,7 +1007,7 @@ impl OverlayState {
         let Some((_, entry)) = self.pending_unhide.take() else { return };
         // The bridge can drop a move silently — verify the window
         // landed back on its workspace, retrying. On total failure the
-        // window is stranded in the silo (another `stormd open` can
+        // window is stranded in the silo (another `hypreffectsd open` can
         // still retrieve it), so log loudly and carry on.
         let mut back = false;
         for _ in 0..3 {
@@ -1383,7 +1383,7 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     // Fullscreen transparent overlay on the top layer. exclusive_zone -1
     // ignores bars/panels; keyboard interactivity stays off.
     let layer =
-        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("stormd"), target.as_ref());
+        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("hypreffectsd"), target.as_ref());
     layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_margin(0, 0, 0, 0);

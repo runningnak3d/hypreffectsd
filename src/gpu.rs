@@ -164,10 +164,10 @@ pub unsafe fn create_gpu(
     log::info!("wgpu adapter: {} ({:?})", info.name, info.backend);
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("stormd"),
+        label: Some("hypreffectsd"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
-        default_queue: wgpu::QueueDescriptor { label: Some("stormd") },
+        default_queue: wgpu::QueueDescriptor { label: Some("hypreffectsd") },
         ..Default::default()
     }))
     .map_err(|e| format!("wgpu device request failed: {e}"))?;
@@ -193,7 +193,7 @@ pub unsafe fn create_gpu(
     log::info!("surface format {format:?}, alpha mode {alpha_mode:?}");
 
     let ghost_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("stormd-ghost-layout"),
+        label: Some("hypreffectsd-ghost-layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -231,18 +231,18 @@ pub unsafe fn create_gpu(
     });
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("stormd-ghost-shader"),
+        label: Some("hypreffectsd-ghost-shader"),
         source: wgpu::ShaderSource::Wgsl(GHOST_SHADER.into()),
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("stormd-ghost-pipeline-layout"),
+        label: Some("hypreffectsd-ghost-pipeline-layout"),
         bind_group_layouts: &[Some(&ghost_layout)],
         immediate_size: 0,
     });
 
     let ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("stormd-ghost-pipeline"),
+        label: Some("hypreffectsd-ghost-pipeline"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -268,14 +268,14 @@ pub unsafe fn create_gpu(
     });
 
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("stormd-ghost-uniforms"),
+        label: Some("hypreffectsd-ghost-uniforms"),
         size: (UNIFORM_SLOT * MAX_DRAWS) as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("stormd-ghost-sampler"),
+        label: Some("hypreffectsd-ghost-sampler"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -285,14 +285,14 @@ pub unsafe fn create_gpu(
 
     // Cloth point storage: (GCOLS+1)*(GROWS+1) points, vec4 each.
     let cloth_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("stormd-cloth-points"),
+        label: Some("hypreffectsd-cloth-points"),
         size: (29 * 21 * 16) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
     let tornado_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("stormd-tornado-bind-layout"),
+        label: Some("hypreffectsd-tornado-bind-layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -626,7 +626,7 @@ impl Gpu {
         if self.tornado.is_none() {
             let (verts, idx, pieces) = build_storm_mesh();
             let vertex = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("stormd-tornado-verts"),
+                label: Some("hypreffectsd-tornado-verts"),
                 size: (verts.len() as u64) * std::mem::size_of::<StormVertex>() as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -637,7 +637,7 @@ impl Gpu {
                 bytemuck::cast_slice(&verts),
             );
             let index = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("stormd-tornado-idx"),
+                label: Some("hypreffectsd-tornado-idx"),
                 size: (idx.len() as u64) * 4,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -645,18 +645,18 @@ impl Gpu {
             self.queue.write_buffer(&index, 0, bytemuck::cast_slice(&idx));
 
             let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("stormd-tornado-shader"),
+                label: Some("hypreffectsd-tornado-shader"),
                 source: wgpu::ShaderSource::Wgsl(TORNADO_SHADER.into()),
             });
             let layout =
                 self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("stormd-tornado-layout"),
+                    label: Some("hypreffectsd-tornado-layout"),
                     bind_group_layouts: &[Some(&self.tornado_layout)],
                     immediate_size: 0,
                 });
             let make = |cull_mode: Option<wgpu::Face>| -> wgpu::RenderPipeline {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("stormd-tornado-pipe"),
+                    label: Some("hypreffectsd-tornado-pipe"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &shader,
@@ -777,13 +777,13 @@ impl Gpu {
             .unwrap_or(wgpu::Color::TRANSPARENT);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stormd-frame"),
+            label: Some("hypreffectsd-frame"),
         });
 
         let mut slot = 0usize;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stormd-pass"),
+                label: Some("hypreffectsd-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -815,7 +815,7 @@ impl Gpu {
                         );
                         let bind_group = self.device.create_bind_group(
                             &wgpu::BindGroupDescriptor {
-                                label: Some("stormd-ghost-bind"),
+                                label: Some("hypreffectsd-ghost-bind"),
                                 layout: &self.ghost_layout,
                                 entries: &[
                                     wgpu::BindGroupEntry {
@@ -870,7 +870,7 @@ impl Gpu {
                         self.queue.write_buffer(&self.cloth_buf, 0, bytemuck::cast_slice(cloth));
                         let bind_group = self.device.create_bind_group(
                             &wgpu::BindGroupDescriptor {
-                                label: Some("stormd-tornado-bind"),
+                                label: Some("hypreffectsd-tornado-bind"),
                                 layout: &self.tornado_layout,
                                 entries: &[
                                     wgpu::BindGroupEntry {
@@ -988,7 +988,7 @@ impl Gpu {
     pub fn upload_texture(&mut self, width: u32, height: u32, pixels: &[u8]) -> wgpu::Texture {
         assert_eq!(pixels.len(), (width * height * 4) as usize, "pixel buffer size mismatch");
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stormd-capture"),
+            label: Some("hypreffectsd-capture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
@@ -1010,7 +1010,7 @@ impl Gpu {
         }
 
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stormd-capture-staging"),
+            label: Some("hypreffectsd-capture-staging"),
             size: padded_len as u64,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -1018,7 +1018,7 @@ impl Gpu {
         self.queue.write_buffer(&staging, 0, &staging_data);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("stormd-upload"),
+            label: Some("hypreffectsd-upload"),
         });
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
@@ -1094,7 +1094,7 @@ impl std::fmt::Debug for DisplayHolder {
 
 // SAFETY: the handle is an opaque address of a live wl_display that
 // outlives the wgpu instance (the wayland session owns it and tears the
-// instance down first). All stormd GPU work is single-threaded.
+// instance down first). All hypreffectsd GPU work is single-threaded.
 unsafe impl Send for DisplayHolder {}
 unsafe impl Sync for DisplayHolder {}
 
