@@ -121,6 +121,50 @@ pub fn window_workspace(address: &str) -> Option<String> {
     window_by_address(address).ok().map(|w| w.workspace)
 }
 
+/// Hyprland's event socket — `workspace>>NAME` lines announce view
+/// changes (the basis for keeping the overlay scoped to the storm's
+/// workspace).
+pub fn event_socket_path() -> Result<std::path::PathBuf, String> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .map_err(|_| "HYPRLAND_INSTANCE_SIGNATURE not set".to_string())?;
+    let runtime =
+        std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR not set".to_string())?;
+    Ok(std::path::PathBuf::from(runtime)
+        .join("hypr")
+        .join(sig)
+        .join(".socket2.sock"))
+}
+
+/// The workspace the user is looking at right now.
+pub fn view_workspace() -> Result<String, String> {
+    let out = hyprctl(&["activeworkspace", "-j"])?;
+    let v: Value = serde_json::from_slice(&out)
+        .map_err(|e| format!("hyprctl activeworkspace unparsable: {e}"))?;
+    Ok(v.get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Does any window still live on this workspace? (A workspace that
+/// just emptied auto-switches the view — the overlay keeps playing
+/// through that specific switch, so emptiness is load-bearing.)
+pub fn workspace_has_windows(ws: &str) -> bool {
+    let Ok(out) = hyprctl(&["clients", "-j"]) else { return true };
+    let Ok(v) = serde_json::from_slice::<Value>(&out) else { return true };
+    v.as_array()
+        .map(|list| {
+            list.iter()
+                .any(|w| {
+                    w.get("workspace")
+                        .and_then(|wk| wk.get("name"))
+                        .and_then(|n| n.as_str())
+                        == Some(ws)
+                })
+        })
+        .unwrap_or(true) // fail open: keep drawing when unsure
+}
+
 /// Close (kill) a window by address.
 pub fn close_window(address: &str) -> Result<(), String> {
     eval(&format!(
