@@ -230,7 +230,12 @@ fn vs(
     let row = u32(round(uv.y * 20.0));
     let gi = row * 29u + col;
     let cp = cloth_pts[gi];
-    out.pos = to_clip(vec3<f32>(cp.xy, 0.0));
+    // Dissolution tremor: as the storm takes the window, the whole
+    // sheet shivers apart — no pristine content survives anywhere.
+    let tremor = sstep(0.08, 0.55, p) * (1.0 - sstep(0.7, 0.95, p));
+    let tx = sin(uv.y * 47.0 + t * 9.0) * 5.0 * tremor;
+    let ty = cos(uv.x * 41.0 + t * 7.0) * 4.0 * tremor;
+    out.pos = to_clip(vec3<f32>(cp.x + tx, cp.y + ty, 0.0));
     out.uv = uv;
     out.h = cp.w;
     return out;
@@ -330,12 +335,21 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
     }
 
-    // kind 5: genie cloth — the sheet, fading at the point of
-    // absorption into the throat.
+    // kind 5: genie cloth — the sheet dissolves as the storm takes it:
+    // rows dim and tint toward the storm, the texture wisps apart, and
+    // absorbed cloth fades at the throat. No pristine window survives.
     let absorb = in.h;
-    let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
+    let dissolving = sstep(0.10, 0.60, p);
+    var suv = in.uv;
+    suv += (vec2<f32>(
+                fbm(in.uv * 7.0 + vec2<f32>(t * 1.8, 0.0)),
+                fbm(in.uv * 7.0 + vec2<f32>(4.3, t * 1.4))) - vec2<f32>(0.5))
+         * 0.05 * dissolving;
+    let smp = textureSampleLevel(tex, samp, clamp(suv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
+    let haze = 0.55 * dissolving * (0.4 + 0.6 * fbm(in.uv * 5.0 + vec2<f32>(t * 1.6)));
     let fade = 1.0 - sstep(0.55, 1.0, absorb);
     let shade = 1.0 - 0.3 * absorb;
     let a = clamp(smp.a * fade, 0.0, 1.0);
-    return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
+    let col = mix(vec3<f32>(smp.rgb) * shade, STORM_DARK * 2.2, haze);
+    return vec4<f32>(col * a, a);
 }
