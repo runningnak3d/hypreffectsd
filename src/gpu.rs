@@ -41,6 +41,11 @@ pub enum StormStyle {
     /// CPU cloth simulation streamed through a storage buffer: the
     /// window is fabric, sucked into the vortex (hyprimate cloth look).
     Cloth,
+    /// Lava: a pool forms under the window, flames lick the neighbors,
+    /// the window sinks in and melts row by row. The overlay clears
+    /// when the pool cools — other windows were only ever "burned" by
+    /// overlay pixels, so everything restores perfectly.
+    Lava,
 }
 
 /// One frame's work. Colors are premultiplied at clear time; textures
@@ -402,6 +407,9 @@ pub struct TornadoAssets {
     pub streamers: StormPiece,
     pub pieces: StormPiece,
     pub genie: StormPiece,
+    pub pool: StormPiece,
+    pub lavasheet: StormPiece,
+    pub flames: StormPiece,
     pipe_none: wgpu::RenderPipeline,
     /// cull front → the far side of the tube (drawn dim, behind).
     pipe_back: wgpu::RenderPipeline,
@@ -423,7 +431,7 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
-fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 6]) {
+fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     let mut first = idx.len() as u32;
@@ -433,6 +441,9 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 6]) {
     let streamers_piece;
     let pieces_piece;
     let genie_piece;
+    let pool_piece;
+    let lavasheet_piece;
+    let flames_piece;
 
     // -- window quad grid (kind 0): uv = capture coordinates ------------
     {
@@ -617,7 +628,84 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 6]) {
         genie_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
     }
 
-    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece])
+    // -- lava pool band (kind 6): grid across the pool rect -------------
+    {
+        const PCOLS: u32 = 24;
+        const PROWS: u32 = 6;
+        let base = verts.len() as u32;
+        for j in 0..=PROWS {
+            for i in 0..=PCOLS {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 6.0,
+                    uv: [i as f32 / PCOLS as f32, j as f32 / PROWS as f32],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..PROWS {
+            for i in 0..PCOLS {
+                let v = base + j * (PCOLS + 1) + i;
+                idx.extend_from_slice(&[v, v + 1, v + PCOLS + 1, v + PCOLS + 1, v + 1, v + PCOLS + 2]);
+            }
+        }
+        pool_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- lava sheet (kind 7): the window grid, melting into the pool ----
+    {
+        const LCOLS: u32 = 36;
+        const LROWS: u32 = 20;
+        let base = verts.len() as u32;
+        for j in 0..=LROWS {
+            for i in 0..=LCOLS {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 7.0,
+                    uv: [i as f32 / LCOLS as f32, j as f32 / LROWS as f32],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..LROWS {
+            for i in 0..LCOLS {
+                let v = base + j * (LCOLS + 1) + i;
+                idx.extend_from_slice(&[v, v + 1, v + LCOLS + 1, v + LCOLS + 1, v + 1, v + LCOLS + 2]);
+            }
+        }
+        lavasheet_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- lava flames (kind 8): billboards rising off the pool -----------
+    {
+        const N: u32 = 220;
+        let base = verts.len() as u32;
+        let mut rng = Lcg(0x1aba_cafe_5001_0001);
+        for _i in 0..N {
+            let phase = rng.unit() * std::f32::consts::TAU;
+            let frac = rng.unit();
+            for (cx, cy) in [(-1.0f32, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 8.0,
+                    uv: [cx, cy],
+                    aux: [phase, frac],
+                });
+            }
+        }
+        for i in 0..N {
+            let v = base + i * 4;
+            idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+        }
+        flames_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+    }
+
+    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece])
 }
 
 impl Gpu {
@@ -687,7 +775,7 @@ impl Gpu {
             let pipe_none = make(None);
             let pipe_back = make(Some(wgpu::Face::Front));
             let pipe_front = make(Some(wgpu::Face::Back));
-            let [window, debris, tube, streamers, pieces, genie] = pieces;
+            let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
                 verts.len(),
@@ -706,6 +794,9 @@ impl Gpu {
                 streamers,
                 pieces,
                 genie,
+                pool,
+                lavasheet,
+                flames,
                 pipe_none,
                 pipe_back,
                 pipe_front,
@@ -942,30 +1033,54 @@ impl Gpu {
                                     0, 0..1,
                                 );
                             }
+                            StormStyle::Lava => {
+                                // Pool beneath, melting sheet above,
+                                // flames over everything. Painter's
+                                // order does the layering.
+                                pass.draw_indexed(
+                                    assets.lavasheet.first_index
+                                        ..assets.lavasheet.first_index + assets.lavasheet.count,
+                                    0, 0..1,
+                                );
+                                pass.draw_indexed(
+                                    assets.pool.first_index
+                                        ..assets.pool.first_index + assets.pool.count,
+                                    0, 0..1,
+                                );
+                                pass.draw_indexed(
+                                    assets.flames.first_index
+                                        ..assets.flames.first_index + assets.flames.count,
+                                    0, 0..1,
+                                );
+                            }
                         }
-                        pass.draw_indexed(
-                            assets.debris.first_index..assets.debris.first_index + assets.debris.count,
-                            0, 0..1,
-                        );
-                        // Pieces arrive behind the near-side tube.
-                        if *style == StormStyle::Pieces {
-                            pass.set_pipeline(&assets.pipe_none);
+                        // Lava draws only its own pieces (pool, sheet,
+                        // flames) — the funnel machinery stays home.
+                        if *style != StormStyle::Lava {
                             pass.draw_indexed(
-                                assets.pieces.first_index
-                                    ..assets.pieces.first_index + assets.pieces.count,
+                                assets.debris.first_index..assets.debris.first_index + assets.debris.count,
+                                0, 0..1,
+                            );
+                            // Pieces arrive behind the near-side tube.
+                            if *style == StormStyle::Pieces {
+                                pass.set_pipeline(&assets.pipe_none);
+                                pass.draw_indexed(
+                                    assets.pieces.first_index
+                                        ..assets.pieces.first_index + assets.pieces.count,
+                                    0, 0..1,
+                                );
+                            }
+                            pass.set_pipeline(&assets.pipe_back);
+                            pass.draw_indexed(
+                                assets.tube.first_index..assets.tube.first_index + assets.tube.count,
+                                0, 0..1,
+                            );
+                            pass.set_pipeline(&assets.pipe_front);
+                            pass.draw_indexed(
+                                assets.tube.first_index..assets.tube.first_index + assets.tube.count,
                                 0, 0..1,
                             );
                         }
-                        pass.set_pipeline(&assets.pipe_back);
-                        pass.draw_indexed(
-                            assets.tube.first_index..assets.tube.first_index + assets.tube.count,
-                            0, 0..1,
-                        );
-                        pass.set_pipeline(&assets.pipe_front);
-                        pass.draw_indexed(
-                            assets.tube.first_index..assets.tube.first_index + assets.tube.count,
-                            0, 0..1,
-                        );
                         pass.set_pipeline(&assets.pipe_none);
                         pass.draw_indexed(
                             assets.streamers.first_index
@@ -1111,7 +1226,7 @@ mod tests {
     use super::*;
     #[test]
     fn storm_mesh_shape() {
-        let (verts, idx, [w, d, t, s, pc, g]) = build_storm_mesh();
+        let (verts, idx, [w, d, t, s, pc, g, _pool, _lsh, _fl]) = build_storm_mesh();
         println!("verts={} idx={} w={:?} d={:?} t={:?} s={:?} pc={:?} g={:?}", verts.len(), idx.len(),
             (w.first_index, w.count), (d.first_index, d.count), (t.first_index, t.count), (s.first_index, s.count), (pc.first_index, pc.count), (g.first_index, g.count));
         let max_i = idx.iter().copied().max().unwrap();

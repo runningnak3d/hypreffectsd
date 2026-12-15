@@ -155,6 +155,7 @@ enum AfterCapture {
         workspace: String,
         rect: Rect,
         duration: Duration,
+        effect: Option<String>,
     },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
@@ -901,9 +902,10 @@ impl OverlayState {
                 workspace,
                 rect,
                 duration,
+                effect,
             }) => {
                 if let Err(e) =
-                    self.execute_close(&pending, address, class, workspace, rect, duration, qh)
+                    self.execute_close(&pending, address, class, workspace, rect, duration, effect, qh)
                 {
                     log::warn!("close chain failed: {e}");
                 }
@@ -1051,6 +1053,7 @@ impl OverlayState {
         workspace: String,
         rect: Rect,
         duration: Duration,
+        effect: Option<String>,
         qh: &QueueHandle<Self>,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
@@ -1069,8 +1072,22 @@ impl OverlayState {
             pending.rect.h as f32 * scale,
         ];
         let buffer = self.buffer_size();
-        let anim = TornadoAnim::cloth(texture, rect_px,
-            [buffer.0 as f32, buffer.1 as f32], TornadoParams::default(), duration);
+        let anim = match effect.as_deref() {
+            Some("lava") => TornadoAnim::lava(
+                texture,
+                rect_px,
+                [buffer.0 as f32, buffer.1 as f32],
+                TornadoParams::default(),
+                duration,
+            ),
+            _ => TornadoAnim::cloth(
+                texture,
+                rect_px,
+                [buffer.0 as f32, buffer.1 as f32],
+                TornadoParams::default(),
+                duration,
+            ),
+        };
         // 1. Cloth at rest on the overlay (begin_anim answers the
         //    client itself on failure; the window is untouched).
         match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
@@ -1734,7 +1751,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 Err(e) => api::respond(&stream, &api::err_response(&e)),
             }
         }
-        api::Request::Close { duration_ms } => {
+        api::Request::Close { duration_ms, effect } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
             let win = match hypr::focused_window() {
                 Ok(w) => w,
@@ -1753,6 +1770,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                         workspace: win.workspace,
                         rect: win.rect,
                         duration,
+                        effect: effect.clone(),
                     });
                 }
                 Err(e) => log::warn!("close rejected: {e}"),

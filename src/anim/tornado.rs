@@ -120,6 +120,19 @@ impl TornadoAnim {
         Self::with_style(texture, rect, buffer, params, duration, false, crate::gpu::StormStyle::Flat)
     }
 
+    /// Close style: lava. A pool forms beneath the window, flames rise,
+    /// the window sinks in and melts row by row; the pool crusts over
+    /// and cools at the end.
+    pub fn lava(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self::with_style(texture, rect, buffer, params, duration, true, crate::gpu::StormStyle::Lava)
+    }
+
     /// Close style: storm at screen center, window liquefies into the
     /// bottom portal (macOS genie reference). Kept as an alternative.
     #[allow(dead_code)]
@@ -167,7 +180,19 @@ impl TornadoAnim {
     /// sucked INTO the tornado.
     fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
-        let (axis_x, mouth_y, drain_y, r_mouth) = if self.centered {
+        let (axis_x, mouth_y, drain_y, r_mouth) = if self.style == crate::gpu::StormStyle::Lava {
+            // Lava pool geometry: the pool forms beneath the window
+            // (per-window targeting, like the genie drain), surface at
+            // 80% height, bottom bleeding past the screen edge.
+            let win_cx = self.rect[0] + self.rect[2] * 0.5;
+            let half_w = self.rect[2] * 0.75 + 140.0;
+            (
+                win_cx.clamp(half_w * 0.5, w - half_w * 0.5),
+                h * 0.80,
+                h * 1.03,
+                half_w,
+            )
+        } else if self.centered {
             // Bottom-portal proportions (Brian spec): a drain opens at
             // the bottom sixth of the screen and sucks the window in.
             // M4 per-window targeting: the portal opens BENEATH THE

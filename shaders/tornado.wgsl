@@ -296,10 +296,79 @@ fn vs(
         yc + sin(th * 2.0) * rr * 0.10,
         rr * sin(th));
     let flat = vec3<f32>(fx, fty + shadow_drop, eased * 40.0);
+    if (kind < 5.5) {
     out.pos = to_clip(mix(flat, helix, wrap));
     out.aux = vec2<f32>(kind, wrap);
     out.uv = uv;
     out.h = pull;
+    return out;
+    }
+
+    if (kind < 6.5) {
+        // LAVA POOL: forms at the bottom edge (rises from below),
+        // spreads as it heats, top edge waves.
+        let form_gate = sstep(0.02, 0.22, p);
+        let spread = 0.75 + 0.35 * sstep(0.10, 0.60, p);
+        let half_w = st.geom.z * spread;
+        let bottom = st.geom.w + 30.0;
+        let surf = st.geom.y + (1.0 - form_gate) * 80.0;
+        let local_x = (uv.x - 0.5) * 2.0 * half_w;
+        let x = st.geom.x + local_x;
+        let wave = (sin(uv.x * 9.0 + t * 2.2) + sin(uv.x * 17.0 - t * 3.1) * 0.5)
+                 * 7.0 * form_gate * (1.0 - uv.y);
+        let y = surf + uv.y * (bottom - surf) + wave;
+        out.pos = to_clip(vec3<f32>(x, y, 0.0));
+        out.uv = uv;
+        out.h = form_gate;
+        return out;
+    }
+
+    if (kind < 7.5) {
+        // MELTING SHEET: the window slides down into the pool with a
+        // melting wobble; fragments report their depth-into-lava via
+        // out.h (0 = above the surface, 1 = deep in it).
+        let rect = st.rect;
+        let melt = sstep(0.12, 0.80, p);
+        let bottom = st.geom.w + 30.0;
+        let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
+        let sink = melt * (bottom - rect.y) * 1.08;
+        let wobble = sin(uv.y * 12.0 + t * 5.0 + uv.x * 3.0) * 11.0 * melt;
+        let x = base.x + wobble;
+        let y = base.y + sink;
+        let frag_y = y;
+        let surf = st.geom.y;
+        out.pos = to_clip(vec3<f32>(x, y, 0.0));
+        out.uv = uv;
+        out.h = clamp((frag_y - surf) / 240.0, 0.0, 1.0);
+        out.aux = vec2<f32>(kind, frag_y);
+        return out;
+    }
+
+    if (kind < 8.5) {
+        // FLAMES: billboards rising off the pool, flickering. aux =
+        // (phase, frac); life loops 0..1 per flame.
+        let phase = aux.x;
+        let frac = aux.y;
+        let life = fract(t * (0.45 + frac * 0.45) + phase);
+        let half_w = st.geom.z * (0.85 + 0.15 * sstep(0.10, 0.60, p));
+        let cx = st.geom.x + (frac - 0.5) * 2.0 * half_w * 0.92;
+        let surf = st.geom.y + sin(cx * 0.02 + t * 2.2) * 5.0;
+        let rise = life * (80.0 + frac * 170.0);
+        let drift = sin(t * (1.2 + frac * 1.5) + phase) * 15.0 * life;
+        let size = (9.0 + frac * 20.0) * (0.35 + life * 1.1) * (1.25 - life);
+        out.pos = to_clip(vec3<f32>(
+            cx + drift + uv.x * size,
+            surf - rise - uv.y * size * 1.35,
+            0.0,
+        ));
+        out.uv = uv;
+        out.aux = vec2<f32>(kind, life);
+        out.h = frac;
+        return out;
+    }
+
+    // kind >= 8.5 is reserved; unreachable in practice, but every
+    // control path must return the declared type.
     return out;
 }
 
@@ -405,6 +474,7 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     // narrowing tail. Content brightens as it compresses (energy);
     // once the sheet wraps the funnel, the ribbon's far side dims so
     // the corkscrew reads in 3D.
+    if (kind < 5.5) {
     let pull = in.h;
     let wrap = in.aux.y;
     let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
@@ -414,4 +484,62 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let fade = 1.0 - sstep(0.97, 1.0, pull);
     let a = clamp(smp.a * fade, 0.0, 1.0);
     return vec4<f32>(vec3<f32>(smp.rgb) * energize * twist_dim * a, a);
+    }
+
+    if (kind < 6.5) {
+        // Lava surface: flowing molten noise, crust plates with
+        // glowing cracks, hottest at the waterline. Fully opaque.
+        let px = in.uv * vec2<f32>(7.0, 1.6);
+        let flow = fbm(px + vec2<f32>(t * 0.30, t * 0.10));
+        let flow2 = fbm(px * 2.4 - vec2<f32>(t * 0.45, t * 0.05));
+        let heat = clamp(flow * 0.7 + flow2 * 0.5, 0.0, 1.0);
+        let crust_n = fbm(px * 0.75 + vec2<f32>(t * 0.04, 0.0));
+        let crust = sstep(0.55, 0.78, crust_n);
+        let deep = vec3<f32>(0.30, 0.02, 0.0);
+        let mid = vec3<f32>(0.95, 0.20, 0.02);
+        let hot = vec3<f32>(1.0, 0.78, 0.28);
+        var col = mix(deep, mid, heat);
+        col = mix(col, hot, pow(heat, 3.0));
+        col = mix(col, vec3<f32>(0.07, 0.04, 0.04), crust * 0.85);
+        col += vec3<f32>(1.0, 0.42, 0.05) * crust * heat * 0.55;
+        col += vec3<f32>(1.0, 0.55, 0.10) * (1.0 - in.uv.y) * 0.55;
+        let edge = sstep(0.5, 0.42, abs(in.uv.x - 0.5));
+        let a = edge * in.h;
+        return vec4<f32>(col * a, a);
+    }
+
+    if (kind < 7.5) {
+        // Melting window: char + lava conversion below the surface
+        // line, ember sparkle at the melt line, dissolve once deep.
+        let melt = clamp(in.h, 0.0, 1.0);
+        let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
+        let sizzle = fbm(in.uv * 9.0 + vec2<f32>(t * 1.8, 0.0));
+        var col = vec3<f32>(smp.rgb);
+        col = mix(col, col * vec3<f32>(0.55, 0.28, 0.12), sstep(0.0, 0.45, melt) * 0.85);
+        let lava_col = mix(vec3<f32>(1.0, 0.35, 0.05), vec3<f32>(1.0, 0.8, 0.25), sizzle);
+        col = mix(col, lava_col * (0.9 + 0.7 * sizzle), sstep(0.45, 1.0, melt));
+        col += vec3<f32>(1.0, 0.6, 0.15) * sstep(0.0, 0.35, melt) * sizzle * 0.55;
+        let dis = sstep(0.55, 1.0, melt);
+        let a = clamp(smp.a * (1.0 - dis * sstep(0.30, 0.75, sizzle)), 0.0, 1.0);
+        let aa = clamp(a + sstep(0.25, 1.0, melt) * 0.3 * sizzle, 0.0, 1.0);
+        return vec4<f32>(col * aa, aa);
+    }
+
+    if (kind < 8.5) {
+        // Flame billboard: white-yellow core -> orange -> red, fading
+        // in fast and out late, flickering with noise.
+        let life = in.aux.y;
+        let d = length(in.uv);
+        let flicker = fbm(vec2<f32>(in.uv.x * 5.0 + in.aux.x * 17.0, in.uv.y * 3.0 + t * 2.6));
+        let body = sstep(1.0, 0.10, d + flicker * 0.30);
+        let heat = clamp((1.0 - d) * (1.25 - life * 0.75), 0.0, 1.5);
+        var col = mix(vec3<f32>(0.85, 0.10, 0.0), vec3<f32>(1.0, 0.55, 0.05), heat);
+        col = mix(col, vec3<f32>(1.0, 0.95, 0.55), pow(heat, 3.0));
+        let fade = sstep(0.0, 0.10, life) * (1.0 - sstep(0.55, 1.0, life));
+        let a = clamp(body * fade, 0.0, 1.0);
+        return vec4<f32>(col * a, a);
+    }
+
+    // kind >= 8.5 reserved; every path must return.
+    return vec4<f32>(0.0);
 }
