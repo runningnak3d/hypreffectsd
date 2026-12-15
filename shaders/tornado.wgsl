@@ -268,7 +268,7 @@ fn vs(
     // rows around the sheet center as the pull advances — the pour
     // reads as spinning into the drain from the first frames.
     let sheet_c = vec2<f32>(rect.x + rect.z * 0.5, rect.y + rect.w * 0.5);
-    let rot = eased * 0.55;
+    let rot = eased * 0.95;
     let rel_x = x + ripple - sheet_c.x;
     let rel_y = ty - sheet_c.y;
     let cs = cos(rot);
@@ -283,10 +283,10 @@ fn vs(
     // different heights wrap at different funnel depths, forming a
     // spiral staircase into the throat. aux.y carries the wrap amount
     // to the fragment stage (far side of the wrap dims).
-    let wrap = sstep(0.15, 0.88, eased);
-    let h_row = mix(0.85, 0.06, pow(eased, 1.35));
-    let th = (uv.x - 0.5) * 6.2831853 * (2.6 * wrap + 0.5)
-           + t * 3.2 * wrap
+    let wrap = sstep(0.08, 0.85, eased);
+    let h_row = mix(0.85, 0.06, pow(eased, 1.5));
+    let th = (uv.x - 0.5) * 6.2831853 * (3.2 * wrap + 0.5)
+           + t * 2.8 * wrap
            + 3.14159265 * wrap;
     let rr = funnel_radius(h_row, mouth_r(p), form, collapse) * (1.0 + 0.12 * wrap);
     let axc = axis_x(h_row, t, st.params.y, form);

@@ -175,9 +175,10 @@ fn default_duration_ms() -> u64 {
     DEFAULT_DURATION_MS
 }
 
-/// The genie close travels across the screen — it needs ~1.1s to read.
+/// The genie close is a showpiece — ~2s so the corkscrew reads. Work
+/// mode can pass an explicit duration per command (ms).
 fn default_close_duration_ms() -> u64 {
-    1100
+    2000
 }
 
 #[derive(Debug, Deserialize)]
