@@ -16,12 +16,19 @@
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::raw::RawPool;
-use wayland_client::protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface,
+};
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
+    self as deco_ev, ZxdgToplevelDecorationV1,
+};
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as DecoMode;
 use wayland_protocols::xdg::shell::client::{
     xdg_surface, xdg_toplevel, xdg_wm_base, xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel,
     xdg_wm_base::XdgWmBase,
 };
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 
 use crate::wayland::OverlayState;
 
@@ -36,6 +43,10 @@ pub struct GhostWindow {
     pub surface: WlSurface,
     pub xdg: XdgSurface,
     pub toplevel: XdgToplevel,
+    /// CSD request: tells the compositor "no server-side decorations"
+    /// — without this Hyprland draws a visible border around the
+    /// transparent placeholder.
+    pub decoration: Option<ZxdgToplevelDecorationV1>,
     /// Configured size (xdg configure); the buffer tracks it.
     pub width: i32,
     pub height: i32,
@@ -61,18 +72,27 @@ impl GhostWindow {
     pub fn map(
         compositor: &CompositorState,
         wm_base: &XdgWmBase,
+        decoration_mgr: Option<&ZxdgDecorationManagerV1>,
         qh: &QueueHandle<OverlayState>,
     ) -> Result<Self, String> {
         let surface = compositor.create_surface(qh);
         let xdg = wm_base.get_xdg_surface(&surface, qh, GhostXdgData);
         let toplevel = xdg.get_toplevel(qh, GhostTopData);
         toplevel.set_app_id(GHOST_APP_ID.to_string());
-        toplevel.set_title("stormd ghost".to_string());
+        toplevel.set_title(" ".to_string());
+        // No server-side decorations: without this Hyprland draws a
+        // visible border (and any bar) around the transparent ghost.
+        let decoration = decoration_mgr.map(|mgr| {
+            let deco = mgr.get_toplevel_decoration(&toplevel, qh, GhostDecoData);
+            deco.set_mode(DecoMode::ClientSide);
+            deco
+        });
         surface.commit();
         Ok(Self {
             surface,
             xdg,
             toplevel,
+            decoration,
             width: 0,
             height: 0,
             configured: false,
@@ -129,6 +149,9 @@ impl GhostWindow {
 
     /// Unmap + destroy (releases the tile — the reflow is the point).
     pub fn destroy(&mut self) {
+        if let Some(d) = self.decoration.take() {
+            d.destroy();
+        }
         self.toplevel.destroy();
         self.xdg.destroy();
         self.surface.destroy();
@@ -152,9 +175,45 @@ impl Dispatch2<WlBuffer, OverlayState> for GhostBufferData {
     }
 }
 
+/// Decoration marker: the compositor echoes the decoration mode back —
+/// already requested NoDecoration; re-assert if it proposes otherwise.
+#[derive(Debug)]
+pub struct GhostDecoData;impl Dispatch2<ZxdgToplevelDecorationV1, OverlayState> for GhostDecoData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        proxy: &ZxdgToplevelDecorationV1,
+        event: <ZxdgToplevelDecorationV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+        if let deco_ev::Event::Configure { mode } = event {
+            if mode != WEnum::Value(DecoMode::ClientSide) {
+                proxy.set_mode(DecoMode::ClientSide);
+            }
+        }
+    }
+}
+
 /// Registry + xdg_wm_base marker (ping is answered here).
 #[derive(Debug)]
 pub struct GhostWmData;
+
+/// Registry marker for the decoration manager binding.
+#[derive(Debug)]
+pub struct GhostDecoMgrData;
+
+impl Dispatch2<ZxdgDecorationManagerV1, OverlayState> for GhostDecoMgrData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &ZxdgDecorationManagerV1,
+        _event: <ZxdgDecorationManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
 
 impl Dispatch2<XdgWmBase, OverlayState> for GhostWmData {
     fn event(
