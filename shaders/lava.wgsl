@@ -280,27 +280,23 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         if (lv.extra.x > 0.5) {
             return vec4<f32>(0.0);
         }
-        // Melt shading by LOCAL melt amount m (in.h):
-        //   m 0.0-0.25  scorch — content darkens and chars
-        //   m 0.25-0.6  molten — lava glow takes over the pixels
-        //   m 0.6-1.0   burn away — alpha erodes with molten noise;
-        //               embers outlast the alpha a little
+        // Melt shading by LOCAL melt m (in.h):
+        //   m 0.0-0.4   solid — content intact
+        //   m 0.4-0.75  molten — scorch into glowing lava
+        //   m 0.75-1.0  dissolve — the pixels break up and vanish
+        //   (they have melted INTO the puddle at the bottom).
         let m = clamp(in.h, 0.0, 1.0);
         let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
         let sizzle = fbm(in.uv * 11.0 + vec2<f32>(t * 2.4, t * 0.7));
         var col = vec3<f32>(smp.rgb);
-        col = mix(col, col * vec3<f32>(0.5, 0.25, 0.1), sstep(0.05, 0.35, m));
-        let lava_col = mix(vec3<f32>(1.0, 0.32, 0.02), vec3<f32>(1.0, 0.85, 0.3), sizzle);
-        col = mix(col, lava_col * (0.85 + 0.8 * sizzle), sstep(0.3, 0.7, m));
-        col += vec3<f32>(1.0, 0.65, 0.15) * sstep(0.15, 0.45, m)
-             * (1.0 - sstep(0.6, 0.9, m)) * sizzle * 0.8;
-        let dis = sstep(0.62, 1.0, m) * sstep(0.4, 0.85, sizzle);
+        col = mix(col, col * vec3<f32>(0.55, 0.3, 0.12), sstep(0.1, 0.4, m));
+        let lava_col = mix(vec3<f32>(1.0, 0.38, 0.03), vec3<f32>(1.0, 0.85, 0.3), sizzle);
+        col = mix(col, lava_col * (0.85 + 0.8 * sizzle), sstep(0.35, 0.75, m));
+        col += vec3<f32>(1.0, 0.65, 0.15) * sstep(0.4, 0.7, m) * sizzle * 0.7;
+        // dissolve: molten pixels break up and vanish into the puddle
+        let dis = sstep(0.78, 1.0, m) * sstep(0.35, 0.8, sizzle);
         let a = clamp(smp.a * (1.0 - dis), 0.0, 1.0);
-        let ember = dis * sstep(0.5, 0.9, sizzle);
-        let aa = clamp(a + ember * 0.5, 0.0, 1.0);
-        var out_col = col * aa;
-        out_col += vec3<f32>(1.0, 0.45, 0.1) * ember * aa * 0.6;
-        return vec4<f32>(out_col, aa);
+        return vec4<f32>(col * a, a);
     }
 
     if (kind < 2.5) {
