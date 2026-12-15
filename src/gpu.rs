@@ -84,6 +84,8 @@ pub struct StormUniforms {
     pub params: [f32; 4],
     /// bands, width, horizon, rim_glow.
     pub params2: [f32; 4],
+    /// shadow pass: [shadow_dy_px, shadow_on, 0, 0].
+    pub extra: [f32; 4],
 }
 
 /// The GPU context for one wayland session's overlay surface.
@@ -822,7 +824,9 @@ impl Gpu {
                                             wgpu::BufferBinding {
                                                 buffer: &self.uniforms,
                                                 offset: 0,
-                                                size: None, // ≥ StormUniforms; slot offset positions it
+                                                size: wgpu::BufferSize::new(
+                                                    std::mem::size_of::<StormUniforms>() as u64,
+                                                ), // ≥ StormUniforms; slot offset positions it
                                             },
                                         ),
                                     },
@@ -875,7 +879,9 @@ impl Gpu {
                                             wgpu::BufferBinding {
                                                 buffer: &self.uniforms,
                                                 offset: 0,
-                                                size: None,
+                                                size: wgpu::BufferSize::new(
+                                                    std::mem::size_of::<StormUniforms>() as u64,
+                                                ),
                                             },
                                         ),
                                     },
