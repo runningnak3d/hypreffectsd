@@ -53,6 +53,13 @@ fn fbm(p: vec2<f32>) -> f32 {
          + vnoise(p * 5.1 + 29.0) * 0.17;
 }
 
+// flying-cloth energy field: bright streaks where the fabric moves
+fn pull_energy(uv: vec2<f32>, t: f32) -> f32 {
+    let flow = fbm(vec2<f32>(uv.x * 4.0 + t * 2.2, uv.y * 5.0 - t * 3.1));
+    let streak = 0.5 + 0.5 * sin(uv.y * 24.0 - t * 14.0 + uv.x * 9.0);
+    return clamp(flow * 0.65 + streak * 0.5, 0.0, 1.0);
+}
+
 // smoothstep that tolerates reversed edges (genie used GLSL's de-facto
 // inverted behavior; WGSL leaves smoothstep(low>high) indeterminate)
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
@@ -335,9 +342,10 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
     }
 
-    // kind 5: genie cloth — the sheet dissolves as the storm takes it:
-    // rows dim and tint toward the storm, the texture wisps apart, and
-    // absorbed cloth fades at the throat. No pristine window survives.
+    // kind 5: genie cloth — the sheet dissolves into the storm AND the
+    // vortex energizes the fabric: it brightens and picks up a
+    // cyan-white glow as it streams into the throat, so the pour reads
+    // on dark windows too.
     let absorb = in.h;
     let dissolving = sstep(0.10, 0.60, p);
     var suv = in.uv;
@@ -346,10 +354,14 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
                 fbm(in.uv * 7.0 + vec2<f32>(4.3, t * 1.4))) - vec2<f32>(0.5))
          * 0.05 * dissolving;
     let smp = textureSampleLevel(tex, samp, clamp(suv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
-    let haze = 0.55 * dissolving * (0.4 + 0.6 * fbm(in.uv * 5.0 + vec2<f32>(t * 1.6)));
+    let haze = 0.45 * dissolving * (0.4 + 0.6 * fbm(in.uv * 5.0 + vec2<f32>(t * 1.6)));
     let fade = 1.0 - sstep(0.55, 1.0, absorb);
-    let shade = 1.0 - 0.3 * absorb;
+    // energize: the vortex lights the fabric up as it drags it in
+    let energy = pull_energy(in.uv, t) * (0.35 + 0.65 * dissolving);
+    let shade = 1.0 - 0.3 * absorb + 0.55 * energy;
     let a = clamp(smp.a * fade, 0.0, 1.0);
-    let col = mix(vec3<f32>(smp.rgb) * shade, STORM_DARK * 2.2, haze);
+    var col = mix(vec3<f32>(smp.rgb) * shade, STORM_DARK * 2.2, haze * 0.5);
+    col += vec3<f32>(0.38, 0.62, 0.78) * energy * 0.85 * a;
     return vec4<f32>(col * a, a);
 }
+
