@@ -501,11 +501,15 @@ impl OverlayState {
     fn tick_close_chain(&mut self) {
         // Copy the chain's identity out so `self` can be mutated freely
         // below (ghost teardown, anim cancel).
-        let (address, class, target_rect, age) = {
+        let (address, _class, target_rect, age) = {
             let Some(chain) = self.close_chain.as_mut() else { return };
             let age = chain.started.elapsed();
-            if age < Duration::from_millis(120)
-                || chain.last.elapsed() < Duration::from_millis(80)
+            // First attempt at 300ms: the ghost's split just animated
+            // the target into a new tile, and closes issued mid-layout
+            // animation silently no-op (observed 0/3 landings at
+            // ~120ms). Let the layout settle first.
+            if age < Duration::from_millis(300)
+                || chain.last.elapsed() < Duration::from_millis(100)
             {
                 return;
             }
@@ -524,38 +528,48 @@ impl OverlayState {
         };
 
         if let Some(w) = ghost_on_ws {
+            // The target's LIVE post-split rect: the chain's rect is the
+            // pre-split capture rect — using it for direction focus
+            // points at bystanders in split layouts.
+            let live_target = hypr::window_by_address(&address).ok();
+            let target_rect = live_target.as_ref().map(|w| w.rect).unwrap_or(target_rect);
+            let target_alive = live_target.is_some();
+
             if let Some(g) = self.ghost.as_mut() {
                 g.address = Some(w.address.clone());
             }
-            // The ghost stole focus on map. Put it back on the target
-            // (they are adjacent by construction — the ghost split the
-            // target's tile) and verify, because `close` seems to fall
-            // back to the focused window when its address lookup
-            // flakes, and closing the ghost would hold NOTHING.
-            let dir = direction_between(&w.rect, &target_rect);
-            let _ = hypr::focus_direction(&dir);
-            let focused = hypr::focused_window()
-                .map(|f| f.class == class)
-                .unwrap_or(false);
-            if !focused {
-                // Could not hand focus back: destroy the ghost (focus
-                // falls to the neighbor) and degrade to the old flow.
-                log::warn!("close: could not refocus target; destroying ghost");
-                self.destroy_ghost();
-            }
             log::info!("close: ghost {} holds the tile; vanishing target", w.address);
-            let ok = hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
-            if !ok {
-                // One more verified try, then give up loudly: never
-                // claim success for a window that is still there.
-                for _ in 0..2 {
-                    log::warn!("close: target {} survived; retrying", address);
-                    let ok2 =
-                        hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
-                    if ok2 {
-                        break;
-                    }
+            // Kill attempt 1+2: GHOST-FOCUSED. The ghost holds focus
+            // (it stole it at map), so closing the target never
+            // triggers Hyprland's refocus fallback — which skips the
+            // ghost, jumps to the previous workspace, and visibly
+            // slides the view (the "workspace shifts" flash). A miss
+            // here is safe: the target stays under the sheet.
+            let mut gone = !target_alive;
+            for _ in 0..2 {
+                if gone {
+                    break;
                 }
+                let _ = hypr::close_window(&address);
+                if wait_for_window(&address, None) {
+                    gone = true;
+                    break;
+                }
+                log::warn!("close: ghost-focused close missed {}; retrying", address);
+            }
+            // Degrade: hand focus to the target and close it. Lands
+            // reliably, but the refocus fallback bounces the view to
+            // the previous workspace — restored right after. Only when
+            // the target is genuinely still alive (a slow fade can
+            // trip the wait without the close having failed).
+            if !gone && target_alive {
+                let dir = direction_between(&w.rect, &target_rect);
+                let _ = hypr::focus_direction(&dir);
+                let _ = hypr::close_window(&address);
+                if let Some(ws) = &storm_ws {
+                    let _ = hypr::focus_workspace(ws);
+                }
+                let _ = wait_for_window(&address, None);
             }
             let still = hypr::window_by_address(&address).is_ok();
             if still {
@@ -567,16 +581,17 @@ impl OverlayState {
                 }
                 return;
             }
-            // Focus fell to the ghost on the target's death — and the
-            // compositor may bounce the view to the previous
-            // workspace. Close NEVER changes the workspace: go back,
-            // verified (the fire-and-forget call loses the race).
+            // View aftercare: the ghost-focused path never left this
+            // workspace; the degraded path restored it inline. Verify
+            // the end state anyway — close never changes workspace.
             if let Some(ws) = &storm_ws {
-                for _ in 0..3 {
-                    let _ = hypr::focus_workspace(ws);
-                    std::thread::sleep(Duration::from_millis(30));
-                    if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
-                        break;
+                if hypr::view_workspace().ok().as_deref() != Some(ws.as_str()) {
+                    for _ in 0..3 {
+                        let _ = hypr::focus_workspace(ws);
+                        std::thread::sleep(Duration::from_millis(30));
+                        if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                            break;
+                        }
                     }
                 }
             }
@@ -584,9 +599,13 @@ impl OverlayState {
             return;
         }
 
-        if age > Duration::from_millis(700) {
+        if age > Duration::from_millis(1200) {
             log::warn!("close: ghost never tiled; falling back to kill-under-sheet");
-            let ok = hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
+            let _ = hypr::close_window(&address);
+            if let Some(ws) = &storm_ws {
+                let _ = hypr::focus_workspace(ws);
+            }
+            let ok = wait_for_window(&address, None);
             if !ok {
                 log::warn!("close: target {} survived the fallback vanish", address);
             }
@@ -1165,14 +1184,15 @@ fn direction_between(from: &Rect, to: &Rect) -> &'static str {
     }
 }
 
-/// Poll until the window is where the flow needs it. `want = None`
-/// waits for it to be unmapped (close); `Some(ws)` waits for it to
-/// land on that workspace (silo). The bridge needs a beat to process
-/// a dispatch, so give it 5 × 20 ms. Blocking here is safe: the
-/// caller has just presented the pixel-identical cloth frame, so any
-/// frames missed while blocking are invisible.
+    /// Poll until the window is where the flow needs it. `want = None`
+    /// waits for it to be unmapped (close); `Some(ws)` waits for it to
+    /// land on that workspace (silo). The bridge needs a beat to
+    /// process a dispatch, and the compositor's close fade keeps the
+    /// window mapped briefly — give both room (10 × 20 ms). Blocking
+    /// here is safe: the caller has just presented the pixel-identical
+    /// cloth frame, so any frames missed while blocking are invisible.
 fn wait_for_window(address: &str, want: Option<&str>) -> bool {
-    for _ in 0..5 {
+    for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(20));
         if hypr::window_workspace(address).as_deref() == want {
             return true;
