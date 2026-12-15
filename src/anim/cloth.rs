@@ -71,7 +71,7 @@ impl ClothSim {
             }
         }
 
-        Self {
+        let mut sim = Self {
             pts,
             prev,
             constraints,
@@ -80,6 +80,23 @@ impl ClothSim {
             mouth_r,
             absorb_r: mouth_r * 0.55,
             dir: 1.0,
+        };
+        sim.flutter(4.0);
+        sim
+    }
+
+    /// Kick every point with a small random velocity — the cloth
+    /// flutters from frame one instead of sitting motionless until the
+    /// vortex grabs it.
+    pub fn flutter(&mut self, amp: f32) {
+        let mut seed: u64 = 0xa11ce_0dd;
+        for i in 0..self.prev.len() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r1 = ((seed >> 11) % (1 << 20)) as f32 / (1 << 20) as f32 - 0.5;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r2 = ((seed >> 11) % (1 << 20)) as f32 / (1 << 20) as f32 - 0.5;
+            self.prev[i][0] -= r1 * 2.0 * amp;
+            self.prev[i][1] -= r2 * 2.0 * amp;
         }
     }
 
@@ -87,7 +104,7 @@ impl ClothSim {
     pub fn step(&mut self, dt: f32, progress: f32) {
         // Vortex ramps in with the form phase; the swallow wave expands
         // through the final quarter so the whole sheet ends absorbed.
-        let strength = ramp(progress, 0.10, 0.45) * 5200.0;
+        let strength = ramp(progress, 0.0, 0.12) * 5200.0;
         self.absorb_r = self.mouth_r * 0.55
             + ramp(progress, 0.62, 0.95) * self.rect_diag() * 1.2;
         let dt2 = dt * dt;
