@@ -375,7 +375,7 @@ impl OverlayState {
     /// storm's workspace has emptied since — that check decides hidden
     /// vs keep-playing on the next rendered frame.
     fn on_view_change(&mut self, ws: String) {
-        self.view_ws = Some(ws);
+        self.view_ws = Some(ws.clone());
         if self.storm_ws.is_some() {
             self.storm_ws_emptied = !hypr::workspace_has_windows(
                 self.storm_ws.as_deref().unwrap_or_default(),
@@ -386,6 +386,23 @@ impl OverlayState {
                 self.storm_ws.as_deref().unwrap_or_default(),
                 self.storm_ws_emptied
             );
+        }
+        // Residents only matter while the view is on their workspace
+        // (they exist to prevent the empty-workspace bounce). Once the
+        // view is elsewhere, release them — the workspace becomes
+        // truly empty and Hyprland cleans it up naturally. We own the
+        // surfaces, so no bridge call is needed.
+        loop {
+            let Some(i) = self
+                .ghosts
+                .iter()
+                .position(|g| g.resident && g.workspace.as_deref() != Some(ws.as_str()))
+            else {
+                break;
+            };
+            let mut g = self.ghosts.remove(i);
+            log::info!("releasing resident ghost on {}", g.workspace.as_deref().unwrap_or("?"));
+            g.destroy();
         }
     }
 
