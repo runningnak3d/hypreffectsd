@@ -567,10 +567,18 @@ impl OverlayState {
                 }
                 return;
             }
-            // Focus fell to the ghost on the target's death — hand it
-            // to a real window on the workspace.
+            // Focus fell to the ghost on the target's death — and the
+            // compositor may bounce the view to the previous
+            // workspace. Close NEVER changes the workspace: go back,
+            // verified (the fire-and-forget call loses the race).
             if let Some(ws) = &storm_ws {
-                let _ = hypr::focus_workspace(ws);
+                for _ in 0..3 {
+                    let _ = hypr::focus_workspace(ws);
+                    std::thread::sleep(Duration::from_millis(30));
+                    if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                        break;
+                    }
+                }
             }
             self.close_chain = None;
             return;
@@ -583,7 +591,13 @@ impl OverlayState {
                 log::warn!("close: target {} survived the fallback vanish", address);
             }
             if let Some(ws) = &storm_ws {
-                let _ = hypr::focus_workspace(ws);
+                for _ in 0..3 {
+                    let _ = hypr::focus_workspace(ws);
+                    std::thread::sleep(Duration::from_millis(30));
+                    if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                        break;
+                    }
+                }
             }
             self.destroy_ghost();
             self.close_chain = None;
