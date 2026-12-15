@@ -130,50 +130,50 @@ if another animation replaced this one, or `{"error": "..."}`.
 
 ## Writing shaders
 
-Everything visual is WGSL in [`shaders/`](shaders/). The daemon loads
-`shaders/tornado.wgsl` (the storm family) and `shaders/ghost.wgsl`
-(plain textured quads) at startup; naga parses and validates them —
-`cargo test` fails with an exact byte span on any syntax error, so
-shader mistakes never reach the GPU.
+Every effect family is its own WGSL file in [`shaders/`](shaders/):
+`tornado.wgsl` (the corkscrew close), `lava.wgsl` (the melt), `ghost.wgsl`
+(plain textured quads). The daemon loads them at startup; naga parses
+and validates each — `cargo test` fails with an exact byte span on any
+syntax error, so shader mistakes never reach the GPU. **The fastest way
+to write a new effect is to copy `lava.wgsl`** — it is small,
+self-contained, and demonstrates the full contract:
 
 ### The model
 
 One static mesh, forever. All shape and motion live in the **vertex
-shader**, driven by a single uniform block:
+shader**, driven by a single uniform block (six vec4s — the layout must
+match the storm layout so effects share one bind group):
 
 ```wgsl
-struct Storm {
+struct Lava {
     rect:     vec4<f32>,  // the target window: x, y, w, h (buffer px)
     out_time: vec4<f32>,  // overlay W, H, time_s, progress 0..1
-    geom:     vec4<f32>,  // axis_x, mouth_y, r_mouth, drain_y
-    params:   vec4<f32>,  // twist, turbulence, darkness, feed
-    params2:  vec4<f32>,  // bands, width, horizon, rim_glow
-    extra:    vec4<f32>,  // effect-specific scratch (shadow pass, …)
+    geom:     vec4<f32>,  // effect geometry (lava: pool cx, surface, half_w, bottom)
+    params:   vec4<f32>,  // effect tuning dials
+    params2:  vec4<f32>,  // more dials
+    extra:    vec4<f32>,  // reserved
 };
 ```
 
 Each mesh vertex carries:
 
 ```wgsl
-@location(0) h:     f32,          // 0 = drain, 1 = mouth
-@location(1) theta: f32,          // angle around the funnel axis
+@location(0) h:     f32,          // piece-defined coordinate
+@location(1) theta: f32,          // angle (funnel effects)
 @location(2) kind:  f32,          // which piece am I?
 @location(3) uv:    vec2<f32>,    // capture-texture coordinates
-@location(4) aux:   vec2<f32>,    // per-piece payload (seed, delay, …)
+@location(4) aux:   vec2<f32>,    // per-piece payload (seed, phase, …)
 ```
 
-The mesh is built once (`build_storm_mesh` in `src/gpu.rs`) into six
+The mesh is built once (`build_storm_mesh` in `src/gpu.rs`) into
 *pieces* — ranges of the index buffer. A draw selects a piece by index
 range; the vertex shader switches on `kind`:
 
-| kind | piece | what it is |
+| kind (lava.wgsl) | piece | what it is |
 |------|-------|------------|
-| 0 | window quad | flat capture playback (24×16 grid) |
-| 1 | funnel tube | the tornado body (110×26 θ×h rings) |
-| 2 | streamers | helical strips of the window's pixels |
-| 3 | drain debris | billboards orbiting the mouth |
-| 4 | deconstruct | the window shatters into 14×10 pieces |
-| 5 | genie | the close pour: structured rows → wrap |
+| 0 | pool band | the lava lake (24×6 grid, flowing fbm + crust) |
+| 1 | melting sheet | the window's pixels, sagging/dripping/dissolving |
+| 2 | flames | billboards rising off the pool (220, phase+frac in aux) |
 
 ### The camera
 
@@ -185,31 +185,27 @@ fn to_clip(p: vec3<f32>) -> vec4<f32>
 ```
 
 `z = 0` maps 1:1 onto overlay pixels, so screen-space geometry
-(rects, the drain) and 3D geometry (the funnel, wrapped ribbons) share
-one coordinate system. Anything with `z != 0` gets real perspective.
+(rects, the pool) and 3D geometry share one coordinate system.
+Anything with `z != 0` gets real perspective.
 
 ### Adding an effect style
 
-A "style" is a pipeline choice + mesh piece + shader branches. To add
-one (say, lava):
-
-1. **Mesh piece** — push vertices into `build_storm_mesh` with your
-   `kind` id and vertex payload (`uv` = capture coordinates, `aux` =
-   per-vertex constants, `h`/`theta` = funnel coordinates if you want
-   them). Record the index range as a `StormPiece`.
-2. **Style enum** — add a variant to `StormStyle` (`src/gpu.rs`) and a
-   pipeline bound to your piece's index range. Same shader, same
-   uniform layout — only the entry point differs.
-3. **Vertex branch** — `if (kind < 6.5) { … }` in the storm `vs`:
-   compute per-vertex position from `uniforms`, `uv`, and `aux`.
-   Output `out.pos = to_clip(world)` plus whatever `out.h`/`out.aux`
-   the fragment stage needs.
-4. **Fragment branch** — sample the capture with `in.uv`, shade, and
-   return **premultiplied alpha** (`vec4(color * a, a)` — the overlay
-   surface is premultiplied).
-5. **Animate** — everything is a function of `st.out_time.z` (time)
-   and `st.out_time.w` (progress 0→1). Noise comes from the genie
-   hash/fbm helpers at the top of the file.
+1. **Shader file** — copy `shaders/lava.wgsl` to
+   `shaders/youreffect.wgsl`. Keep the `Lava` uniform struct layout
+   (six vec4s) so the existing bind group layout works; rename fields
+   to your effect's semantics. Kinds are local to your file.
+2. **Mesh piece** — push vertices into `build_storm_mesh` with your
+   kind id and vertex payload. Record the index range as a
+   `StormPiece`, add it to `TornadoAssets`.
+3. **Pipeline** — `make_with(&your_shader_module, label, None)` gives
+   you a pipeline on the shared layout (premultiplied blend, optional
+   cull mode).
+4. **Draw arm** — `StormStyle::YourEffect` draws your pieces with your
+   pipeline; painter's order does the layering.
+5. **Rust side** — a constructor on `TornadoAnim`
+   (`with_style(..., StormStyle::YourEffect)`) and an API/CLI entry
+   point.
+6. **Test** — add a `your_effect_parses` test next to the others.
 
 `cargo test` runs naga over every shader in `shaders/` — syntax and
 type errors fail the build with spans before anything hits the GPU.

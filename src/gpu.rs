@@ -21,6 +21,7 @@ use raw_window_handle::{
 
 const GHOST_SHADER: &str = include_str!("../shaders/ghost.wgsl");
 const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
+pub const LAVA_SHADER: &str = include_str!("../shaders/lava.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 const MAX_DRAWS: usize = 8;
@@ -410,6 +411,8 @@ pub struct TornadoAssets {
     pub pool: StormPiece,
     pub lavasheet: StormPiece,
     pub flames: StormPiece,
+    /// lava.wgsl pipeline: the melt effect's own module.
+    pub lava_pipe: wgpu::RenderPipeline,
     pipe_none: wgpu::RenderPipeline,
     /// cull front → the far side of the tube (drawn dim, behind).
     pipe_back: wgpu::RenderPipeline,
@@ -638,7 +641,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
                 verts.push(StormVertex {
                     h: 0.0,
                     theta: 0.0,
-                    kind: 6.0,
+                    kind: 0.0, // lava.wgsl: pool
                     uv: [i as f32 / PCOLS as f32, j as f32 / PROWS as f32],
                     aux: [0.0; 2],
                 });
@@ -664,7 +667,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
                 verts.push(StormVertex {
                     h: 0.0,
                     theta: 0.0,
-                    kind: 7.0,
+                    kind: 1.0, // lava.wgsl: melting sheet
                     uv: [i as f32 / LCOLS as f32, j as f32 / LROWS as f32],
                     aux: [0.0; 2],
                 });
@@ -692,7 +695,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
                 verts.push(StormVertex {
                     h: 0.0,
                     theta: 0.0,
-                    kind: 8.0,
+                    kind: 2.0, // lava.wgsl: flame billboard
                     uv: [cx, cy],
                     aux: [phase, frac],
                 });
@@ -742,18 +745,21 @@ impl Gpu {
                     bind_group_layouts: &[Some(&self.tornado_layout)],
                     immediate_size: 0,
                 });
-            let make = |cull_mode: Option<wgpu::Face>| -> wgpu::RenderPipeline {
+            let make_with = |module: &wgpu::ShaderModule,
+                             label: &'static str,
+                             cull_mode: Option<wgpu::Face>|
+             -> wgpu::RenderPipeline {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("hypreffectsd-tornado-pipe"),
+                    label: Some(label),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
-                        module: &shader,
+                        module,
                         entry_point: Some("vs"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         buffers: &[Some(STORM_VBL)],
                     },
                     fragment: Some(wgpu::FragmentState {
-                        module: &shader,
+                        module,
                         entry_point: Some("fs"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -772,9 +778,14 @@ impl Gpu {
                     cache: None,
                 })
             };
-            let pipe_none = make(None);
-            let pipe_back = make(Some(wgpu::Face::Front));
-            let pipe_front = make(Some(wgpu::Face::Back));
+            let pipe_none = make_with(&shader, "hypreffectsd-tornado-pipe", None);
+            let pipe_back = make_with(&shader, "hypreffectsd-tornado-pipe-back", Some(wgpu::Face::Front));
+            let pipe_front = make_with(&shader, "hypreffectsd-tornado-pipe-front", Some(wgpu::Face::Back));
+            let lava_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("hypreffectsd-lava-shader"),
+                source: wgpu::ShaderSource::Wgsl(LAVA_SHADER.into()),
+            });
+            let lava_pipe = make_with(&lava_shader, "hypreffectsd-lava-pipe", None);
             let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
@@ -797,6 +808,7 @@ impl Gpu {
                 pool,
                 lavasheet,
                 flames,
+                lava_pipe,
                 pipe_none,
                 pipe_back,
                 pipe_front,
@@ -1034,9 +1046,12 @@ impl Gpu {
                                 );
                             }
                             StormStyle::Lava => {
-                                // Pool beneath, melting sheet above,
-                                // flames over everything. Painter's
-                                // order does the layering.
+                                // The melt effect has its own shader
+                                // module (lava.wgsl). Pool beneath,
+                                // melting sheet above, flames over
+                                // everything — painter's order does
+                                // the layering.
+                                pass.set_pipeline(&assets.lava_pipe);
                                 pass.draw_indexed(
                                     assets.lavasheet.first_index
                                         ..assets.lavasheet.first_index + assets.lavasheet.count,
@@ -1258,5 +1273,17 @@ mod shader_tests {
             naga::valid::Capabilities::empty(),
         );
         validator.validate(&module).expect("ghost.wgsl validation error");
+    }
+
+    #[test]
+    fn lava_shader_parses() {
+        let source = include_str!("../shaders/lava.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("lava.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("lava.wgsl validation error");
+        println!("lava.wgsl OK");
     }
 }
