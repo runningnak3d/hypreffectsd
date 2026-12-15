@@ -190,6 +190,10 @@ struct OverlayState {
     after_capture: Option<AfterCapture>,
     /// Chain: animation just finished → drop the silo record + tex.
     after_anim: Option<AnimAfter>,
+    /// The idle (transparent) frame failed to restore — retry every
+    /// poll tick until it sticks. A frozen overlay (stale storm frame
+    /// stuck on screen for minutes) is the alternative; never allow it.
+    restore_pending: bool,
     /// Open flow: move the real window back at this moment (the ghost
     /// raster is ~complete by then, so the swap is seamless).
     pending_unhide: Option<(Instant, SiloEntry)>,
@@ -246,6 +250,7 @@ impl OverlayState {
             silo: Vec::new(),
             after_capture: None,
             after_anim: None,
+            restore_pending: false,
             pending_unhide: None,
             chain_started: None,
             layer_closed: false,
@@ -332,7 +337,9 @@ impl OverlayState {
             }
             Err(e) => {
                 self.anim = None;
-                let _ = self.render_current_frame();
+                if self.render_current_frame().is_err() {
+                    self.restore_pending = true;
+                }
                 api::respond(&notify, &api::err_response(&e));
                 Err(e)
             }
@@ -345,8 +352,17 @@ impl OverlayState {
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
         self.run_pending_unhide();
-        if self.gpu.is_some() && let Err(e) = self.render_current_frame() {
-            log::error!("restoring idle frame failed: {e}");
+        if self.gpu.is_some() {
+            match self.render_current_frame() {
+                Ok(()) => self.restore_pending = false,
+                // Swapchain Timeout under burst load: keep the overlay's
+                // converge-to-transparent promise by retrying every tick
+                // (the compositor needs a few vsyncs to release buffers).
+                Err(e) => {
+                    log::error!("restoring idle frame failed ({e}); retrying each tick");
+                    self.restore_pending = true;
+                }
+            }
         }
         self.run_after_anim();
         self.notify.take()
@@ -1044,6 +1060,18 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
             && let Err(e) = state.render_current_frame()
         {
             log::warn!("frame render failed: {e}");
+        }
+
+        // Idle-restore retry: a failed stop_anim restore means the
+        // overlay is still showing a stale storm frame — retry every
+        // tick until a render succeeds. Any successful render (idle or
+        // a freshly started anim) converges the overlay, so the flag
+        // clears.
+        if state.restore_pending {
+            match state.render_current_frame() {
+                Ok(()) => state.restore_pending = false,
+                Err(e) => log::debug!("idle-restore retry failed: {e}"),
+            }
         }
 
         // Open flow: ghost complete — bring the real window back.
