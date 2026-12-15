@@ -56,6 +56,33 @@ fn sstep(a: f32, b: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// worley F2 - F1 in pixels: ~0 at plate boundaries (cracks), larger
+// inside a crust plate. Feature points drift slowly with t (viscous).
+fn worley_f2f1(px: f32, py: f32, cell: f32, t: f32) -> f32 {
+    let gx = floor(px / cell);
+    let gy = floor(py / cell);
+    var b1 = 1e9;
+    var b2 = 1e9;
+    for (var j = -1; j <= 1; j = j + 1) {
+        for (var i = -1; i <= 1; i = i + 1) {
+            let cx = gx + f32(i);
+            let cy = gy + f32(j);
+            let hx = fract(sin(cx * 127.1 + cy * 311.7 + t * 0.05) * 43758.55);
+            let hy = fract(sin(cx * 269.5 + cy * 183.3) * 43758.55);
+            let ptx = cx + 0.5 + (hx - 0.5) * 0.75;
+            let pty = cy + 0.5 + (hy - 0.5) * 0.75;
+            let d = distance(vec2<f32>(px / cell, py / cell), vec2<f32>(ptx, pty));
+            if (d < b1) {
+                b2 = b1;
+                b1 = d;
+            } else if (d < b2) {
+                b2 = d;
+            }
+        }
+    }
+    return (b2 - b1) * cell;
+}
+
 // screen-aligned perspective: z = 0 maps 1:1 to overlay pixels
 fn to_clip(p: vec3<f32>) -> vec4<f32> {
     let w = lv.out_time.x;
@@ -182,74 +209,66 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let kind = in.aux.x;
 
     if (kind < 0.5) {
-        // BUBBLING LAVA (volcano reference): high-contrast molten base,
-        // dark crust rafts with glowing cracks between them, and
-        // blisters that swell, POP with a flash, and fade.
-        let flow_speed = lv.params.y;
+        // BUBBLING LAVA (volcano reference): dark crust plates with
+        // glowing molten cracks between them; blisters that swell and
+        // pop. Opaque. Crusts over + sinks at cool-down.
         let crust_amt = lv.params.z;
-        let px = in.uv * vec2<f32>(6.0, 1.5);
+        let rect = lv.rect;
+        let pool_w = rect.z + 28.0;
+        let band = rect.y + rect.w + 8.0 - pool_surface_y(p);
+        let px = in.uv.x * pool_w;
+        let py = in.uv.y * band;
 
-        // molten base: slow viscous flow, strong contrast
-        let flow = fbm(px + vec2<f32>(t * 0.22 * flow_speed, t * 0.08));
-        let flow2 = fbm(px * 2.2 - vec2<f32>(t * 0.35 * flow_speed, t * 0.04));
-        let heat = clamp(flow * 0.85 + flow2 * 0.6, 0.0, 1.0);
+        let heat = clamp(fbm(vec2<f32>(px * 0.006 + t * 0.04, py * 0.006)) * 0.8
+            + fbm(vec2<f32>(px * 0.018 - t * 0.06, py * 0.018)) * 0.45, 0.0, 1.0);
 
-        // crust rafts: dark plates drifting on the melt
-        let crust_n = fbm(px * 0.85 + vec2<f32>(t * 0.03, 0.0));
-        let crust = sstep(0.56, 0.80, crust_n) * crust_amt;
-        // glowing cracks at the plate edges (where the crust thins)
-        let cracks = crust * (1.0 - sstep(0.72, 0.86, crust_n));
+        let edge = min(
+            worley_f2f1(px, py, 150.0, t),
+            worley_f2f1(px, py, 75.0, t));
+        let plate = sstep(4.0, 16.0, edge);
+        let crack_glow = 1.0 - sstep(3.0, 12.0, edge);
 
-        // base colors: deep red -> orange -> yellow, high contrast
-        let deep = vec3<f32>(0.42, 0.02, 0.0);
+        let deep = vec3<f32>(0.35, 0.015, 0.0);
         let mid = vec3<f32>(1.0, 0.30, 0.02);
-        let hot = vec3<f32>(1.0, 0.85, 0.35);
+        let hot = vec3<f32>(1.0, 0.80, 0.22);
         var col = mix(deep, mid, heat);
-        col = mix(col, hot, pow(heat, 2.5));
-        // crust rafts
-        col = mix(col, vec3<f32>(0.10, 0.05, 0.045), crust * 0.92);
-        // emissive cracks between plates
-        col += vec3<f32>(1.0, 0.5, 0.08) * cracks * 0.9;
+        col = mix(col, hot, pow(heat, 2.0));
+        let raft = vec3<f32>(0.11, 0.05, 0.04) * (0.75 + 0.5 * heat);
+        col = mix(col, raft, plate * 0.94 * crust_amt);
+        let crack_col = vec3<f32>(1.0, 0.55, 0.06) * (1.0 + 0.6 * heat);
+        col = mix(col, crack_col, crack_glow * 0.95 * crust_amt);
 
-        // BUBBLES: 6 slots — each drifts slowly, swells as a dark
-        // blister, POPS at ~70% of its cycle with a bright flash that
-        // fades. Positions live in PIXEL space (physical sizes).
+        // BUBBLES: pixel-space blisters that swell, rim-glow, pop.
         var dark = 0.0;
         var pop_glow = 0.0;
-        let pool_w = lv.rect.z + 28.0;
-        let pool_h = 250.0;
         for (var i = 0; i < 6; i = i + 1) {
             let fi = f32(i);
             let seed = fi * 7.31 + 3.7;
-            let bx = (fract(sin(seed) * 43758.55) * 0.86 + 0.07)
-                   * pool_w + t * 8.0 * fract(seed * 1.7);
-            let by = (0.30 + fract(sin(seed * 2.1) * 999.7) * 0.45) * pool_h;
-            let fpos = vec2<f32>(in.uv.x * pool_w, (1.0 - in.uv.y) * pool_h);
-            let d = length((vec2<f32>(bx, by) - fpos) / vec2<f32>(pool_w / pool_h, 1.0));
-            let life = fract(t * (0.09 + fract(seed * 3.3) * 0.10) + fi * 0.37);
-            let swell = sstep(0.04, 0.70, life) * (1.0 - sstep(0.70, 0.78, life));
-            let r = 0.07 + swell * 0.10;   // 18-43 px (normalized to pool_h)
-            // dark blister
-            dark = max(dark, (1.0 - sstep(r * 0.3, r, d)) * swell);
-            // pop flash: bright burst + small ring, fading
-            let pop = sstep(0.70, 0.78, life) * (1.0 - sstep(0.78, 1.0, life));
-            pop_glow = max(pop_glow,
-                ((1.0 - sstep(0.0, r * 1.7, d)) * 0.85
-                 + (1.0 - sstep(r * 0.8, r * 1.8, d)) * 0.5) * pop);
+            let bx = (fract(sin(seed) * 43758.55) * 0.84 + 0.08) * pool_w
+                   + t * 6.0 * fract(seed * 1.7);
+            let by = band * (0.30 + fract(sin(seed * 2.1) * 999.7) * 0.45);
+            let d = length(vec2<f32>(bx - px, by - py) / max(band, 1.0));
+            let life = fract(t * (0.07 + fract(seed * 3.3) * 0.08) + fi * 0.37);
+            let swell = sstep(0.05, 0.65, life) * (1.0 - sstep(0.65, 0.75, life));
+            let r = 0.10 + swell * 0.14;   // ~28-56 px on a 270px band
+            dark = max(dark, (1.0 - sstep(r * 0.62, r * 1.05, d)) * swell);
+            let rim = (1.0 - sstep(r * 0.8, r * 1.08, d))
+                    * sstep(r * 0.55, r * 0.95, d) * swell * sstep(0.45, 0.72, life);
+            pop_glow = max(pop_glow, rim * 1.1);
+            let pop = sstep(0.72, 0.78, life) * (1.0 - sstep(0.78, 1.0, life));
+            pop_glow = max(pop_glow, (1.0 - sstep(0.0, r * 1.5, d)) * pop);
         }
-        col = mix(col, vec3<f32>(0.13, 0.04, 0.02), dark * 0.85);
-        col += vec3<f32>(1.0, 0.92, 0.55) * pop_glow * 0.9;
+        col = mix(col, vec3<f32>(0.12, 0.045, 0.035), dark * 0.9);
+        col += vec3<f32>(1.0, 0.65, 0.12) * pop_glow;
 
-        // waterline glow
-        col += vec3<f32>(1.0, 0.6, 0.12) * (1.0 - in.uv.y) * 0.65;
-        // fed by the melt: brighter while the window is dissolving
+        // waterline glow + fed-by-melt brightness
+        col += vec3<f32>(1.0, 0.6, 0.12) * 0.6 * (1.0 - py / max(band, 1.0));
         let feeding = sstep(0.10, 0.60, p) * (1.0 - sstep(0.70, 0.90, p));
         col *= 1.0 + feeding * 0.35;
-        // cool-down: crusts over and dims out
+        // cool-down: crusts over, dims, sinks
         col = mix(col, vec3<f32>(0.05, 0.045, 0.05), cool * 0.9);
         col *= (1.0 - cool * 0.55);
-        let edge = sstep(0.5, 0.42, abs(in.uv.x - 0.5));
-        let a = edge * in.h * (1.0 - cool * 0.4);
+        let a = 1.0 - cool * 0.4;
         return vec4<f32>(col * a, a);
     }
 
