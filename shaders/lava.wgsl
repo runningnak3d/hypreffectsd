@@ -66,12 +66,6 @@ fn to_clip(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(nx, ny, 0.0, 1.0);
 }
 
-// The MELT FRONT: climbs the window from its bottom edge to its top
-// as the animation proceeds. Everything below it has melted.
-fn melt_front_y(p: f32) -> f32 {
-    return lv.rect.y + lv.rect.w * (1.0 - sstep(0.10, 0.85, p));
-}
-
 // The PUDDLE SURFACE: stays a shallow puddle near the bottom of the
 // window — it deepens slightly as it drinks the melt, but it never
 // stops being a puddle.
@@ -116,7 +110,7 @@ fn vs(
         // sinks away at cool-down.
         let rect = lv.rect;
         let surface = pool_surface_y(p);
-        let bottom = melt_front_y(p) + 4.0;
+        let bottom = rect.y + rect.w + 8.0;
         let form_gate = sstep(0.02, 0.18, p) * (1.0 - cool);
         let x = rect.x - 14.0 + uv.x * (rect.z + 28.0);
         let wave = (sin(uv.x * 11.0 + t * 2.4) + sin(uv.x * 19.0 - t * 3.3) * 0.5)
@@ -128,39 +122,27 @@ fn vs(
     }
 
     if (kind < 1.5) {
-        // MELTING SHEET — the window droops INTO the lava. The melt
-        // front climbs bottom-up; rows below it are consumed (pulled
-        // onto the puddle surface; the pool fragment paints over
-        // them). Rows above the front HEAT UP as it approaches and
-        // sag downward — the closer it gets, the deeper the droop —
-        // until they reach it and merge into the lava.
-        // out.h = local heat/melt amount (0 = cool, 1 = merging).
+        // MELTING SHEET — no front, no line, no climb. The whole
+        // window simply COLLAPSES downward into the puddle: bottom
+        // rows liquefy and flow in first, top rows trail behind, and
+        // the content compresses into the shrinking band above the
+        // lava. Like a sheet of ice sliding into water.
+        // out.h = local liquefaction (0 = solid, 1 = merged).
         let rect = lv.rect;
-        let front = melt_front_y(p);
         let surf = pool_surface_y(p);
         let row_y = rect.y + uv.y * rect.w;
 
-        if (row_y >= front) {
-            // consumed: collapse onto the puddle surface (the pool
-            // fragment paints this region as lava).
-            out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z, surf + 2.0, 0.0));
-            out.h = 1.0;
-            return out;
-        }
+        // liquefaction wave: bottom rows lead, top rows trail.
+        let mp = sstep(0.10, 0.90, p);
+        let rel = (row_y - rect.y) / rect.w;
+        let m = clamp(mp * 1.3 - (1.0 - rel) * 0.3, 0.0, 1.0);
 
-        // heat zone above the front: the lower half of the window
-        // droops progressively as the front climbs through it.
-        let band = rect.w * 0.55;
-        let dist = front - row_y;
-        let m = clamp(1.0 - dist / band, 0.0, 1.0);
-        let sag = m * m * dist * 0.92;
-        let wob = sin(row_y * 0.03 + t * 5.2 + uv.x * 6.0) * 6.0 * m;
-        let col_h = fract(sin((floor(uv.x * 7.0) + 1.7) * 91.17) * 43758.55);
-        let drip = step(0.75, col_h) * m * m * dist * 0.4 * col_h;
+        // collapse toward the puddle surface (slightly past it — the
+        // pool fragment paints over the submerged rows).
+        let y = row_y + m * m * (surf + 6.0 - row_y);
+        let wob = sin(row_y * 0.02 + t * 4.5 + uv.x * 6.0) * 5.0 * m;
 
-        let x = rect.x + uv.x * rect.z + wob;
-        let y = row_y + sag + drip;
-        out.pos = to_clip(vec3<f32>(x, y, 0.0));
+        out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, y, 0.0));
         out.h = m;
         return out;
     }
