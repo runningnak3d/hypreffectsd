@@ -1,4 +1,4 @@
-//! The ghost placeholder — stormd's own transparent toplevel.
+//! The ghost placeholder — hypreffectsd's own transparent toplevel.
 //!
 //! A tile that simply empties reflows: neighbors resize into the
 //! vacated space while the pour is still playing. The ghost prevents
@@ -32,7 +32,7 @@ use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 
 use crate::wayland::OverlayState;
 
-pub const GHOST_APP_ID: &str = "stormd-ghost";
+pub const GHOST_APP_ID: &str = "hypreffectsd-ghost";
 
 /// A transparent toplevel that holds a tile for the duration of one
 /// close animation. Lifecycle: [`map`](GhostWindow::map) → compositor
