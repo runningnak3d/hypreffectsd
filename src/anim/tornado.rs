@@ -201,7 +201,16 @@ impl TornadoAnim {
                 self.params.horizon,
                 self.params.rim_glow,
             ],
+            extra: [0.0; 4],
         }
+    }
+
+    /// Shadow-pass uniforms: the same sheet dropped `dy` px down, drawn
+    /// as a dark silhouette by the fragment stage.
+    fn shadow_uniforms(&self, time_s: f32, progress: f32, dy: f32) -> StormUniforms {
+        let mut u = self.uniforms(time_s, progress);
+        u.extra = [dy, 1.0, 0.0, 0.0];
+        u
     }
 }
 
@@ -238,6 +247,19 @@ impl Animation for TornadoAnim {
         self.last_elapsed = Some(elapsed);
         let uniforms = self.uniforms(elapsed.as_secs_f32(), progress);
         ops.push(DrawOp::Clear([0.0; 4]));
+        // Cloth style: a dark silhouette pass dropped 16px below the
+        // sheet — the shadow is what makes the fabric read on any
+        // background (white window over white neighbor included).
+        if self.style == crate::gpu::StormStyle::Cloth && self.cloth.is_some() {
+            ops.push(DrawOp::Tornado {
+                texture: &self.texture,
+                uniforms: Box::new(
+                    self.shadow_uniforms(elapsed.as_secs_f32(), progress, 16.0),
+                ),
+                style: self.style,
+                cloth: self.cloth.as_ref().map(|c| c.pts.as_slice()).unwrap_or(&[]),
+            });
+        }
         ops.push(DrawOp::Tornado {
             texture: &self.texture,
             uniforms: Box::new(uniforms),

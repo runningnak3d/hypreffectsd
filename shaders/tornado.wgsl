@@ -12,8 +12,8 @@
 //   kind 2  helical window-content streamers
 //   kind 3  drain debris billboards
 //   kind 4  deconstruct pieces (shatter grid, spiral into the funnel)
-//   kind 5  genie cloth — CPU-simulated sheet streamed in cloth_pts;
-//           the captured window is fabric sucked into the portal
+//   kind 5  genie — the window pours into the drain as a narrowing
+//           curved tail (macOS genie, tornado edition)
 //
 // Everything outputs premultiplied alpha.
 
@@ -23,12 +23,14 @@ struct Storm {
     geom: vec4<f32>,     // axis_x, mouth_y, r_mouth, drain_y
     params: vec4<f32>,   // twist, turbulence, darkness, feed
     params2: vec4<f32>,  // bands, width, horizon, rim_glow
+    extra: vec4<f32>,    // shadow_dy, shadow_on, unused, unused
 };
 
 @group(0) @binding(0) var<uniform> st: Storm;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
-// CPU cloth sim positions: [x, y, z, absorb] per grid point (29x21).
+// CPU cloth sim positions (kept for Cloth-style experiments):
+// [x, y, z, absorb] per grid point (29x21).
 @group(0) @binding(3) var<storage, read> cloth_pts: array<vec4<f32>>;
 
 const CAM_D: f32 = 2200.0;
@@ -53,18 +55,18 @@ fn fbm(p: vec2<f32>) -> f32 {
          + vnoise(p * 5.1 + 29.0) * 0.17;
 }
 
-// flying-cloth energy field: bright streaks where the fabric moves
-fn pull_energy(uv: vec2<f32>, t: f32) -> f32 {
-    let flow = fbm(vec2<f32>(uv.x * 4.0 + t * 2.2, uv.y * 5.0 - t * 3.1));
-    let streak = 0.5 + 0.5 * sin(uv.y * 24.0 - t * 14.0 + uv.x * 9.0);
-    return clamp(flow * 0.65 + streak * 0.5, 0.0, 1.0);
-}
-
 // smoothstep that tolerates reversed edges (genie used GLSL's de-facto
 // inverted behavior; WGSL leaves smoothstep(low>high) indeterminate)
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / (b - a), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
+}
+
+// flying-cloth energy field: bright streaks where the fabric moves
+fn pull_energy(uv: vec2<f32>, t: f32) -> f32 {
+    let flow = fbm(vec2<f32>(uv.x * 4.0 + t * 2.2, uv.y * 5.0 - t * 3.1));
+    let streak = 0.5 + 0.5 * sin(uv.y * 24.0 - t * 14.0 + uv.x * 9.0);
+    return clamp(flow * 0.65 + streak * 0.5, 0.0, 1.0);
 }
 
 // ---- funnel math (genie port) -----------------------------------------
@@ -197,9 +199,10 @@ fn vs(
     }
 
     if (kind < 4.5) {
-        // kind 4: deconstruct pieces — fragments spiral into the funnel.
-        // Each vertex: uv = texture patch corner, h = departure delay
-        // (bottom rows first), theta = impact angle, aux.x = seed.
+        // kind 4: deconstruct pieces — fragments spiral into the
+        // funnel. Each vertex: uv = texture patch corner, h =
+        // departure delay (bottom rows first), theta = impact angle,
+        // aux.x = seed.
         let d = h;
         let start = 0.10 + d * 0.45;
         let s = sstep(start, start + 0.22, p);
@@ -230,21 +233,40 @@ fn vs(
         return out;
     }
 
-    // kind 5: genie cloth — the CPU sim streams the deformed sheet in
-    // cloth_pts (one point per grid corner). out.h carries the point's
-    // absorb factor for the fragment fade.
-    let col = u32(round(uv.x * 28.0));
-    let row = u32(round(uv.y * 20.0));
-    let gi = row * 29u + col;
-    let cp = cloth_pts[gi];
-    // Dissolution tremor: as the storm takes the window, the whole
-    // sheet shivers apart — no pristine content survives anywhere.
-    let tremor = sstep(0.08, 0.55, p) * (1.0 - sstep(0.7, 0.95, p));
-    let tx = sin(uv.y * 47.0 + t * 9.0) * 5.0 * tremor;
-    let ty = cos(uv.x * 41.0 + t * 7.0) * 4.0 * tremor;
-    out.pos = to_clip(vec3<f32>(cp.x + tx, cp.y + ty, 0.0));
+    // kind 5: genie — structured rows. Bottom rows (gy near 1) bend
+    // first: the window pours into the drain as a narrowing curved
+    // tail, content compressing and brightening as it compresses.
+    // Shadow pass: drop the whole sheet down (extra.x = dy px).
+    let shadow_drop = st.extra.x * st.extra.y;
+    let gy = uv.y;
+    let sweep = sstep(0.12, 0.92, p);
+    let spread = 0.45;
+    let pull = sstep(0.0, 1.0, sweep * (1.0 + spread) + gy * spread - spread);
+    let eased = pull * pull * (3.0 - 2.0 * pull);
+    let rect = st.rect;
+
+    // Row rest geometry.
+    let base = vec2<f32>(rect.x + uv.x * rect.z, rect.y + uv.y * rect.w);
+    let row_y = rect.y + gy * rect.w;
+    let row_cx = rect.x + rect.z * 0.5;
+
+    // The tail: rows flow toward the drain with an S-wobble.
+    let wob = sin(eased * 7.0 + gy * 5.0 + t * 3.0) * 30.0 * eased;
+
+    // Row center travels to the drain x; width narrows into the neck.
+    let cx = mix(row_cx, st.geom.x, eased) + wob;
+    let half_w = mix(rect.z * 0.5, mouth_r(p) * 0.18, eased) * (1.0 - 0.25 * eased);
+    // Row y bends down to the drain, accelerating into the throat.
+    let ty = mix(row_y, st.geom.w + 6.0, eased * eased);
+
+    // Corner position within the narrowing row.
+    let x = cx + (uv.x - 0.5) * 2.0 * half_w;
+    // Ripple along the tail.
+    let ripple = sin(gy * 26.0 - sweep * 20.0 + uv.x * 4.0) * 10.0 * eased * (1.0 - eased) * 4.0;
+
+    out.pos = to_clip(vec3<f32>(x + ripple, ty + shadow_drop, eased * 40.0));
     out.uv = uv;
-    out.h = cp.w;
+    out.h = pull;
     return out;
 }
 
@@ -342,26 +364,16 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(smp.rgb) * shade * a, a);
     }
 
-    // kind 5: genie cloth — the sheet dissolves into the storm AND the
-    // vortex energizes the fabric: it brightens and picks up a
-    // cyan-white glow as it streams into the throat, so the pour reads
-    // on dark windows too.
-    let absorb = in.h;
-    let dissolving = sstep(0.10, 0.60, p);
-    var suv = in.uv;
-    suv += (vec2<f32>(
-                fbm(in.uv * 7.0 + vec2<f32>(t * 1.8, 0.0)),
-                fbm(in.uv * 7.0 + vec2<f32>(4.3, t * 1.4))) - vec2<f32>(0.5))
-         * 0.05 * dissolving;
-    let smp = textureSampleLevel(tex, samp, clamp(suv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
-    let haze = 0.45 * dissolving * (0.4 + 0.6 * fbm(in.uv * 5.0 + vec2<f32>(t * 1.6)));
-    let fade = 1.0 - sstep(0.55, 1.0, absorb);
-    // energize: the vortex lights the fabric up as it drags it in
-    let energy = pull_energy(in.uv, t) * (0.35 + 0.65 * dissolving);
-    let shade = 1.0 - 0.3 * absorb + 0.55 * energy;
+    // shadow pass: flat dark silhouette of the sheet
+    if (st.extra.y > 0.5) {
+        return vec4<f32>(vec3<f32>(0.0, 0.0, 0.0) * 0.32, 0.32);
+    }
+    // kind 5: genie — the window's own pixels compressing into the
+    // narrowing tail. Content brightens as it compresses (energy).
+    let pull = in.h;
+    let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
+    let energize = 1.0 + 0.7 * pull * (0.6 + 0.4 * fbm(in.uv * 6.0 + vec2<f32>(t * 3.0)));
+    let fade = 1.0 - sstep(0.97, 1.0, pull);
     let a = clamp(smp.a * fade, 0.0, 1.0);
-    var col = mix(vec3<f32>(smp.rgb) * shade, STORM_DARK * 2.2, haze * 0.5);
-    col += vec3<f32>(0.38, 0.62, 0.78) * energy * 0.85 * a;
-    return vec4<f32>(col * a, a);
+    return vec4<f32>(vec3<f32>(smp.rgb) * energize * a, a);
 }
-
