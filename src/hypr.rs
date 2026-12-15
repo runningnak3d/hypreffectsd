@@ -22,6 +22,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use crate::ghost::GHOST_APP_ID;
 use crate::api::Rect;
 
 /// A mapped window, as far as the storm cares.
@@ -146,9 +147,12 @@ pub fn view_workspace() -> Result<String, String> {
         .to_string())
 }
 
-/// Does any window still live on this workspace? (A workspace that
-/// just emptied auto-switches the view — the overlay keeps playing
-/// through that specific switch, so emptiness is load-bearing.)
+/// Does any *real* window still live on this workspace? (A workspace
+/// that just emptied auto-switches the view — the overlay keeps
+/// playing through that specific switch, so emptiness is load-bearing.
+/// Ghost placeholders do NOT count: when only the ghost remains, the
+/// workspace is effectively empty.) Fails open: keep drawing when
+/// unsure.
 pub fn workspace_has_windows(ws: &str) -> bool {
     let Ok(out) = hyprctl(&["clients", "-j"]) else { return true };
     let Ok(v) = serde_json::from_slice::<Value>(&out) else { return true };
@@ -156,10 +160,13 @@ pub fn workspace_has_windows(ws: &str) -> bool {
         .map(|list| {
             list.iter()
                 .any(|w| {
-                    w.get("workspace")
+                    let on_ws = w
+                        .get("workspace")
                         .and_then(|wk| wk.get("name"))
                         .and_then(|n| n.as_str())
-                        == Some(ws)
+                        == Some(ws);
+                    let is_ghost = w.get("class").and_then(|c| c.as_str()) == Some(GHOST_APP_ID);
+                    on_ws && !is_ghost
                 })
         })
         .unwrap_or(true) // fail open: keep drawing when unsure
