@@ -190,10 +190,11 @@ fn vs(
         let wob = sin(row_y * 0.02 + t * 4.5 + uv.x * 6.0) * 5.0 * m;
 
         // liquefaction: rows sink toward the pool, drip columns lead;
-        // the content DROOPS (sampled from above, features slide down)
+        // the content DROOPS — compress the source span so features
+        // slide down and stretch (an offset here would MIRROR the text)
         let sag = clamp(m2 * (1.0 + drip * 0.6), 0.0, 1.0);
         out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, mix(row_y, surf, sag), 0.0));
-        out.uv = vec2<f32>(uv.x, clamp(uv.y - m2 * 0.28, 0.0, 1.0));
+        out.uv = vec2<f32>(uv.x, uv.y * (1.0 - m2 * 0.3));
         out.h = m;
         return out;
     }
