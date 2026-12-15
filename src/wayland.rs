@@ -33,6 +33,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::shell::client::{
     xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
 };
@@ -41,7 +42,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-use crate::ghost::{GhostWindow, GhostWmData, GHOST_APP_ID};
+use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, GHOST_APP_ID};
 
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
@@ -235,6 +236,9 @@ pub(crate) struct OverlayState {
     shutdown: bool,
     /// xdg_wm_base for the ghost placeholder toplevel.
     wm_base: Option<XdgWmBase>,
+    /// xdg-decoration manager: ghosts request NoDecoration so the
+    /// transparent placeholder draws no border.
+    deco_mgr: Option<ZxdgDecorationManagerV1>,
     /// wl_compositor (stored so the ghost can create its surface).
     compositor: Option<CompositorState>,
     /// All ghost placeholders: the close chain's active ghost (the one
@@ -269,6 +273,13 @@ impl OverlayState {
             Ok(w) => Some(w),
             Err(e) => {
                 log::warn!("xdg_wm_base unavailable: {e} — ghost placeholder disabled");
+                None
+            }
+        };
+        let deco_mgr = match globals.bind(qh, 1..=1, GhostDecoMgrData) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                log::warn!("xdg-decoration unavailable: {e} — ghosts will show borders");
                 None
             }
         };
@@ -314,6 +325,7 @@ impl OverlayState {
             pending_unhide: None,
             chain_started: None,
             wm_base,
+            deco_mgr,
             compositor: None,
             ghosts: Vec::new(),
             close_chain: None,
@@ -491,7 +503,8 @@ impl OverlayState {
         let Some(comp) = self.compositor.as_ref() else {
             return Err("wl_compositor not bound".into());
         };
-        let g = GhostWindow::map(comp, wm, qh).map_err(|e| format!("ghost map: {e}"))?;
+        let g = GhostWindow::map(comp, wm, self.deco_mgr.as_ref(), qh)
+            .map_err(|e| format!("ghost map: {e}"))?;
         self.ghosts.push(g);
         Ok(())
     }
@@ -1370,6 +1383,11 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     // --- event loop -------------------------------------------------------
     let mut core = Core::new(listener);
     // Hyprland's event socket: view-workspace changes scope the overlay.
+    // The ghost placeholder must be invisible: register the chrome-kill
+    // rule for its class before anything can map.
+    if let Err(e) = hypr::set_ghost_chrome_rule() {
+        log::warn!("ghost chrome rule: {e}");
+    }
     match hypr::event_socket_path()
         .map_err(|e| format!("hypr event socket: {e}"))
         .and_then(|p| {
