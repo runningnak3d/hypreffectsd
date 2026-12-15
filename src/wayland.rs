@@ -142,11 +142,9 @@ enum AfterCapture {
 
 /// What to do when the running animation completes.
 enum AnimAfter {
-    /// Kill the siloed window (close flow — it has been hidden since
-    /// the storm started, so the kill is invisible).
-    Kill { address: String, tex_id: u64 },
-    /// Drop the silo record + texture (open flow — the window was
-    /// already moved back near the end).
+    /// Drop the silo record + capture texture (close and open flows —
+    /// close kills under the sheet at the start, open moves the window
+    /// back near the end; both leave only cleanup for the end).
     Drop { address: String, tex_id: u64 },
 }
 
@@ -192,10 +190,6 @@ struct OverlayState {
     after_capture: Option<AfterCapture>,
     /// Chain: animation just finished → drop the silo record + tex.
     after_anim: Option<AnimAfter>,
-    /// Close flow: kill the (still visible, fully consumed) window at
-    /// collapse start — the layout reflow then plays under the fading
-    /// storm instead of re-tiling mid-animation.
-    pending_kill: Option<(Instant, String)>,
     /// Open flow: move the real window back at this moment (the ghost
     /// raster is ~complete by then, so the swap is seamless).
     pending_unhide: Option<(Instant, SiloEntry)>,
@@ -252,7 +246,6 @@ impl OverlayState {
             silo: Vec::new(),
             after_capture: None,
             after_anim: None,
-            pending_kill: None,
             pending_unhide: None,
             chain_started: None,
             layer_closed: false,
@@ -322,8 +315,7 @@ impl OverlayState {
     ) -> Result<(), String> {
         if self.anim.is_some() {
             // A superseded lifecycle chain still completes its tail:
-            // kill/close mid-flight, un-hide an open, drop the record.
-            self.run_pending_kill();
+            // un-hide an open, drop the record.
             self.run_pending_unhide();
             self.run_after_anim();
             let old = self.stop_anim();
@@ -349,10 +341,9 @@ impl OverlayState {
 
     /// Cancel the animation, restore the transparent idle frame and
     /// return the client that was waiting for "done". Any lifecycle
-    /// tail (kill / unhide / silo cleanup) executes here.
+    /// tail (unhide / silo cleanup) executes here.
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
-        self.run_pending_kill();
         self.run_pending_unhide();
         if self.gpu.is_some() && let Err(e) = self.render_current_frame() {
             log::error!("restoring idle frame failed: {e}");
@@ -607,36 +598,11 @@ impl OverlayState {
     fn run_after_anim(&mut self) {
         let Some(after) = self.after_anim.take() else { return };
         match after {
-            AnimAfter::Kill { address, tex_id } => {
-                match hypr::close_window(&address) {
-                    Ok(()) => log::info!("lifecycle: killed {address}"),
-                    Err(e) => log::warn!("kill {address} failed: {e}"),
-                }
-                self.textures.remove(&tex_id);
-                self.silo.retain(|s| s.address != address);
-            }
             AnimAfter::Drop { address, tex_id } => {
-                log::info!("lifecycle: dropped {address} from silo");
+                log::info!("lifecycle: dropped {address} from storm");
                 self.textures.remove(&tex_id);
                 self.silo.retain(|s| s.address != address);
             }
-        }
-    }
-
-    /// Close flow: the window has been visually consumed — kill it so
-    /// the layout reflow plays under the collapsing storm.
-    fn run_pending_kill(&mut self) {
-        let due = self
-            .pending_kill
-            .as_ref()
-            .is_some_and(|(when, _)| *when <= Instant::now());
-        if !due {
-            return;
-        }
-        let Some((_, address)) = self.pending_kill.take() else { return };
-        match hypr::close_window(&address) {
-            Ok(()) => log::info!("lifecycle: killed {address}"),
-            Err(e) => log::warn!("kill {address} failed: {e}"),
         }
     }
 
@@ -651,8 +617,22 @@ impl OverlayState {
             return;
         }
         let Some((_, entry)) = self.pending_unhide.take() else { return };
-        if let Err(e) = hypr::move_window(&entry.address, &entry.workspace) {
-            log::warn!("unhide {} failed: {e}", entry.address);
+        // The bridge can drop a move silently — verify the window
+        // landed back on its workspace, retrying. On total failure the
+        // window is stranded in the silo (another `stormd open` can
+        // still retrieve it), so log loudly and carry on.
+        let mut back = false;
+        for _ in 0..3 {
+            if hypr::move_window(&entry.address, &entry.workspace).is_ok()
+                && wait_for_window(&entry.address, Some(&entry.workspace))
+            {
+                back = true;
+                break;
+            }
+            log::warn!("unhide move for {} did not land; retrying", entry.address);
+        }
+        if !back {
+            log::warn!("unhide {} failed; window stranded in the silo", entry.address);
         }
     }
 
@@ -664,9 +644,17 @@ impl OverlayState {
     /// Ordering is the whole trick: the cloth's FIRST frame is
     /// presented before anything else — at rest the cloth sheet is a
     /// pixel-identical copy of the window — and only then does the
-    /// window teleport to the silo. The swap is invisible; from that
-    /// moment the vortex consumes the cloth, revealing the desktop
-    /// behind it. The siloed window is killed as the storm ends.
+    /// window die underneath it. Closing immediately (rather than
+    /// teleporting to the silo and killing at the storm's end) is what
+    /// makes the vanish RELIABLE: the compositor's Lua bridge sometimes
+    /// answers `ok` while silently dropping a `window.move`, and a
+    /// flaked teleport leaves the original fully tiled right next to
+    /// the pouring cloth — exactly the "the original window stays"
+    /// bug. Close is verified against a fresh clients query, with a
+    /// retry, and the storm is cancelled if the window survives — it
+    /// is never poured while visible. The close fade and the tile
+    /// reflow both play underneath the opaque sheet, so the layout is
+    /// already healed wherever the drain reveals it.
     fn execute_close(
         &mut self,
         pending: &PendingCapture,
@@ -697,22 +685,27 @@ impl OverlayState {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        // 2. Vanish the real window under the identical cloth sheet.
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
-            log::warn!("close: {e}; cancelling storm");
-            self.pending_kill = None;
+        // 2. Kill the real window under the identical sheet — verified,
+        //    one retry. The close fade is hidden by the sheet.
+        let mut gone = hypr::close_window(&address).is_ok()
+            && wait_for_window(&address, None);
+        if !gone {
+            log::warn!("close: {address} survived the close; retrying");
+            gone = hypr::close_window(&address).is_ok()
+                && wait_for_window(&address, None);
+        }
+        if !gone {
+            let e = format!("could not vanish window {address}");
+            log::warn!("close: {e}; cancelling storm (window stays put)");
             let notify = self.stop_anim();
             if let Some(s) = notify {
                 api::respond(&s, &api::err_response(&e));
             }
             return Err(e);
         }
-        // 3. Kill the hidden window as the storm ends (it never came
-        //    back, so this is invisible).
-        let kill_at = self.anim_start + duration;
-        self.pending_kill = Some((kill_at, address.clone()));
-        self.after_anim = Some(AnimAfter::Kill { address, tex_id: pending.tex_id });
+        // 3. The window is already gone — the storm's end only drops
+        //    the capture texture (no silo record exists in close).
+        self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
         Ok(())
     }
 
@@ -747,10 +740,12 @@ impl OverlayState {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        if let Err(e) = hypr::move_window(&address, SILO_WS) {
-            let e = format!("could not hide window: {e}");
+        // Vanish the real window under the identical cloth sheet —
+        // verified (the bridge drops moves silently sometimes); on
+        // failure the storm is cancelled and the window stays put.
+        if !silo_verified(&address) {
+            let e = format!("could not hide window {address}");
             log::warn!("stash: {e}; cancelling storm");
-            self.after_anim = None;
             let notify = self.stop_anim();
             if let Some(s) = notify {
                 api::respond(&s, &api::err_response(&e));
@@ -830,6 +825,38 @@ fn focused_output() -> Option<(String, Rect)> {
         return Some((name, Rect { x, y, w, h }));
     }
     None
+}
+
+/// Poll until the window is where the flow needs it. `want = None`
+/// waits for it to be unmapped (close); `Some(ws)` waits for it to
+/// land on that workspace (silo). The bridge needs a beat to process
+/// a dispatch, so give it 5 × 20 ms. Blocking here is safe: the
+/// caller has just presented the pixel-identical cloth frame, so any
+/// frames missed while blocking are invisible.
+fn wait_for_window(address: &str, want: Option<&str>) -> bool {
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(20));
+        if hypr::window_workspace(address).as_deref() == want {
+            return true;
+        }
+    }
+    false
+}
+
+/// Vanish the window into the silo — verified, with one retry. The
+/// compositor's Lua bridge sometimes drops a `window.move` silently
+/// while still answering `ok`; an unverified vanish is what left the
+/// original window fully tiled next to the pouring cloth.
+fn silo_verified(address: &str) -> bool {
+    for _ in 0..3 {
+        if hypr::move_window(address, SILO_WS).is_ok()
+            && wait_for_window(address, Some(SILO_WS))
+        {
+            return true;
+        }
+        log::warn!("silo move for {address} did not land; retrying");
+    }
+    false
 }
 
 /// The focused window's rect (`hyprctl activewindow -j`).
@@ -1022,10 +1049,6 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         // Open flow: ghost complete — bring the real window back.
         state.run_pending_unhide();
 
-        // Close flow: window consumed — kill at collapse start so the
-        // reflow plays under the fading storm.
-        state.run_pending_kill();
-
         // Animation finished? (Its lifecycle tail runs in stop_anim.)
         if state
             .anim_deadline()
@@ -1059,7 +1082,6 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     if state.pending.is_some() {
         state.fail_capture("daemon session ended");
     }
-    state.run_pending_kill();
     Ok(exit)
 }
 
