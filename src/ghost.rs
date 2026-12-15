@@ -45,6 +45,11 @@ pub struct GhostWindow {
     pub mapped: bool,
     /// Hyprland address of the mapped ghost (filled by discovery).
     pub address: Option<String>,
+    /// Residents hold EMPTIED workspaces open until a window opens
+    /// there again. Non-resident ghosts belong to the close chain.
+    pub resident: bool,
+    /// The workspace this ghost holds (residents only).
+    pub workspace: Option<String>,
     pool: Option<RawPool>,
     buffer: Option<WlBuffer>,
 }
@@ -73,6 +78,8 @@ impl GhostWindow {
             configured: false,
             mapped: false,
             address: None,
+            resident: false,
+            workspace: None,
             pool: None,
             buffer: None,
         })
@@ -172,13 +179,13 @@ impl Dispatch2<XdgSurface, OverlayState> for GhostXdgData {
     fn event(
         &self,
         state: &mut OverlayState,
-        _proxy: &XdgSurface,
+        proxy: &XdgSurface,
         event: <XdgSurface as Proxy>::Event,
         _conn: &Connection,
         qh: &QueueHandle<OverlayState>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            state.ghost_configure(serial, qh);
+            state.ghost_configure(proxy, serial, qh);
         }
     }
 }
@@ -191,17 +198,17 @@ impl Dispatch2<XdgToplevel, OverlayState> for GhostTopData {
     fn event(
         &self,
         state: &mut OverlayState,
-        _proxy: &XdgToplevel,
+        proxy: &XdgToplevel,
         event: <XdgToplevel as Proxy>::Event,
         _conn: &Connection,
         _qh: &QueueHandle<OverlayState>,
     ) {
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                state.ghost_resize(width, height);
+                state.ghost_resize(proxy, width, height);
             }
             xdg_toplevel::Event::Close => {
-                state.ghost_closed();
+                state.ghost_closed(proxy);
             }
             _ => {}
         }

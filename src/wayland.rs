@@ -33,7 +33,9 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use wayland_protocols::xdg::shell::client::{
+    xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{Event as FrameEvent, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -235,8 +237,9 @@ pub(crate) struct OverlayState {
     wm_base: Option<XdgWmBase>,
     /// wl_compositor (stored so the ghost can create its surface).
     compositor: Option<CompositorState>,
-    /// The mapped ghost placeholder (if a ghost close is in flight).
-    ghost: Option<GhostWindow>,
+    /// All ghost placeholders: the close chain's active ghost (the one
+    /// non-resident) + residents holding emptied workspaces open.
+    ghosts: Vec<GhostWindow>,
     /// The ghost-close chain: map ghost → wait tiled → kill target.
     close_chain: Option<CloseChain>,
     /// Set when wgpu init failed inside a configure callback, so
@@ -312,7 +315,7 @@ impl OverlayState {
             chain_started: None,
             wm_base,
             compositor: None,
-            ghost: None,
+            ghosts: Vec::new(),
             close_chain: None,
             layer_closed: false,
             shutdown: false,
@@ -421,7 +424,8 @@ impl OverlayState {
             // A superseded lifecycle chain still completes its tail:
             // un-hide an open, drop the record.
             self.run_pending_unhide();
-            self.run_after_anim();
+            let storm_ws = self.storm_ws.clone();
+            self.run_after_anim(storm_ws);
             let old = self.stop_anim();
             if let Some(s) = old {
                 api::respond(&s, &api::ok_response("superseded"));
@@ -450,27 +454,33 @@ impl OverlayState {
     /// tail (unhide / silo cleanup) executes here.
     // -- ghost placeholder -------------------------------------------------
 
-    /// xdg_surface.configure for the ghost: ack and attach the
+    /// xdg_surface.configure for a ghost: ack and attach the
     /// transparent buffer (the pool memory is kernel-zeroed).
-    pub(crate) fn ghost_configure(&mut self, serial: u32, qh: &QueueHandle<Self>) {
-        let Some(g) = self.ghost.as_mut() else { return };
+    pub(crate) fn ghost_configure(&mut self, xdg: &XdgSurface, serial: u32, qh: &QueueHandle<Self>) {
+        let Some(g) = self.ghosts.iter_mut().find(|g| &g.xdg == xdg) else { return };
         g.configure(serial, &self.shm, qh);
         if g.mapped {
             log::debug!("ghost mapped ({}x{})", g.width.max(320), g.height.max(320));
         }
     }
 
-    pub(crate) fn ghost_resize(&mut self, width: i32, height: i32) {
-        if let Some(g) = self.ghost.as_mut() {
+    pub(crate) fn ghost_resize(&mut self, toplevel: &XdgToplevel, width: i32, height: i32) {
+        if let Some(g) = self.ghosts.iter_mut().find(|g| &g.toplevel == toplevel) {
             g.width = width;
             g.height = height;
         }
     }
 
-    pub(crate) fn ghost_closed(&mut self) {
-        log::warn!("ghost was closed by the compositor");
-        // Tear our side down as well so the surface cannot linger.
-        self.destroy_ghost();
+    pub(crate) fn ghost_closed(&mut self, toplevel: &XdgToplevel) {
+        // Tear our side down fully so the surface cannot linger.
+        if let Some(i) = self.ghosts.iter().position(|g| &g.toplevel == toplevel) {
+            let mut g = self.ghosts.remove(i);
+            log::warn!(
+                "ghost on {} was closed by the compositor",
+                g.workspace.as_deref().unwrap_or("?")
+            );
+            g.destroy();
+        }
     }
 
     /// Map the ghost placeholder next to the dying target.
@@ -481,14 +491,16 @@ impl OverlayState {
         let Some(comp) = self.compositor.as_ref() else {
             return Err("wl_compositor not bound".into());
         };
-        self.ghost =
-            Some(GhostWindow::map(comp, wm, qh).map_err(|e| format!("ghost map: {e}"))?);
+        let g = GhostWindow::map(comp, wm, qh).map_err(|e| format!("ghost map: {e}"))?;
+        self.ghosts.push(g);
         Ok(())
     }
 
-    /// Tear the ghost down (unmap + release the tile).
+    /// Tear the ACTIVE (non-resident) ghost down (unmap + release the
+    /// tile).
     fn destroy_ghost(&mut self) {
-        if let Some(mut g) = self.ghost.take() {
+        if let Some(i) = self.ghosts.iter().position(|g| !g.resident) {
+            let mut g = self.ghosts.remove(i);
             g.destroy();
         }
     }
@@ -518,24 +530,29 @@ impl OverlayState {
             (chain.address.clone(), chain.class.clone(), chain.rect.clone(), age)
         };
 
-        let mapped = self.ghost.as_ref().map(|g| g.mapped).unwrap_or(false);
+        let mapped = self.ghosts.iter().any(|g| !g.resident && g.mapped);
         let storm_ws = self.storm_ws.clone();
+        let resident_addrs: Vec<String> = self
+            .ghosts
+            .iter()
+            .filter(|g| g.resident)
+            .filter_map(|g| g.address.clone())
+            .collect();
         let ghost_on_ws = if mapped {
-            hypr::newest_window_by_class(GHOST_APP_ID)
-                .filter(|w| Some(&w.workspace) == storm_ws.as_ref())
+            hypr::newest_window_by_class(GHOST_APP_ID).filter(|w| {
+                !resident_addrs.contains(&w.address)
+                    && Some(&w.workspace) == storm_ws.as_ref()
+            })
         } else {
             None
         };
 
         if let Some(w) = ghost_on_ws {
-            // The target's LIVE post-split rect: the chain's rect is the
-            // pre-split capture rect — using it for direction focus
-            // points at bystanders in split layouts.
-            let live_target = hypr::window_by_address(&address).ok();
-            let target_rect = live_target.as_ref().map(|w| w.rect).unwrap_or(target_rect);
-            let target_alive = live_target.is_some();
-
-            if let Some(g) = self.ghost.as_mut() {
+            if let Some(g) = self
+                .ghosts
+                .iter_mut()
+                .find(|g| !g.resident && g.mapped)
+            {
                 g.address = Some(w.address.clone());
             }
             log::info!("close: ghost {} holds the tile; vanishing target", w.address);
@@ -545,11 +562,8 @@ impl OverlayState {
             // ghost, jumps to the previous workspace, and visibly
             // slides the view (the "workspace shifts" flash). A miss
             // here is safe: the target stays under the sheet.
-            let mut gone = !target_alive;
+            let mut gone = false;
             for _ in 0..2 {
-                if gone {
-                    break;
-                }
                 let _ = hypr::close_window(&address);
                 if wait_for_window(&address, None) {
                     gone = true;
@@ -559,10 +573,8 @@ impl OverlayState {
             }
             // Degrade: hand focus to the target and close it. Lands
             // reliably, but the refocus fallback bounces the view to
-            // the previous workspace — restored right after. Only when
-            // the target is genuinely still alive (a slow fade can
-            // trip the wait without the close having failed).
-            if !gone && target_alive {
+            // the previous workspace — restored right after.
+            if !gone {
                 let dir = direction_between(&w.rect, &target_rect);
                 let _ = hypr::focus_direction(&dir);
                 let _ = hypr::close_window(&address);
@@ -623,9 +635,10 @@ impl OverlayState {
         }
     }
 
+
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
-        self.storm_ws = None;
+        let storm_ws = self.storm_ws.take();
         self.storm_ws_emptied = false;
         self.run_pending_unhide();
         if self.gpu.is_some() {
@@ -640,7 +653,7 @@ impl OverlayState {
                 }
             }
         }
-        self.run_after_anim();
+        self.run_after_anim(storm_ws);
         self.notify.take()
     }
 
@@ -895,18 +908,58 @@ impl OverlayState {
     // -- lifecycle chains (close / stash / open) --------------------------
 
     /// Execute the action queued for the moment an animation ends.
-    fn run_after_anim(&mut self) {
+    /// `storm_ws` is the workspace the storm played on (captured before
+    /// stop_anim cleared it) — if that workspace now holds no real
+    /// window, the ghost STAYS as a resident: the workspace never
+    /// empties, so Hyprland never bounces the view to a previous one
+    /// (close must never change the workspace). The resident is
+    /// released the moment a window opens there again.
+    fn run_after_anim(&mut self, storm_ws: Option<String>) {
         let Some(after) = self.after_anim.take() else { return };
         match after {
             AnimAfter::Drop { address, tex_id } => {
                 log::info!("lifecycle: dropped {address} from storm");
                 self.textures.remove(&tex_id);
                 self.silo.retain(|s| s.address != address);
-                // The ghost's job is done — release the tile (the
-                // reflow this causes is the one visible motion).
-                self.destroy_ghost();
+                // Resident decision for the active ghost.
+                let idx = self.ghosts.iter().position(|g| !g.resident);
+                if let Some(i) = idx {
+                    let keep = match &storm_ws {
+                        Some(ws) => {
+                            self.ghosts[i].workspace = Some(ws.clone());
+                            self.ghosts[i].mapped
+                                && !hypr::workspace_has_windows(ws)
+                        }
+                        None => false,
+                    };
+                    if keep {
+                        self.ghosts[i].resident = true;
+                        log::info!(
+                            "ghost resident on {} — workspace held open",
+                            storm_ws.as_deref().unwrap_or("?")
+                        );
+                    } else {
+                        let mut g = self.ghosts.remove(i);
+                        g.destroy();
+                    }
+                }
             }
         }
+    }
+
+    /// Release any resident ghost holding `ws` open (a window just
+    /// opened there, or the workspace went away).
+    fn release_resident(&mut self, ws: &str) {
+        let Some(i) = self
+            .ghosts
+            .iter()
+            .position(|g| g.resident && g.workspace.as_deref() == Some(ws))
+        else {
+            return;
+        };
+        let mut g = self.ghosts.remove(i);
+        log::info!("releasing resident ghost on {ws}");
+        g.destroy();
     }
 
     /// Open flow: the ghost raster is complete — swap the real window
@@ -1430,6 +1483,18 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                                     let line = line.trim_end();
                                     if let Some(ws) = line.strip_prefix("workspace>>") {
                                         state.on_view_change(ws.to_string());
+                                    } else if let Some(rest) = line.strip_prefix("openwindow>>") {
+                                        // ADDR,WS,CLASS,TITLE — a window
+                                        // opened on a resident's workspace:
+                                        // release the resident so the new
+                                        // window takes the full space.
+                                        if let Some(ws) = rest.split(',').nth(1) {
+                                            state.release_resident(ws);
+                                        }
+                                    } else if let Some(rest) =
+                                        line.strip_prefix("destroyworkspace>>")
+                                    {
+                                        state.release_resident(rest);
                                     }
                                 }
                             }
