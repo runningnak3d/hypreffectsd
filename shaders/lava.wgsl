@@ -175,20 +175,25 @@ fn vs(
         // edge between p 0.10 and 0.88.
         let rel_surf = clamp((surf - rect.y) / rect.w, 0.0, 1.0);
         let mp = sstep(0.10, 0.88, p);
-        let line = mix(rel_surf, 0.0, mp);
+        // per-column front: the line is irregular, some columns lead
+        let front_wobble = (fbm(vec2<f32>(uv.x * 4.0, t * 0.25)) - 0.5) * 0.05;
+        let line = mix(rel_surf, 0.0, mp) + front_wobble;
         let band = 0.10;                            // conversion band (rel units)
 
         // local melt: 0 above the band (intact), ramping 0->1 through
         // the band, 1 at/below the line (melted).
         let m = clamp((rel - line) / band + 1.0, 0.0, 1.0);
 
-        // collapse: band rows sag quadratically INTO the pool as the
-        // line arrives; melted rows lie on the surface (the pool
-        // fragment paints over the submerged strip).
+        // drip columns: sparse heavy streaks that sag deeper
+        let drip = sstep(0.72, 0.95, sin(uv.x * 43.0 + 1.7) * sin(uv.x * 11.0 - 0.6));
         let m2 = m * m;
         let wob = sin(row_y * 0.02 + t * 4.5 + uv.x * 6.0) * 5.0 * m;
 
-        out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, mix(row_y, surf, m2), 0.0));
+        // liquefaction: rows sink toward the pool, drip columns lead;
+        // the content DROOPS (sampled from above, features slide down)
+        let sag = clamp(m2 * (1.0 + drip * 0.6), 0.0, 1.0);
+        out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z + wob, mix(row_y, surf, sag), 0.0));
+        out.uv = vec2<f32>(uv.x, clamp(uv.y - m2 * 0.28, 0.0, 1.0));
         out.h = m;
         return out;
     }
@@ -203,9 +208,9 @@ fn vs(
         let life = fract(t * (0.45 + frac * 0.45) + phase);
         let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
         let cx = rect.x + (frac - 0.5) * rect.z * 0.92;
-        let rise = life * (70.0 + frac * 150.0) * flame_h;
+        let rise = life * (35.0 + frac * 70.0) * flame_h;
         let drift = sin(t * (1.2 + frac * 1.5) + phase) * 14.0 * life;
-        let size = (9.0 + frac * 20.0) * (0.35 + life * 1.1) * (1.25 - life);
+        let size = (5.0 + frac * 11.0) * (0.35 + life * 1.1) * (1.25 - life);
         out.pos = to_clip(vec3<f32>(
             cx + drift + uv.x * size,
             surf - rise - uv.y * size * 1.35,
@@ -306,13 +311,17 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let smp = textureSampleLevel(tex, samp, in.uv, 0.0);
         let sizzle = fbm(in.uv * 11.0 + vec2<f32>(t * 2.4, t * 0.7));
         var col = vec3<f32>(smp.rgb);
-        col = mix(col, col * vec3<f32>(0.55, 0.3, 0.12), sstep(0.15, 0.5, m));
-        let lava_col = mix(vec3<f32>(1.0, 0.38, 0.03), vec3<f32>(1.0, 0.85, 0.3), sizzle);
-        col = mix(col, lava_col * (0.85 + 0.8 * sizzle), sstep(0.45, 0.85, m));
-        col += vec3<f32>(1.0, 0.65, 0.15) * sstep(0.5, 0.85, m) * sizzle * 0.7;
-        // dissolve: noise breakup through the band, complete at the line
-        let dis = max(sstep(0.55, 0.95, m) * sstep(0.25, 0.85, sizzle), sstep(0.97, 1.0, m));
-        let a = clamp(smp.a * (1.0 - dis), 0.0, 1.0);
+        // heat arriving: content dims and dulls first
+        col *= 1.0 - 0.22 * sstep(0.08, 0.4, m);
+        // char: darken to deep ember red — gravity's work, not fire
+        col = mix(col, col * vec3<f32>(0.42, 0.12, 0.05) * (0.8 + 0.5 * sizzle), sstep(0.3, 0.68, m));
+        // brightness ONLY at the contact line — thin, not a band
+        let hot = sstep(0.8, 0.92, m) * (1.0 - sstep(0.92, 1.0, m));
+        col += vec3<f32>(1.0, 0.45, 0.08) * hot * (0.45 + 0.55 * sizzle);
+        // dissolve: noise breakup, complete at the line; melted mass
+        // thins out as it sinks (no brown block piling on the pool)
+        let dis = max(sstep(0.6, 0.95, m) * sstep(0.3, 0.8, sizzle), sstep(0.97, 1.0, m));
+        let a = clamp(smp.a * (1.0 - dis) * (1.0 - 0.45 * sstep(0.5, 0.85, m)), 0.0, 1.0);
         return vec4<f32>(col * a, a);
     }
 
@@ -330,8 +339,8 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let heat = clamp((1.0 - d) * (1.25 - life * 0.75), 0.0, 1.5);
         var col = mix(vec3<f32>(0.85, 0.10, 0.0), vec3<f32>(1.0, 0.55, 0.05), heat);
         col = mix(col, vec3<f32>(1.0, 0.95, 0.55), pow(heat, 3.0));
-        let fade = sstep(0.0, 0.10, life) * (1.0 - sstep(0.55, 1.0, life));
-        let a = clamp(body * fade * (1.0 - cool), 0.0, 1.0);
+        let fade = sstep(0.0, 0.10, life) * (1.0 - sstep(0.45, 0.85, life));
+        let a = clamp(body * fade * (1.0 - cool) * 0.7, 0.0, 1.0);
         return vec4<f32>(col * a, a);
     }
 
