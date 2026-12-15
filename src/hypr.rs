@@ -172,3 +172,32 @@ pub fn close_window(address: &str) -> Result<(), String> {
         address
     ))
 }
+
+/// Focus a workspace (the view follows; a real window gets keyboard).
+pub fn focus_workspace(ws: &str) -> Result<(), String> {
+    eval(&format!(
+        "hl.dispatch(hl.dsp.focus({{ workspace = '{}' }}))",
+        ws
+    ))
+}
+
+/// Focus the neighboring window in a direction (`up/down/left/right`).
+pub fn focus_direction(dir: &str) -> Result<(), String> {
+    eval(&format!(
+        "hl.dispatch(hl.dsp.focus({{ direction = '{}' }}))",
+        dir
+    ))
+}
+
+/// The newest mapped window of `class` (for ghost discovery: our own
+/// placeholder carries a unique app_id; `clients -j` is map-ordered so
+/// the last match is the newest).
+pub fn newest_window_by_class(class: &str) -> Option<WindowInfo> {
+    let out = hyprctl(&["clients", "-j"]).ok()?;
+    let v: Value = serde_json::from_slice(&out).ok()?;
+    v.as_array()?
+        .iter()
+        .filter_map(parse_window)
+        .filter(|w| w.class == class)
+        .next_back()
+}

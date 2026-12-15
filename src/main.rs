@@ -11,6 +11,7 @@
 
 mod anim;
 mod api;
+mod ghost;
 mod gpu;
 mod hypr;
 mod wayland;

@@ -33,10 +33,13 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{Event as FrameEvent, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
+
+use crate::ghost::{GhostWindow, GhostWmData, GHOST_APP_ID};
 
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
@@ -143,7 +146,13 @@ struct SiloEntry {
 enum AfterCapture {
     /// Storm at screen center: the window liquefies into the bottom
     /// portal and is killed at the end. (SUPER+Q.)
-    Close { address: String, workspace: String, duration: Duration },
+    Close {
+        address: String,
+        class: String,
+        workspace: String,
+        rect: Rect,
+        duration: Duration,
+    },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
 }
@@ -157,7 +166,7 @@ enum AnimAfter {
 }
 
 /// Per-session overlay state (also the sctk dispatch target).
-struct OverlayState {
+pub(crate) struct OverlayState {
     registry_state: RegistryState,
     output_state: OutputState,
     shm: Shm,
@@ -222,9 +231,27 @@ struct OverlayState {
 
     layer_closed: bool,
     shutdown: bool,
+    /// xdg_wm_base for the ghost placeholder toplevel.
+    wm_base: Option<XdgWmBase>,
+    /// wl_compositor (stored so the ghost can create its surface).
+    compositor: Option<CompositorState>,
+    /// The mapped ghost placeholder (if a ghost close is in flight).
+    ghost: Option<GhostWindow>,
+    /// The ghost-close chain: map ghost → wait tiled → kill target.
+    close_chain: Option<CloseChain>,
     /// Set when wgpu init failed inside a configure callback, so
     /// `run_session` can abort the session cleanly.
     gpu_error: Option<String>,
+}
+/// Ghost-close chain state (see execute_close).
+struct CloseChain {
+    address: String,
+    class: String,
+    /// The target's post-split rect (for direction-based refocus).
+    rect: Rect,
+    started: Instant,
+    checks: u8,
+    last: Instant,
 }
 
 impl OverlayState {
@@ -235,6 +262,13 @@ impl OverlayState {
         display_ptr: *mut std::ffi::c_void,
     ) -> Self {
         let shm = Shm::bind(globals, qh).expect("wl_shm unavailable");
+        let wm_base = match globals.bind(qh, 1..=5, GhostWmData) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log::warn!("xdg_wm_base unavailable: {e} — ghost placeholder disabled");
+                None
+            }
+        };
         let screencopy = match globals.bind(qh, 1..=3, CaptureManagerData) {
             Ok(m) => {
                 log::info!("screencopy manager bound");
@@ -276,6 +310,10 @@ impl OverlayState {
             restore_pending: false,
             pending_unhide: None,
             chain_started: None,
+            wm_base,
+            compositor: None,
+            ghost: None,
+            close_chain: None,
             layer_closed: false,
             shutdown: false,
             gpu_error: None,
@@ -410,6 +448,148 @@ impl OverlayState {
     /// Cancel the animation, restore the transparent idle frame and
     /// return the client that was waiting for "done". Any lifecycle
     /// tail (unhide / silo cleanup) executes here.
+    // -- ghost placeholder -------------------------------------------------
+
+    /// xdg_surface.configure for the ghost: ack and attach the
+    /// transparent buffer (the pool memory is kernel-zeroed).
+    pub(crate) fn ghost_configure(&mut self, serial: u32, qh: &QueueHandle<Self>) {
+        let Some(g) = self.ghost.as_mut() else { return };
+        g.configure(serial, &self.shm, qh);
+        if g.mapped {
+            log::debug!("ghost mapped ({}x{})", g.width.max(320), g.height.max(320));
+        }
+    }
+
+    pub(crate) fn ghost_resize(&mut self, width: i32, height: i32) {
+        if let Some(g) = self.ghost.as_mut() {
+            g.width = width;
+            g.height = height;
+        }
+    }
+
+    pub(crate) fn ghost_closed(&mut self) {
+        log::warn!("ghost was closed by the compositor");
+        // Tear our side down as well so the surface cannot linger.
+        self.destroy_ghost();
+    }
+
+    /// Map the ghost placeholder next to the dying target.
+    fn map_ghost(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
+        let Some(wm) = self.wm_base.as_ref() else {
+            return Err("xdg_wm_base not bound".into());
+        };
+        let Some(comp) = self.compositor.as_ref() else {
+            return Err("wl_compositor not bound".into());
+        };
+        self.ghost =
+            Some(GhostWindow::map(comp, wm, qh).map_err(|e| format!("ghost map: {e}"))?);
+        Ok(())
+    }
+
+    /// Tear the ghost down (unmap + release the tile).
+    fn destroy_ghost(&mut self) {
+        if let Some(mut g) = self.ghost.take() {
+            g.destroy();
+        }
+    }
+
+    /// Advance the close chain: once the ghost is mapped and tiled
+    /// (discovered via a clients query — one blocking check per tick,
+    /// capped), kill the target; the ghost holds the exact footprint
+    /// from that instant, so nothing reflows during the pour. If the
+    /// ghost never shows up, fall back to the proven kill-under-sheet.
+    fn tick_close_chain(&mut self) {
+        // Copy the chain's identity out so `self` can be mutated freely
+        // below (ghost teardown, anim cancel).
+        let (address, class, target_rect, age) = {
+            let Some(chain) = self.close_chain.as_mut() else { return };
+            let age = chain.started.elapsed();
+            if age < Duration::from_millis(120)
+                || chain.last.elapsed() < Duration::from_millis(80)
+            {
+                return;
+            }
+            chain.last = Instant::now();
+            chain.checks += 1;
+            (chain.address.clone(), chain.class.clone(), chain.rect.clone(), age)
+        };
+
+        let mapped = self.ghost.as_ref().map(|g| g.mapped).unwrap_or(false);
+        let storm_ws = self.storm_ws.clone();
+        let ghost_on_ws = if mapped {
+            hypr::newest_window_by_class(GHOST_APP_ID)
+                .filter(|w| Some(&w.workspace) == storm_ws.as_ref())
+        } else {
+            None
+        };
+
+        if let Some(w) = ghost_on_ws {
+            if let Some(g) = self.ghost.as_mut() {
+                g.address = Some(w.address.clone());
+            }
+            // The ghost stole focus on map. Put it back on the target
+            // (they are adjacent by construction — the ghost split the
+            // target's tile) and verify, because `close` seems to fall
+            // back to the focused window when its address lookup
+            // flakes, and closing the ghost would hold NOTHING.
+            let dir = direction_between(&w.rect, &target_rect);
+            let _ = hypr::focus_direction(&dir);
+            let focused = hypr::focused_window()
+                .map(|f| f.class == class)
+                .unwrap_or(false);
+            if !focused {
+                // Could not hand focus back: destroy the ghost (focus
+                // falls to the neighbor) and degrade to the old flow.
+                log::warn!("close: could not refocus target; destroying ghost");
+                self.destroy_ghost();
+            }
+            log::info!("close: ghost {} holds the tile; vanishing target", w.address);
+            let ok = hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
+            if !ok {
+                // One more verified try, then give up loudly: never
+                // claim success for a window that is still there.
+                for _ in 0..2 {
+                    log::warn!("close: target {} survived; retrying", address);
+                    let ok2 =
+                        hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
+                    if ok2 {
+                        break;
+                    }
+                }
+            }
+            let still = hypr::window_by_address(&address).is_ok();
+            if still {
+                log::error!("close: {} still tiled after retries; cancelling storm", address);
+                self.close_chain = None;
+                let notify = self.stop_anim();
+                if let Some(s) = notify {
+                    api::respond(&s, &api::err_response(&format!("could not close {address}")));
+                }
+                return;
+            }
+            // Focus fell to the ghost on the target's death — hand it
+            // to a real window on the workspace.
+            if let Some(ws) = &storm_ws {
+                let _ = hypr::focus_workspace(ws);
+            }
+            self.close_chain = None;
+            return;
+        }
+
+        if age > Duration::from_millis(700) {
+            log::warn!("close: ghost never tiled; falling back to kill-under-sheet");
+            let ok = hypr::close_window(&address).is_ok() && wait_for_window(&address, None);
+            if !ok {
+                log::warn!("close: target {} survived the fallback vanish", address);
+            }
+            if let Some(ws) = &storm_ws {
+                let _ = hypr::focus_workspace(ws);
+            }
+            self.destroy_ghost();
+            self.close_chain = None;
+        }
+    }
+
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
         self.storm_ws = None;
@@ -522,7 +702,7 @@ impl OverlayState {
                 pending.y_invert = (u32::from(flags) & 1) != 0;
             }
             FrameEvent::Ready { .. } => {
-                if let Err(e) = self.finish_capture() {
+                if let Err(e) = self.finish_capture(qh) {
                     self.fail_capture(&format!("upload failed: {e}"));
                 }
             }
@@ -581,7 +761,7 @@ impl OverlayState {
     }
 
     /// Ready: read the SHM pixels, upload, store, answer the client.
-    fn finish_capture(&mut self) -> Result<(), String> {
+    fn finish_capture(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
         let Some(mut pending) = self.pending.take() else { return Ok(()) };
         let Some((format, width, height, stride)) = pending.shm else {
             return Err("no shm format announced".into());
@@ -637,8 +817,16 @@ impl OverlayState {
         // the client's `done` comes at the end of the storm instead.
         let chained = self.after_capture.take();
         match chained {
-            Some(AfterCapture::Close { address, workspace, duration }) => {
-                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
+            Some(AfterCapture::Close {
+                address,
+                class,
+                workspace,
+                rect,
+                duration,
+            }) => {
+                if let Err(e) =
+                    self.execute_close(&pending, address, class, workspace, rect, duration, qh)
+                {
                     log::warn!("close chain failed: {e}");
                 }
             }
@@ -681,6 +869,9 @@ impl OverlayState {
                 log::info!("lifecycle: dropped {address} from storm");
                 self.textures.remove(&tex_id);
                 self.silo.retain(|s| s.address != address);
+                // The ghost's job is done — release the tile (the
+                // reflow this causes is the one visible motion).
+                self.destroy_ghost();
             }
         }
     }
@@ -738,8 +929,11 @@ impl OverlayState {
         &mut self,
         pending: &PendingCapture,
         address: String,
+        class: String,
         workspace: String,
+        rect: Rect,
         duration: Duration,
+        qh: &QueueHandle<Self>,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
             Some(e) => e.tex.texture.clone(),
@@ -771,8 +965,27 @@ impl OverlayState {
         // auto-switch is part of the close and the pour keeps playing.
         self.storm_ws = Some(workspace);
         self.storm_ws_emptied = false;
-        // 2. Kill the real window under the identical sheet — verified,
-        //    one retry. The close fade is hidden by the sheet.
+        // 2. Hold the tile: map the ghost while the identical sheet
+        //    covers the target (dwindle splits the focused tile, so it
+        //    lands inside the old rect — invisible), then the chain
+        //    kills the target and the ghost inherits the exact
+        //    footprint: nothing reflows until the storm ends. Any
+        //    failure falls back to the proven kill-under-sheet.
+        let ghost_ok = self.map_ghost(qh).is_ok();
+        if ghost_ok {
+            self.close_chain = Some(CloseChain {
+                address: address.clone(),
+                class,
+                rect,
+                started: Instant::now(),
+                checks: 0,
+                last: Instant::now(),
+            });
+            self.after_anim = Some(AnimAfter::Drop { address: address.clone(), tex_id: pending.tex_id });
+            return Ok(());
+        }
+        // 2b. Fallback: kill under the sheet — verified, one retry.
+        log::warn!("close: ghost unavailable; killing under the sheet");
         let mut gone = hypr::close_window(&address).is_ok()
             && wait_for_window(&address, None);
         if !gone {
@@ -921,6 +1134,23 @@ fn focused_output() -> Option<(String, Rect)> {
     None
 }
 
+/// Dominant-axis direction from rect `from`'s center to `to`'s — for
+/// direction-based focus (the ghost and the target are adjacent by
+/// construction).
+fn direction_between(from: &Rect, to: &Rect) -> &'static str {
+    let fc = (from.x + from.w as i32 / 2, from.y + from.h as i32 / 2);
+    let tc = (to.x + to.w as i32 / 2, to.y + to.h as i32 / 2);
+    let dx = tc.0 - fc.0;
+    let dy = tc.1 - fc.1;
+    if dx.abs() >= dy.abs() {
+        if dx > 0 { "right" } else { "left" }
+    } else if dy > 0 {
+        "down"
+    } else {
+        "up"
+    }
+}
+
 /// Poll until the window is where the flow needs it. `want = None`
 /// waits for it to be unmapped (close); `Some(ws)` waits for it to
 /// land on that workspace (silo). The bridge needs a beat to process
@@ -1002,6 +1232,7 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
     // Sys wayland backend: raw wl_display pointer for the wgpu surface.
     let display_ptr = conn.backend().display_ptr() as *mut std::ffi::c_void;
     let mut state = OverlayState::new(&globals, &qh, surface.clone(), display_ptr);
+    state.compositor = Some(compositor.clone());
 
     // Let output names arrive so the focused output can be matched below.
     queue.roundtrip(&mut state).map_err(|e| format!("initial roundtrip failed: {e}"))?;
@@ -1183,6 +1414,9 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         {
             log::warn!("frame render failed: {e}");
         }
+
+        // Ghost-close chain: map-verify-kill (see execute_close).
+        state.tick_close_chain();
 
         // Idle-restore retry: a failed stop_anim restore means the
         // overlay is still showing a stale storm frame — retry every
@@ -1379,7 +1613,9 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
+                        class: win.class,
                         workspace: win.workspace,
+                        rect: win.rect,
                         duration,
                     });
                 }
