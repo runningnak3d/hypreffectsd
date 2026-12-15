@@ -116,6 +116,9 @@ pub struct Gpu {
     /// the vertex stage reads when style == Cloth.
     tornado_layout: wgpu::BindGroupLayout,
     cloth_buf: wgpu::Buffer,
+    /// 1x1 transparent texture for effects that never sample their
+    /// capture (the lava pool ignores it).
+    pub dummy_tex: wgpu::Texture,
 
     /// Lazily-built storm assets (shared across tornado animations —
     /// the parametric mesh never changes, animation lives in uniforms).
@@ -341,6 +344,17 @@ pub unsafe fn create_gpu(
         ],
     });
 
+    let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hypreffectsd-dummy-tex"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
     Ok(Gpu {
         adapter,
         device,
@@ -357,6 +371,7 @@ pub unsafe fn create_gpu(
         sampler,
         tornado_layout,
         cloth_buf,
+        dummy_tex,
         tornado: None,
     })
 }
@@ -712,6 +727,11 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
 }
 
 impl Gpu {
+    /// Accessor for animations that need a texture handle.
+    pub fn dummy_tex(&self) -> &wgpu::Texture {
+        &self.dummy_tex
+    }
+
     /// Build (once) the storm mesh + pipelines.
     fn tornado_assets(&mut self) -> &TornadoAssets {
         if self.tornado.is_none() {

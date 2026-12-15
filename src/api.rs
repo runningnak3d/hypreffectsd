@@ -138,6 +138,13 @@ pub enum Request {
         #[serde(default)]
         params: Option<TornadoParams>,
     },
+    /// Fullscreen steady-state lava pool (the look-dev rig for the
+    /// melt effect: no window, no melting, just the pool to tune).
+    Puddle {
+        /// How long the pool stays up.
+        #[serde(default = "default_puddle_duration_ms")]
+        duration_ms: u64,
+    },
     /// Cancel any running animation.
     Stop,
     /// Storm-close: capture the focused window, teleport it to the
@@ -183,6 +190,10 @@ fn default_duration_ms() -> u64 {
 /// mode can pass an explicit duration per command (ms).
 fn default_close_duration_ms() -> u64 {
     2000
+}
+
+fn default_puddle_duration_ms() -> u64 {
+    20000
 }
 
 #[derive(Debug, Deserialize)]

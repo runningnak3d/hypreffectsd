@@ -11,6 +11,7 @@
 
 pub mod cloth;
 pub mod flash;
+pub mod pool;
 pub mod ghost;
 pub mod tornado;
 

@@ -273,6 +273,10 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     }
 
     if (kind < 1.5) {
+        // Pool-only look-dev mode: the sheet is muted.
+        if (lv.extra.x > 0.5) {
+            return vec4<f32>(0.0);
+        }
         // Melt shading by LOCAL melt amount m (in.h):
         //   m 0.0-0.25  scorch — content darkens and chars
         //   m 0.25-0.6  molten — lava glow takes over the pixels
@@ -297,6 +301,10 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     }
 
     if (kind < 2.5) {
+        // Pool-only look-dev mode: flames muted.
+        if (lv.extra.x > 0.5) {
+            return vec4<f32>(0.0);
+        }
         // Flame billboard: white-yellow core -> orange -> red, fading
         // in fast and out late, flickering with noise; dies at cool.
         let life = in.aux.y;
