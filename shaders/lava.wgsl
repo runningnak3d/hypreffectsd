@@ -66,9 +66,21 @@ fn to_clip(p: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(nx, ny, 0.0, 1.0);
 }
 
-// the pool surface line wobbles as it flows
-fn pool_surface(x: f32, t: f32) -> f32 {
-    return lv.geom.y
+// How full the puddle is, 0..1: rises from 85% of the window height
+// to its 15% as the window melts into it. This ONE curve is the
+// puddle surface AND the melt front — they are the same line.
+fn fill_amount(p: f32) -> f32 {
+    return sstep(0.15, 0.75, p);
+}
+
+// The puddle surface line (y in buffer px): wobbles as it flows.
+// Lives at the bottom of the melting window's own rect.
+fn pool_surface_y(p: f32) -> f32 {
+    return lv.rect.y + lv.rect.w * (0.85 - 0.70 * fill_amount(p));
+}
+
+fn pool_surface(x: f32, p: f32, t: f32) -> f32 {
+    return pool_surface_y(p)
         + sin(x * 0.02 + t * 2.2) * 5.0
         + (fbm(vec2<f32>(x * 0.01, t * 0.6)) - 0.5) * 10.0;
 }
@@ -98,66 +110,71 @@ fn vs(
     out.uv = uv;
 
     if (kind < 0.5) {
-        // POOL: rises from the bottom edge, spreads as it heats, the
-        // surface line waves. Sinks back away at cool-down.
-        // the pool SWELLS upward as the melt feeds it
-        let feed = sstep(0.10, 0.70, p) * 70.0 * (1.0 - cool);
-        let form_gate = sstep(0.02, 0.22, p) * (1.0 - cool);
-        let spread = (0.75 + 0.35 * sstep(0.10, 0.70, p)) * lv.params2.x;
-        let half_w = lv.geom.z * spread;
-        let bottom = lv.geom.w + 30.0;
-        let surf = pool_surface(lv.geom.x, t) - feed
-                 + (1.0 - form_gate) * 80.0 + cool * 60.0;
-        let x = lv.geom.x + (uv.x - 0.5) * 2.0 * half_w;
-        let wave = (sin(uv.x * 9.0 + t * 2.2) + sin(uv.x * 17.0 - t * 3.1) * 0.5)
-                 * 7.0 * form_gate * (1.0 - uv.y);
-        let y = surf + uv.y * (bottom - surf) + wave;
+        // PUDDLE: a lava lake at the bottom of the melting window's
+        // own rect. It FILLS UP as the window liquefies into it — the
+        // surface climbs from 85% of the window height to 15% — and
+        // sinks away at cool-down.
+        let rect = lv.rect;
+        let surface = pool_surface_y(p);
+        let bottom = rect.y + rect.w + 8.0;
+        let form_gate = sstep(0.02, 0.18, p) * (1.0 - cool);
+        let x = rect.x - 14.0 + uv.x * (rect.z + 28.0);
+        let wave = (sin(uv.x * 11.0 + t * 2.4) + sin(uv.x * 19.0 - t * 3.3) * 0.5)
+                 * 6.0 * (1.0 - uv.y);
+        let y = surface + uv.y * (bottom - surface) + wave;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
-        out.h = form_gate;
+        out.h = fill_amount(p);
         return out;
     }
 
     if (kind < 1.5) {
-        // MELTING SHEET — a transformation, not a flow. The window
-        // STAYS PUT; a molten front climbs it bottom-up; everything
-        // below the front has turned to lava (the fragment stage does
-        // the conversion). No sag, no tail — the only geometry is a
-        // 3px liquid shimmer and small drips on a few columns.
-        // out.h = local melt amount for the fragment.
+        // MELTING SHEET — the window liquefies INTO the puddle. The
+        // puddle's surface line is the melt front: rows below it are
+        // consumed (pulled onto the surface; the pool fragment paints
+        // that region as lava); rows just above it SAG toward it like
+        // heated taffy. out.h = local melt amount.
         let rect = lv.rect;
-        let melt_rate = lv.params.w;
-        let melt_p = sstep(0.10, 0.72, p * melt_rate);
+        let front = pool_surface_y(p);
         let row_y = rect.y + uv.y * rect.w;
-        let melt_front = rect.y + rect.w * (0.15 + 0.95 * melt_p) - 6.0;
-        let below = row_y - melt_front;
-        let total = sstep(0.70, 0.88, p);
-        let m = clamp(below / (rect.w * 0.22) + total, 0.0, 1.0);
+        let band = rect.w * 0.30;
+        let above = front - row_y;
 
-        let shimmer = sin(uv.y * 10.0 + t * 5.0 + uv.x * 7.0) * 3.0 * m;
+        if (above < 0.0) {
+            // consumed: collapse onto the puddle surface (the pool
+            // fragment paints this region as lava).
+            out.pos = to_clip(vec3<f32>(rect.x + uv.x * rect.z, front + 2.0, 0.0));
+            out.h = 1.0;
+            return out;
+        }
+
+        let m = clamp(1.0 - above / band, 0.0, 1.0);
+        // SAG toward the puddle, quadratic — liquid gravity.
+        let sag = m * m * above * 0.85;
+        // liquid shimmer
+        let wob = sin(uv.y * 10.0 + t * 4.6 + uv.x * 7.0) * 4.0 * m;
+        // small drips
         let col_h = fract(sin((floor(uv.x * 7.0) + 1.7) * 91.17) * 43758.55);
-        let is_drip = step(0.7, col_h);
-        let drip = is_drip * m * (rect.w * 0.10) * col_h;
+        let drip = step(0.72, col_h) * m * above * 0.35 * col_h;
 
-        let x = rect.x + uv.x * rect.z + shimmer;
-        let y = row_y + drip;
+        let x = rect.x + uv.x * rect.z + wob;
+        let y = row_y + sag + drip;
         out.pos = to_clip(vec3<f32>(x, y, 0.0));
         out.h = m;
         return out;
     }
 
     if (kind < 2.5) {
-        // FLAMES: billboards rising off the pool, flickering. aux =
-        // (phase, frac); life loops 0..1 per flame. They die down at
-        // cool-down.
+        // FLAMES: billboards rising off the puddle surface, flickering;
+        // die down at cool-down.
+        let rect = lv.rect;
         let phase = aux.x;
         let frac = aux.y;
         let flame_h = lv.params2.y;
         let life = fract(t * (0.45 + frac * 0.45) + phase);
-        let half_w = lv.geom.z * (0.85 + 0.15 * sstep(0.10, 0.60, p)) * lv.params2.x;
-        let cx = lv.geom.x + (frac - 0.5) * 2.0 * half_w * 0.92;
-        let surf = pool_surface(cx, t);
-        let rise = life * (80.0 + frac * 170.0) * flame_h;
-        let drift = sin(t * (1.2 + frac * 1.5) + phase) * 15.0 * life;
+        let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
+        let cx = rect.x + (frac - 0.5) * rect.z * 0.92;
+        let rise = life * (70.0 + frac * 150.0) * flame_h;
+        let drift = sin(t * (1.2 + frac * 1.5) + phase) * 14.0 * life;
         let size = (9.0 + frac * 20.0) * (0.35 + life * 1.1) * (1.25 - life);
         out.pos = to_clip(vec3<f32>(
             cx + drift + uv.x * size,
