@@ -56,6 +56,7 @@ const UNHIDE_LEAD: Duration = Duration::from_millis(250);
 const TOK_WAYLAND: usize = 0;
 const TOK_API: usize = 1;
 const TOK_CLIENT: usize = 2;
+const TOK_HYPR: usize = 3;
 
 /// The idle color: fully transparent, zero GPU work.
 const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
@@ -74,6 +75,11 @@ pub enum LoopExit {
 /// State that survives wayland reconnects (owned by `main`).
 pub struct Core {
     pub listener: UnixListener,
+    /// Hyprland event socket (socket2) — view-workspace changes.
+    pub hypr_events: Option<UnixStream>,
+    /// Partial line from `hypr_events` (events are \n-delimited and a
+    /// read may end mid-line).
+    hypr_buf: String,
     /// Client whose request is still being read.
     client: Option<UnixStream>,
     /// Accumulated request bytes for `client`.
@@ -88,6 +94,8 @@ impl Core {
     pub fn new(listener: UnixListener) -> Self {
         Self {
             listener,
+            hypr_events: None,
+            hypr_buf: String::new(),
             client: None,
             buf: Vec::with_capacity(1024),
             eof: false,
@@ -135,7 +143,7 @@ struct SiloEntry {
 enum AfterCapture {
     /// Storm at screen center: the window liquefies into the bottom
     /// portal and is killed at the end. (SUPER+Q.)
-    Close { address: String, duration: Duration },
+    Close { address: String, workspace: String, duration: Duration },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
 }
@@ -190,6 +198,18 @@ struct OverlayState {
     after_capture: Option<AfterCapture>,
     /// Chain: animation just finished → drop the silo record + tex.
     after_anim: Option<AnimAfter>,
+    /// The workspace the user is looking at (socket2 `workspace>>`
+    /// events). The overlay is scoped: a storm bound to workspace X
+    /// only draws while the view is on X.
+    view_ws: Option<String>,
+    /// The workspace the running storm belongs to (set when the anim
+    /// starts, cleared when it ends).
+    storm_ws: Option<String>,
+    /// The storm's workspace has no windows left — closing a
+    /// workspace's last window auto-switches the view, and the pour is
+    /// the transition itself, so the overlay keeps playing through
+    /// that specific switch.
+    storm_ws_emptied: bool,
     /// The idle (transparent) frame failed to restore — retry every
     /// poll tick until it sticks. A frozen overlay (stale storm frame
     /// stuck on screen for minutes) is the alternative; never allow it.
@@ -250,6 +270,9 @@ impl OverlayState {
             silo: Vec::new(),
             after_capture: None,
             after_anim: None,
+            view_ws: hypr::view_workspace().ok(),
+            storm_ws: None,
+            storm_ws_emptied: false,
             restore_pending: false,
             pending_unhide: None,
             chain_started: None,
@@ -282,6 +305,37 @@ impl OverlayState {
         self.pending.as_ref().map(|p| p.started + CAPTURE_TIMEOUT)
     }
 
+    /// Should the running storm draw right now? The overlay is scoped
+    /// to the storm's workspace: hidden while the user is looking
+    /// elsewhere, visible when they return — and it keeps playing
+    /// through the auto-switch that happens when the storm's workspace
+    /// just emptied (closing its last window: the pour IS the
+    /// transition). Anything unknown fails open (draw).
+    fn storm_visible(&self) -> bool {
+        match (&self.storm_ws, &self.view_ws) {
+            (Some(sws), Some(vws)) => sws == vws || self.storm_ws_emptied,
+            _ => true,
+        }
+    }
+
+    /// View moved (socket2 `workspace>>NAME`). Re-evaluate whether the
+    /// storm's workspace has emptied since — that check decides hidden
+    /// vs keep-playing on the next rendered frame.
+    fn on_view_change(&mut self, ws: String) {
+        self.view_ws = Some(ws);
+        if self.storm_ws.is_some() {
+            self.storm_ws_emptied = !hypr::workspace_has_windows(
+                self.storm_ws.as_deref().unwrap_or_default(),
+            );
+            log::debug!(
+                "view -> {}; storm ws {}, emptied={}",
+                self.view_ws.as_deref().unwrap_or_default(),
+                self.storm_ws.as_deref().unwrap_or_default(),
+                self.storm_ws_emptied
+            );
+        }
+    }
+
     /// Render whatever the active animation wants right now (transparent
     /// when idle). One commit per dirty frame, nothing else.
     fn render_current_frame(&mut self) -> Result<(), String> {
@@ -290,9 +344,16 @@ impl OverlayState {
         }
         let (w, h) = self.buffer_size();
         let mut ops: Vec<DrawOp> = Vec::new();
+        let visible = self.storm_visible();
         self.anim
             .as_mut()
-            .map(|a| a.frame(&mut ops, self.anim_start.elapsed()))
+            .map(|a| {
+                if visible {
+                    a.frame(&mut ops, self.anim_start.elapsed())
+                } else {
+                    false
+                }
+            })
             .unwrap_or(false);
         if ops.is_empty() {
             ops.push(DrawOp::Clear(TRANSPARENT));
@@ -351,6 +412,8 @@ impl OverlayState {
     /// tail (unhide / silo cleanup) executes here.
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
+        self.storm_ws = None;
+        self.storm_ws_emptied = false;
         self.run_pending_unhide();
         if self.gpu.is_some() {
             match self.render_current_frame() {
@@ -574,8 +637,8 @@ impl OverlayState {
         // the client's `done` comes at the end of the storm instead.
         let chained = self.after_capture.take();
         match chained {
-            Some(AfterCapture::Close { address, duration }) => {
-                if let Err(e) = self.execute_close(&pending, address, duration) {
+            Some(AfterCapture::Close { address, workspace, duration }) => {
+                if let Err(e) = self.execute_close(&pending, address, workspace, duration) {
                     log::warn!("close chain failed: {e}");
                 }
             }
@@ -675,6 +738,7 @@ impl OverlayState {
         &mut self,
         pending: &PendingCapture,
         address: String,
+        workspace: String,
         duration: Duration,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
@@ -701,6 +765,12 @@ impl OverlayState {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
+        // The storm is scoped to the target window's workspace: hidden
+        // if the view goes elsewhere (and re-shown when it returns) —
+        // unless that workspace has emptied, in which case the view's
+        // auto-switch is part of the close and the pour keeps playing.
+        self.storm_ws = Some(workspace);
+        self.storm_ws_emptied = false;
         // 2. Kill the real window under the identical sheet — verified,
         //    one retry. The close fade is hidden by the sheet.
         let mut gone = hypr::close_window(&address).is_ok()
@@ -768,6 +838,8 @@ impl OverlayState {
             }
             return Err(e);
         }
+        self.storm_ws = Some(workspace.clone());
+        self.storm_ws_emptied = false;
         self.silo.push(SiloEntry {
             address,
             workspace,
@@ -819,7 +891,13 @@ impl OverlayState {
             address: entry.address.clone(),
             tex_id: entry.tex_id,
         });
-        self.begin_anim(Box::new(anim), notify)
+        let ws = entry.workspace.clone();
+        let started = self.begin_anim(Box::new(anim), notify);
+        if started.is_ok() {
+            self.storm_ws = Some(ws);
+            self.storm_ws_emptied = false;
+        }
+        started
     }
 }
 
@@ -971,6 +1049,19 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
 
     // --- event loop -------------------------------------------------------
     let mut core = Core::new(listener);
+    // Hyprland's event socket: view-workspace changes scope the overlay.
+    match hypr::event_socket_path()
+        .map_err(|e| format!("hypr event socket: {e}"))
+        .and_then(|p| {
+            std::os::unix::net::UnixStream::connect(&p)
+                .map_err(|e| format!("connect {}: {e}", p.display()))
+        }) {
+        Ok(stream) => {
+            let _ = stream.set_nonblocking(true);
+            core.hypr_events = Some(stream);
+        }
+        Err(e) => log::warn!("{e}; overlay will not scope to workspaces"),
+    }
     let poller = Poller::new().map_err(|e| format!("poller: {e}"))?;
     // SAFETY: both fds are owned by this session (wayland connection +
     // API listener) and outlive the poller registrations.
@@ -978,6 +1069,10 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         .map_err(|e| format!("register wayland fd: {e}"))?;
     unsafe { poller.add(&core.listener, Event::readable(TOK_API)) }
         .map_err(|e| format!("register api fd: {e}"))?;
+    if let Some(hypr) = core.hypr_events.as_ref() {
+        unsafe { poller.add(hypr, Event::readable(TOK_HYPR)) }
+            .map_err(|e| format!("register hypr event fd: {e}"))?;
+    }
     let mut events = Events::with_capacity(std::num::NonZeroUsize::new(8).unwrap());
 
     let exit = loop {
@@ -997,6 +1092,11 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
             poller
                 .modify(client, Event::readable(TOK_CLIENT))
                 .map_err(|e| format!("rearm client: {e}"))?;
+        }
+        if let Some(hypr) = core.hypr_events.as_ref() {
+            poller
+                .modify(hypr, Event::readable(TOK_HYPR))
+                .map_err(|e| format!("rearm hypr events: {e}"))?;
         }
 
         // Block until: wayland traffic, API traffic, or a deadline
@@ -1051,6 +1151,28 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                     Err(e) => log::warn!("accept failed: {e}"),
                 },
                 TOK_CLIENT => handle_client(&mut core, &mut state),
+                TOK_HYPR => {
+                    // Hyprland events, \n-delimited; a read can end
+                    // mid-line, so buffer across reads.
+                    let mut buf = [0u8; 4096];
+                    if let Some(stream) = core.hypr_events.as_mut() {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {}
+                            Ok(n) => {
+                                core.hypr_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                while let Some(pos) = core.hypr_buf.find('\n') {
+                                    let line: String = core.hypr_buf.drain(..=pos).collect();
+                                    let line = line.trim_end();
+                                    if let Some(ws) = line.strip_prefix("workspace>>") {
+                                        state.on_view_change(ws.to_string());
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(e) => log::warn!("hypr event socket read: {e}"),
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1257,6 +1379,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     state.chain_started = Some(Instant::now());
                     state.after_capture = Some(AfterCapture::Close {
                         address: win.address,
+                        workspace: win.workspace,
                         duration,
                     });
                 }
