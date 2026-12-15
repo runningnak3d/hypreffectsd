@@ -251,18 +251,30 @@ fn vs(
     let row_cx = rect.x + rect.z * 0.5;
 
     // The tail: rows flow toward the drain with an S-wobble.
-    let wob = sin(eased * 7.0 + gy * 5.0 + t * 3.0) * 30.0 * eased;
+    let wob = sin(eased * 9.0 + gy * 5.0 + t * 3.4) * 45.0 * eased;
 
     // Row center travels to the drain x; width narrows into the neck.
     let cx = mix(row_cx, st.geom.x, eased) + wob;
-    let half_w = mix(rect.z * 0.5, mouth_r(p) * 0.18, eased) * (1.0 - 0.25 * eased);
+    let half_w = mix(rect.z * 0.5, mouth_r(p) * 0.14, eased) * (1.0 - 0.25 * eased);
     // Row y bends down to the drain, accelerating into the throat.
     let ty = mix(row_y, st.geom.w + 6.0, eased * eased);
 
     // Corner position within the narrowing row.
     let x = cx + (uv.x - 0.5) * 2.0 * half_w;
     // Ripple along the tail.
-    let ripple = sin(gy * 26.0 - sweep * 20.0 + uv.x * 4.0) * 10.0 * eased * (1.0 - eased) * 4.0;
+    let ripple = sin(gy * 26.0 - sweep * 20.0 + uv.x * 4.0) * 14.0 * eased * (1.0 - eased) * 4.0;
+
+    // The whole sheet starts to CORKSCREW while still flat: rotate the
+    // rows around the sheet center as the pull advances — the pour
+    // reads as spinning into the drain from the first frames.
+    let sheet_c = vec2<f32>(rect.x + rect.z * 0.5, rect.y + rect.w * 0.5);
+    let rot = eased * 0.55;
+    let rel_x = x + ripple - sheet_c.x;
+    let rel_y = ty - sheet_c.y;
+    let cs = cos(rot);
+    let sn = sin(rot);
+    let fx = sheet_c.x + rel_x * cs - rel_y * sn;
+    let fty = sheet_c.y + rel_x * sn + rel_y * cs;
 
     // THE TWIST: as a row's pour completes it wraps around the funnel
     // axis — the sheet corkscrews into the drain like ribbon around a
@@ -271,10 +283,10 @@ fn vs(
     // different heights wrap at different funnel depths, forming a
     // spiral staircase into the throat. aux.y carries the wrap amount
     // to the fragment stage (far side of the wrap dims).
-    let wrap = sstep(0.30, 0.95, eased);
-    let h_row = mix(0.85, 0.06, eased);
-    let th = (uv.x - 0.5) * 6.2831853 * (1.7 * wrap + 0.4)
-           + t * 2.2 * wrap
+    let wrap = sstep(0.15, 0.88, eased);
+    let h_row = mix(0.85, 0.06, pow(eased, 1.35));
+    let th = (uv.x - 0.5) * 6.2831853 * (2.6 * wrap + 0.5)
+           + t * 3.2 * wrap
            + 3.14159265 * wrap;
     let rr = funnel_radius(h_row, mouth_r(p), form, collapse) * (1.0 + 0.12 * wrap);
     let axc = axis_x(h_row, t, st.params.y, form);
@@ -283,7 +295,7 @@ fn vs(
         axc + rr * cos(th),
         yc + sin(th * 2.0) * rr * 0.10,
         rr * sin(th));
-    let flat = vec3<f32>(x + ripple, ty + shadow_drop, eased * 40.0);
+    let flat = vec3<f32>(fx, fty + shadow_drop, eased * 40.0);
     out.pos = to_clip(mix(flat, helix, wrap));
     out.aux = vec2<f32>(kind, wrap);
     out.uv = uv;
