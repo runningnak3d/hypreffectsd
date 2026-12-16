@@ -22,7 +22,7 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = "31.0.1"
 
 [build-dependencies]
-naga = "31.0.1"
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [dev-dependencies]
 naga = "31.0.1"

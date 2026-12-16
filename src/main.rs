@@ -145,6 +145,13 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
+        Some("tidal") => {
+            let mut req = json!({"cmd": "close", "effect": "tidal"});
+            if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
         Some("stash") => {
             let mut req = json!({"cmd": "stash"});
             if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {

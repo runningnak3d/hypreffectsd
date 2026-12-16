@@ -3,8 +3,9 @@
 **A GPU animation overlay daemon for Hyprland.** A transparent fullscreen
 overlay lives above your desktop; a Wayland client captures windows with
 screencopy and replays their pixels through WGSL shaders. Windows don't
-close — they are **sucked into a tornado, corkscrewing into a drain**, or
-they **melt into a pool of lava** while flames lick off the crust —
+close — they are **sucked into a tornado, corkscrewing into a drain**,
+**melt into a pool of lava** while flames lick off the crust, or are
+**washed away by a tidal wave** crashing in from the monitor's far edge —
 while an invisible ghost placeholder holds their tile so the layout never
 moves.
 
@@ -114,6 +115,29 @@ you can tune the crust without melting a window every time.
 
 ---
 
+## The tidal wave
+
+The third close style (`tidal` on the socket). A breaking wave sweeps
+horizontally across the closing window: a curling crest with a ragged
+white foam band, the content behind it refracting through the water,
+tinting blue-teal and dissolving, then the whole body drains off the
+bottom edge. Spray droplets arc ahead of the crest.
+
+**Direction rule** — the wave enters from the monitor edge *farther*
+from the closing window and crashes onto the near edge:
+
+- lone window: the gaps tie, so the entry side is a coin flip
+- two windows 50/50: the left window's wave comes from the right
+  (and vice versa) — it washes in from the neighbor's side
+- many windows: it enters at the far monitor edge and sweeps across
+  the row toward the crowded near edge
+
+No layout detection needed: `gap_left = rect.x`,
+`gap_right = W - (rect.x + rect.w)` and the shader picks the wider
+one — the geometry *is* the neighbor logic.
+
+---
+
 ## Install
 
 ```sh
@@ -152,6 +176,8 @@ hypreffectsd close                 # storm the focused window (2000ms)
 hypreffectsd close 700             # quick version
 hypreffectsd lava                  # lava close: pool + melt + flames
 hypreffectsd lava 3000             # slower melt — easier to read
+hypreffectsd tidal                 # tidal close: the wave washes across
+hypreffectsd tidal 5000            # slower wave
 hypreffectsd puddle                # look-dev: steady-state pool, no window
 hypreffectsd stash                 # storm it, but keep it in a hidden silo
 hypreffectsd open                  # reverse storm: materialize it back
@@ -163,7 +189,7 @@ hypreffectsd status | jq
 JSON shapes (newline-delimited, one request per connection):
 
 ```json
-{"Close": {"duration_ms": 2000, "effect": "lava"}}
+{"Close": {"duration_ms": 2000, "effect": "tidal"}}
 {"Puddle": {"duration_ms": 20000}}
 {"Flash": {"duration_ms": 200, "color": [0.33, 0.67, 0.85]}}
 ```
@@ -176,12 +202,13 @@ if another animation replaced this one, or `{"error": "..."}`.
 ## Writing shaders
 
 Every effect family is its own WGSL file in [`shaders/`](shaders/):
-`tornado.wgsl` (the corkscrew close), `lava.wgsl` (the melt), `ghost.wgsl`
-(plain textured quads). The daemon loads them at startup; naga parses
-and validates each — `cargo test` fails with an exact byte span on any
-syntax error, so shader mistakes never reach the GPU. **The fastest way
-to write a new effect is to copy `lava.wgsl`** — it is small,
-self-contained, and demonstrates the full contract:
+`tornado.wgsl` (the corkscrew close), `lava.wgsl` (the melt),
+`tidal.wgsl` (the wave), `ghost.wgsl` (plain textured quads). The
+daemon loads them at startup; the build script parses and validates
+each — **a shader mistake fails the build**, so shader mistakes never
+reach the GPU. **The fastest way to write a new effect is to copy
+`lava.wgsl`** — it is small, self-contained, and demonstrates the full
+contract:
 
 ### The model
 
@@ -310,8 +337,14 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       confined (see the GIF at the top)
 - [x] lava pool look-dev — dark crust rafts, glowing seams, blisters,
       hot upwellings (`hypreffectsd puddle` to tune it fullscreen)
+- [x] **tidal** — breaking wave sweeps from the far monitor edge,
+      drowning the window in foam, then drains (direction rule: enters
+      from the wider gap — two windows wash in from the neighbor's
+      side, per-window confined)
 - [ ] lava polish — flame/cool-down timing is tunable, per-column
       drips at the melt line are drawn but not yet falling
+- [ ] tidal polish — crest curl tuning, undertow (content dragged
+      backward into the wave), foam persistence on the far edge
 - [ ] genie-open — new windows materialize with the reverse storm
 - [ ] multi-output, dmabuf zero-copy capture
 - [ ] a focus/address plugin so closes never depend on compositor focus

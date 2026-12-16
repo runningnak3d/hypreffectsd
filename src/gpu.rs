@@ -22,6 +22,7 @@ use raw_window_handle::{
 const GHOST_SHADER: &str = include_str!("../shaders/ghost.wgsl");
 const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
 pub const LAVA_SHADER: &str = include_str!("../shaders/lava.wgsl");
+pub const TIDAL_SHADER: &str = include_str!("../shaders/tidal.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 const MAX_DRAWS: usize = 8;
@@ -47,6 +48,9 @@ pub enum StormStyle {
     /// when the pool cools — other windows were only ever "burned" by
     /// overlay pixels, so everything restores perfectly.
     Lava,
+    /// Tidal: a breaking wave sweeps across the window from the
+    /// monitor's far edge, drowning the content in foam, then drains.
+    Tidal,
 }
 
 /// One frame's work. Colors are premultiplied at clear time; textures
@@ -426,8 +430,12 @@ pub struct TornadoAssets {
     pub pool: StormPiece,
     pub lavasheet: StormPiece,
     pub flames: StormPiece,
+    pub tidalsheet: StormPiece,
+    pub tidalspray: StormPiece,
     /// lava.wgsl pipeline: the melt effect's own module.
     pub lava_pipe: wgpu::RenderPipeline,
+    /// tidal.wgsl pipeline: the wave effect's own module.
+    pub tidal_pipe: wgpu::RenderPipeline,
     pipe_none: wgpu::RenderPipeline,
     /// cull front → the far side of the tube (drawn dim, behind).
     pipe_back: wgpu::RenderPipeline,
@@ -449,7 +457,7 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
-fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
+fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 11]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     let mut first = idx.len() as u32;
@@ -462,6 +470,8 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
     let pool_piece;
     let lavasheet_piece;
     let flames_piece;
+    let tidalsheet_piece;
+    let tidalspray_piece;
 
     // -- window quad grid (kind 0): uv = capture coordinates ------------
     {
@@ -727,7 +737,59 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
         flames_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
     }
 
-    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece])
+    // -- tidal sheet (tidal kind 0): grid over the window; the water --
+    // body + the drowned capture. Fine grid: the crest curl shears rows.
+    {
+        const TCOLS: u32 = 48;
+        const TROWS: u32 = 24;
+        let base = verts.len() as u32;
+        for j in 0..=TROWS {
+            for i in 0..=TCOLS {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 0.0, // tidal.wgsl: wave sheet
+                    uv: [i as f32 / TCOLS as f32, j as f32 / TROWS as f32],
+                    aux: [0.0; 2],
+                });
+            }
+        }
+        for j in 0..TROWS {
+            for i in 0..TCOLS {
+                let v = base + j * (TCOLS + 1) + i;
+                idx.extend_from_slice(&[v, v + 1, v + TCOLS + 1, v + TCOLS + 1, v + 1, v + TCOLS + 2]);
+            }
+        }
+        tidalsheet_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        first = idx.len() as u32;
+    }
+
+    // -- tidal spray (tidal kind 1): droplets flung ahead of the crest -
+    {
+        const N: u32 = 90;
+        let base = verts.len() as u32;
+        let mut rng = Lcg(0x5ea_1a7e_0001_0001);
+        for _i in 0..N {
+            let phase = rng.unit() * std::f32::consts::TAU;
+            let frac = rng.unit();
+            for (cx, cy) in [(-1.0f32, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 1.0, // tidal.wgsl: spray droplet
+                    uv: [cx, cy],
+                    aux: [phase, frac],
+                });
+            }
+        }
+        for i in 0..N {
+            let v = base + i * 4;
+            idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+        }
+        tidalspray_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+    }
+
+    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece, tidalsheet_piece, tidalspray_piece])
 }
 
 impl Gpu {
@@ -810,7 +872,12 @@ impl Gpu {
                 source: wgpu::ShaderSource::Wgsl(LAVA_SHADER.into()),
             });
             let lava_pipe = make_with(&lava_shader, "hypreffectsd-lava-pipe", None);
-            let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames] = pieces;
+            let tidal_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("hypreffectsd-tidal-shader"),
+                source: wgpu::ShaderSource::Wgsl(TIDAL_SHADER.into()),
+            });
+            let tidal_pipe = make_with(&tidal_shader, "hypreffectsd-tidal-pipe", None);
+            let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames, tidalsheet, tidalspray] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
                 verts.len(),
@@ -832,7 +899,10 @@ impl Gpu {
                 pool,
                 lavasheet,
                 flames,
+                tidalsheet,
+                tidalspray,
                 lava_pipe,
+                tidal_pipe,
                 pipe_none,
                 pipe_back,
                 pipe_front,
@@ -1092,6 +1162,22 @@ impl Gpu {
                                     0, 0..1,
                                 );
                             }
+                            StormStyle::Tidal => {
+                                // The wave (tidal.wgsl): sheet with the
+                                // drowned capture, then spray droplets
+                                // over it — painter's order again.
+                                pass.set_pipeline(&assets.tidal_pipe);
+                                pass.draw_indexed(
+                                    assets.tidalsheet.first_index
+                                        ..assets.tidalsheet.first_index + assets.tidalsheet.count,
+                                    0, 0..1,
+                                );
+                                pass.draw_indexed(
+                                    assets.tidalspray.first_index
+                                        ..assets.tidalspray.first_index + assets.tidalspray.count,
+                                    0, 0..1,
+                                );
+                            }
                         }
                         // Lava draws only its own pieces (pool, sheet,
                         // flames) — the funnel machinery stays home.
@@ -1120,11 +1206,11 @@ impl Gpu {
                                 0, 0..1,
                             );
                         }
-                        // Lava style: the streamers are funnel
-                        // machinery — with lava's geom (mouth radius =
-                        // half the window width) they render as giant
-                        // white rings around the pool. Stay home.
-                        if *style != StormStyle::Lava {
+                        // Lava and Tidal draw only their own pieces —
+                        // the funnel machinery stays home (the
+                        // streamers read as giant rings around the
+                        // pool mouth).
+                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal) {
                             pass.set_pipeline(&assets.pipe_none);
                             pass.draw_indexed(
                                 assets.streamers.first_index
@@ -1271,7 +1357,7 @@ mod tests {
     use super::*;
     #[test]
     fn storm_mesh_shape() {
-        let (verts, idx, [w, d, t, s, pc, g, _pool, _lsh, _fl]) = build_storm_mesh();
+        let (verts, idx, [w, d, t, s, pc, g, _pool, _lsh, _fl, _ts, _tsp]) = build_storm_mesh();
         println!("verts={} idx={} w={:?} d={:?} t={:?} s={:?} pc={:?} g={:?}", verts.len(), idx.len(),
             (w.first_index, w.count), (d.first_index, d.count), (t.first_index, t.count), (s.first_index, s.count), (pc.first_index, pc.count), (g.first_index, g.count));
         let max_i = idx.iter().copied().max().unwrap();
@@ -1315,5 +1401,17 @@ mod shader_tests {
         );
         validator.validate(&module).expect("lava.wgsl validation error");
         println!("lava.wgsl OK");
+    }
+
+    #[test]
+    fn tidal_shader_parses() {
+        let source = include_str!("../shaders/tidal.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("tidal.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("tidal.wgsl validation error");
+        println!("tidal.wgsl OK");
     }
 }
