@@ -104,11 +104,9 @@ fn pool_surface_y(p: f32) -> f32 {
     return lv.rect.y + lv.rect.w - POOL_H + 8.0 * sstep(0.10, 0.75, p);
 }
 
-fn pool_surface(x: f32, p: f32, t: f32) -> f32 {
-    return pool_surface_y(p)
-        + sin(x * 0.02 + t * 2.2) * 5.0
-        + (fbm(vec2<f32>(x * 0.01, t * 0.6)) - 0.5) * 10.0;
-}
+// The pool's top edge is rendered by the PUDDLE vertex branch with the
+// wave built there — flames must reference that same wave (they do, in
+// the flame branch) or the crust moves under fixed roots and gaps open.
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -209,7 +207,6 @@ fn vs(
         let frac = aux.y;
         let flame_h = lv.params2.y;
         let life = fract(t * (0.5 + frac * 0.5) + phase);
-        let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
         // stratified slots: evenly spread across the pool + small jitter
         // (centered on the WINDOW CENTER, not rect.x — the missing
         // center term put flames half-a-window to the left)
@@ -226,9 +223,17 @@ fn vs(
         let v = uv.y * 0.5 + 0.5;
         // root sways a little; the tip licks much further
         let sway = sin(t * (1.6 + frac * 1.8) + phase) * (5.0 + 18.0 * v * v);
+        // the root rides the SAME wave the pool's top edge renders
+        // with, evaluated at this flame's own x — otherwise the crust
+        // moves under a fixed root and the background shows through
+        // the gap (6px submersion keeps the base in the molten seam)
+        let pool_uv = (cx - rect.x + 14.0) / (rect.z + 28.0);
+        let surface_wave = (sin(pool_uv * 11.0 + t * 2.4)
+                          + sin(pool_uv * 19.0 - t * 3.3) * 0.5) * 5.0;
+        let root_y = pool_surface_y(p) + surface_wave + 6.0;
         out.pos = to_clip(vec3<f32>(
             cx + sway + uv.x * w_px,
-            surf - 9.0 - v * h_px,
+            root_y - v * h_px,
             0.0,
         ));
         out.aux = vec2<f32>(kind, life);
