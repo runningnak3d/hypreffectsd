@@ -62,6 +62,12 @@ fn snoise2(v: vec2<f32>) -> f32 {
     return 130.0 * dot(m, g);
 }
 
+// smoothstep that tolerates reversed edges
+fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 // ---- BMW helpers (ported from common.glsl) --------------------------
 fn ease_in_back(x: f32, e: f32) -> f32 {
     return x * x * ((e + 1.0) * x - e);
@@ -78,8 +84,8 @@ fn lighten(color: vec3<f32>, fac: f32) -> vec3<f32> {
 }
 // straight-alpha "over" (under first, over second)
 fn alpha_over(under: vec4<f32>, over: vec4<f32>) -> vec4<f32> {
-    if (under.a == 0.0 && over.a == 0.0) {
-        return vec4<f32>(0.0);
+    if (over.a <= 0.0) {
+        return under;
     }
     let alpha = mix(under.a, 1.0, over.a);
     return vec4<f32>(mix(under.rgb * under.a, over.rgb, over.a) / alpha, alpha);
@@ -217,20 +223,32 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32, d: f32) -> vec4<f32> {
 
     color = clamp(color, vec4<f32>(0.0), vec4<f32>(1.0));
 
-    // ---- 4. rim: glowing edge with varying thickness -----------------
-    let edge = mix(1.0, 5.0, rand) * 5.0 * detail_scale - 150.0 * abs(dist - 1.0);
-    layer = vec4<f32>(u_color, clamp(edge, 0.0, 1.0));
+    // ---- 4. rim: a green ring hugging the portal edge, plus a soft ----
+    // glow just outside it. (The old formula's alpha stayed 1 out to
+    // dist ~2.1 — a fullscreen green flood.)
+    let rim_d = abs(dist - 1.0);
+    let rim_rand = mix(0.7, 1.25, rand);
+    let rim_a = (1.0 - sstep(0.012, 0.075, rim_d)) * rim_rand;
+    layer = vec4<f32>(u_color, clamp(rim_a, 0.0, 1.0));
     color = alpha_over(color, layer);
+    let glow_a = (1.0 - sstep(0.05, 0.30, rim_d)) * 0.35 * rim_rand;
+    color = alpha_over(color, vec4<f32>(u_color, clamp(glow_a, 0.0, 1.0)));
 
-    // ---- 5. sparkling lights -----------------------------------------
+    // ---- 5. sparkling lights: sharp small dots inside the portal ------
     layer_coords = get_whirled_coords(coords - wobble * 1.8, 1.25, 0.0, t, p);
     noise = snoise2(layer_coords / detail_scale * 3.0 + u_seed);
-    let sparks = lighten(u_color, 0.8) * clamp(pow(noise * rand + 0.9, 50.0), 0.0, 1.0);
+    let sparkle = clamp(pow(max(noise, 0.0) * max(rand, 0.05) * 6.0, 40.0), 0.0, 1.0)
+                * (1.0 - sstep(0.85, 1.0, dist));
+    let sparks = lighten(u_color, 0.8) * sparkle;
     color = vec4<f32>(color.rgb + sparks, color.a);
 
     // fade in / out with the portal scale
     color.a *= pow(clamp(scale, 0.0, 1.0), 2.0);
-    return clamp(color, vec4<f32>(0.0), vec4<f32>(1.0));
+    // PREMULTIPLY — the blend treats src.rgb as already multiplied by
+    // alpha. Without this, zero-alpha pixels (clamped extrapolated rgb)
+    // still add their color at full weight: the fullscreen green leak.
+    let out = clamp(color, vec4<f32>(0.0), vec4<f32>(1.0));
+    return vec4<f32>(out.rgb * out.a, out.a);
 }
 
 // the window: scaled down, squished, tilted and faded into the portal
