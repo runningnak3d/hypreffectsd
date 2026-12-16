@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Animation modules. Architecture (per the hypreffectsd spec):
 //!
 //! ```text

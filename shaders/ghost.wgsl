@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // ghost — draw a captured window texture inside its rect.
 //
 // One fullscreen triangle; the fragment shader crops to `rect` (buffer

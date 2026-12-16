@@ -149,7 +149,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now hypreffectsd
 ```
 
-Licensed MIT — see [LICENSE](LICENSE).
+Licensed **GPL-3.0-or-later** — see [LICENSE](LICENSE). The genie math
+descends from [hyprimate](https://github.com/hyprland-community/hyprimate);
+the dissolve/wave techniques draw on
+[Burn-My-Windows](https://github.com/Schneegans/Burn-My-Windows)
+(both GPL-3.0-or-later), which keeps the whole effect pipeline
+license-compatible for porting their shader math.
 
 Bind keys in your Hyprland config (Omarchy Lua style):
 

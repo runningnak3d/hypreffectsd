@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Unix-socket JSON API + CLI client.
 //!
 //! Socket: `$XDG_RUNTIME_DIR/hypreffectsd.sock` (override: `HYPREFFECTSD_SOCKET`).

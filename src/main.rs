@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! hypreffectsd — compositor-independent animation overlay daemon (M0 skeleton).
 //!
 //! One binary, two roles (hyprctl-style):

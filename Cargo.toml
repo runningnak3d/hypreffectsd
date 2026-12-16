@@ -2,7 +2,7 @@
 name = "hypreffectsd"
 version = "0.2.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 authors = ["Brian Rook"]
 
 [dependencies]

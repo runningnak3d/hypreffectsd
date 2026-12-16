@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Wayland session: layer-shell overlay surface + the multiplexed event
 //! loop (wayland socket ⇄ API socket ⇄ animation/capture deadlines).
 //!
