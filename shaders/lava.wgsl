@@ -248,38 +248,52 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let kind = in.aux.x;
 
     if (kind < 0.5) {
-        // BUBBLING LAVA (volcano reference): dark crust plates with
-        // glowing molten cracks between them; blisters that swell and
-        // pop. Opaque. Crusts over + sinks at cool-down.
-        let crust_amt = lv.params.z;
+        // LAVA LAKE (volcano reference): near-black crust rafts drifting
+        // on molten rock; the LIGHT lives in the thin seams between
+        // plates, plus hot upwellings and popping blisters. Opaque.
+        // Crusts over + sinks at cool-down.
         let rect = lv.rect;
         let pool_w = rect.z + 28.0;
         let px = in.uv.x * pool_w;
         let py = in.uv.y * POOL_H;
 
-        let heat = clamp(fbm(vec2<f32>(px * 0.006 + t * 0.04, py * 0.006)) * 0.8
-            + fbm(vec2<f32>(px * 0.018 - t * 0.06, py * 0.018)) * 0.45, 0.0, 1.0);
+        // heat field: slow large upwellings — some regions run hotter
+        let heat = clamp(fbm(vec2<f32>(px * 0.006 + t * 0.03, py * 0.006)) * 0.75
+            + fbm(vec2<f32>(px * 0.017 - t * 0.05, py * 0.017)) * 0.5, 0.0, 1.0);
 
-        let edge = min(
-            worley_f2f1(px, py, 48.0, t),
-            worley_f2f1(px, py, 24.0, t));
-        let plate = sstep(4.0, 16.0, edge);
-        let crack_glow = 1.0 - sstep(3.0, 12.0, edge);
+        // crust plates, two drifting worley scales sized for the 48px
+        // band (bigger cells never show seams — the band is one cell
+        // tall). Convert each scale to PIXEL distance to its nearest
+        // seam, then threshold in real pixels — cell-unit thresholds
+        // give different seam widths per scale (sub-pixel at 17px).
+        let e_px = min(
+            worley_f2f1(px, py, 34.0, t) * 34.0,
+            worley_f2f1(px, py, 17.0, t + 7.0) * 17.0);
 
-        let deep = vec3<f32>(0.35, 0.015, 0.0);
-        let mid = vec3<f32>(1.0, 0.30, 0.02);
-        let hot = vec3<f32>(1.0, 0.80, 0.22);
-        var col = mix(deep, mid, heat);
-        col = mix(col, hot, pow(heat, 2.0));
-        let raft = vec3<f32>(0.11, 0.05, 0.04) * (0.75 + 0.5 * heat);
-        col = mix(col, raft, plate * 0.94 * crust_amt);
-        let crack_col = vec3<f32>(1.0, 0.55, 0.06) * (1.0 + 0.6 * heat);
-        col = mix(col, crack_col, crack_glow * 0.95 * crust_amt);
+        // base: molten rock under everything — dark ember, hotter patches
+        var col = mix(vec3<f32>(0.20, 0.025, 0.0), vec3<f32>(1.0, 0.35, 0.02), heat * heat);
 
-        // BUBBLES: pixel-space blisters that swell, rim-glow, pop.
-        var dark = 0.0;
-        var pop_glow = 0.0;
-        for (var i = 0; i < 6; i = i + 1) {
+        // thin bright seams: yellow-white where the field runs hot,
+        // deep orange elsewhere; slow pulse so seams breathe
+        let seam_pulse = 0.7 + 0.3 * fbm(vec2<f32>(px * 0.004 - t * 0.08, py * 0.01 + t * 0.05));
+        let crack = 1.0 - sstep(2.0, 7.0, e_px);
+        let crack_col = mix(vec3<f32>(1.0, 0.32, 0.015), vec3<f32>(1.0, 0.85, 0.3), heat * seam_pulse);
+        col = mix(col, crack_col * (0.9 + 0.6 * seam_pulse), crack);
+
+        // crust rafts: near-black, partial around the seams so every
+        // plate keeps a glowing rim; hot spots stay molten (no crust)
+        let cell_id = floor(vec2<f32>(px / 34.0, py / 34.0));
+        let tone = 0.75 + 0.5 * fract(sin(cell_id.x * 127.1 + cell_id.y * 311.7) * 437.5);
+        let raft = vec3<f32>(0.05, 0.028, 0.025) * tone;
+        let plate = sstep(5.0, 11.0, e_px) * (1.0 - 0.6 * sstep(0.75, 0.96, heat));
+        col = mix(col, raft, plate);
+        // seams GLOW past the crust — the light bleeds onto the plates
+        col += crack_col * crack * (0.25 + 0.35 * seam_pulse);
+
+        // blisters: molten upwellings push through the crust — a hot
+        // circle melts the plates open, a dark rim rides the swell,
+        // then the blister pops with a flash
+        for (var i = 0; i < 8; i = i + 1) {
             let fi = f32(i);
             let seed = fi * 7.31 + 3.7;
             let bx = (fract(sin(seed) * 43758.55) * 0.84 + 0.08) * pool_w
@@ -289,20 +303,22 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
             let life = fract(t * (0.07 + fract(seed * 3.3) * 0.08) + fi * 0.37);
             let swell = sstep(0.05, 0.65, life) * (1.0 - sstep(0.65, 0.75, life));
             let r = 0.15 + swell * 0.25;   // 7-19 px on the 48px band
-            dark = max(dark, (1.0 - sstep(r * 0.62, r * 1.05, d)) * swell);
-            let rim = (1.0 - sstep(r * 0.8, r * 1.08, d))
-                    * sstep(r * 0.55, r * 0.95, d) * swell * sstep(0.45, 0.72, life);
-            pop_glow = max(pop_glow, rim * 1.1);
+            // molten upwelling: brightens through the crust
+            let upwell = (1.0 - sstep(r * 0.35, r * 1.05, d)) * swell;
+            col = mix(col, crack_col * (0.9 + 0.4 * heat), upwell * 0.65);
+            // pushed-up crust rim around the upwelling
+            let rimring = sstep(r * 0.6, r * 0.85, d) * (1.0 - sstep(r * 0.85, r * 1.15, d)) * swell;
+            col *= 1.0 - rimring * 0.45;
+            // pop: bright flash ring, then gone
             let pop = sstep(0.72, 0.78, life) * (1.0 - sstep(0.78, 1.0, life));
-            pop_glow = max(pop_glow, (1.0 - sstep(0.0, r * 1.5, d)) * pop);
+            col += vec3<f32>(1.0, 0.7, 0.15) * (1.0 - sstep(0.0, r * 1.6, d)) * pop;
         }
-        col = mix(col, vec3<f32>(0.12, 0.045, 0.035), dark * 0.9);
-        col += vec3<f32>(1.0, 0.65, 0.12) * pop_glow;
 
-        // waterline glow + fed-by-melt brightness
-        col += vec3<f32>(1.0, 0.6, 0.12) * 0.8 * (1.0 - py / POOL_H);
-        let feeding = sstep(0.10, 0.60, p) * (1.0 - sstep(0.70, 0.90, p));
-        col *= 1.0 + feeding * 0.35;
+        // waterline: the seam where the melt feeds in glows while fed
+        let feeding = sstep(0.10, 0.35, p) * (1.0 - sstep(0.60, 0.85, p));
+        col += vec3<f32>(1.0, 0.55, 0.1) * pow(1.0 - py / POOL_H, 2.5) * feeding * 0.9;
+        // front rim: the lake's visible edge cools slightly
+        col *= mix(1.0, 0.85, sstep(0.7, 1.0, py / POOL_H));
         // cool-down: crusts over to a roasted matte, dims, sinks
         // below the window edge.
         col = mix(col, vec3<f32>(0.16, 0.085, 0.07), cool * 0.92);
