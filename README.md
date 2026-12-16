@@ -125,6 +125,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now hypreffectsd
 ```
 
+Licensed MIT — see [LICENSE](LICENSE).
+
 Bind keys in your Hyprland config (Omarchy Lua style):
 
 ```lua
