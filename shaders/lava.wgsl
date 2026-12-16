@@ -211,8 +211,12 @@ fn vs(
         let life = fract(t * (0.5 + frac * 0.5) + phase);
         let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
         // stratified slots: evenly spread across the pool + small jitter
+        // (centered on the WINDOW CENTER, not rect.x — the missing
+        // center term put flames half-a-window to the left)
         let slot = fract(phase * 0.15915494);
-        let cx = rect.x + (slot - 0.5) * rect.z * 0.94 + (frac - 0.5) * 22.0;
+        let cx = rect.x + rect.z * 0.5
+               + (slot - 0.5) * rect.z * 0.94
+               + (frac - 0.5) * 22.0;
         // life envelope: quick birth, long burn, tip-out
         let env = sstep(0.0, 0.15, life) * (1.0 - sstep(0.62, 0.98, life));
         // squat tongues: ~2:1 to 3:1 height:width, never spikes
