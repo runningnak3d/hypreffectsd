@@ -2,6 +2,8 @@
 name = "hypreffectsd"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
+authors = ["Brian Rook"]
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
