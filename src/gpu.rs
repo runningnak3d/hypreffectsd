@@ -700,13 +700,15 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
 
     // -- lava flames (kind 8): tongues of fire off the pool -----------
     {
-        // FEWER, DISTINCT tongues — a dense carpet of tiny blobs reads
-        // as shimmer, not fire.
-        const N: u32 = 110;
+        // FEW, FAT, SPREAD — cigarette-lighter spikes read wrong;
+        // lava tongues are squat and well separated.
+        const N: u32 = 48;
         let base = verts.len() as u32;
         let mut rng = Lcg(0x1aba_cafe_5001_0001);
-        for _i in 0..N {
-            let phase = rng.unit() * std::f32::consts::TAU;
+        for i in 0..N {
+            // evenly staggered slots around the life cycle AND the
+            // width of the pool (frac still carries per-flame randoms)
+            let phase = ((i as f32 + rng.unit()) / N as f32) * std::f32::consts::TAU;
             let frac = rng.unit();
             for (cx, cy) in [(-1.0f32, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 verts.push(StormVertex {

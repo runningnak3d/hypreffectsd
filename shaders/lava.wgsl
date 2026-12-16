@@ -210,11 +210,14 @@ fn vs(
         let flame_h = lv.params2.y;
         let life = fract(t * (0.5 + frac * 0.5) + phase);
         let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
-        let cx = rect.x + (frac - 0.5) * rect.z * 0.92;
+        // stratified slots: evenly spread across the pool + small jitter
+        let slot = fract(phase * 0.15915494);
+        let cx = rect.x + (slot - 0.5) * rect.z * 0.94 + (frac - 0.5) * 22.0;
         // life envelope: quick birth, long burn, tip-out
         let env = sstep(0.0, 0.15, life) * (1.0 - sstep(0.62, 0.98, life));
-        let h_px = (45.0 + pow(frac, 1.5) * 140.0) * flame_h * env;
-        let w_px = 10.0 + frac * 16.0;
+        // squat tongues: ~2:1 to 3:1 height:width, never spikes
+        let h_px = (40.0 + pow(frac, 1.4) * 85.0) * flame_h * env;
+        let w_px = 26.0 + frac * 34.0;
         // v: 0 at the root (in the lava), 1 at the tip
         let v = uv.y * 0.5 + 0.5;
         // root sways a little; the tip licks much further
