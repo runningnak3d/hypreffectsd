@@ -1181,7 +1181,7 @@ impl Gpu {
                         }
                         // Lava draws only its own pieces (pool, sheet,
                         // flames) — the funnel machinery stays home.
-                        if *style != StormStyle::Lava {
+                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal) {
                             pass.draw_indexed(
                                 assets.debris.first_index..assets.debris.first_index + assets.debris.count,
                                 0, 0..1,
