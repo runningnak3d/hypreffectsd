@@ -159,6 +159,19 @@ impl TornadoAnim {
         Self::with_style(texture, rect, buffer, params, duration, true, crate::gpu::StormStyle::Pieces)
     }
 
+    /// Close style: tidal wave — a crest sweeps across the window from
+    /// the monitor's far edge (the shader picks the side), drowning
+    /// the content in foam, then drains off the bottom.
+    pub fn tidal(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self::with_style(texture, rect, buffer, params, duration, false, crate::gpu::StormStyle::Tidal)
+    }
+
     pub fn reversed(
         texture: wgpu::Texture,
         rect: [f32; 4],
