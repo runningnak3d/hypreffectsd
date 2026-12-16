@@ -4,10 +4,10 @@
 overlay lives above your desktop; a Wayland client captures windows with
 screencopy and replays their pixels through WGSL shaders. Windows don't
 close — they are **sucked into a tornado, corkscrewing into a drain**,
-**melt into a pool of lava** while flames lick off the crust, or are
-**washed away by a tidal wave** crashing in from the monitor's far edge —
-while an invisible ghost placeholder holds their tile so the layout never
-moves.
+**melt into a pool of lava** while flames lick off the crust, **washed
+away by a tidal wave** crashing in from the monitor's far edge, or
+**shrunk into a swirling green portal** — while an invisible ghost
+placeholder holds their tile so the layout never moves.
 
 | the tornado | the lava melt |
 |---|---|
@@ -138,6 +138,17 @@ one — the geometry *is* the neighbor logic.
 
 ---
 
+## The portal
+
+The fourth close style (`portal` on the socket). A green swirling
+portal snaps open in the center of the closing window, the window
+scales down, squishes and tilts into it during the first third of a
+second, the portal swirls alone, then elastically snaps shut. Ported
+from [Burn-My-Windows](https://github.com/Schneegans/Burn-My-Windows)'s
+portal effect (GPL-3.0-or-later, same license since `014259e`).
+
+---
+
 ## Install
 
 ```sh
@@ -183,6 +194,7 @@ hypreffectsd lava                  # lava close: pool + melt + flames
 hypreffectsd lava 3000             # slower melt — easier to read
 hypreffectsd tidal                 # tidal close: the wave washes across
 hypreffectsd tidal 5000            # slower wave
+hypreffectsd portal                # portal close: green swirl eats the window
 hypreffectsd puddle                # look-dev: steady-state pool, no window
 hypreffectsd stash                 # storm it, but keep it in a hidden silo
 hypreffectsd open                  # reverse storm: materialize it back
@@ -346,6 +358,9 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       drowning the window in foam, then drains (direction rule: enters
       from the wider gap — two windows wash in from the neighbor's
       side, per-window confined)
+- [x] **portal** — swirling green portal opens in the window center,
+      the window shrinks/tilts into it, snaps shut (ported from
+      Burn-My-Windows after the GPL relicense)
 - [ ] lava polish — flame/cool-down timing is tunable, per-column
       drips at the melt line are drawn but not yet falling
 - [ ] tidal polish — crest curl tuning, undertow (content dragged

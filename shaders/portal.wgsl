@@ -176,8 +176,13 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32, d: f32) -> vec4<f32> {
     // per-run seed from the window position (stable within a close)
     let u_seed = vec2<f32>(fract(lv.rect.x * 0.013) * 40.0, fract(lv.rect.y * 0.017) * 40.0);
 
-    // origin to the window center, plus margin for the elastic overshoot
-    var coords = (uv - vec2<f32>(0.5)) * 2.0;
+    // origin to the window center. ASPECT-CORRECT: x is scaled by the
+    // window aspect so dist <= 1 is a true circle on screen (raw uv
+    // coords make it an ellipse that fills wide windows).
+    let aspect = lv.rect.z / lv.rect.w;
+    var coords = (uv - vec2<f32>(0.5)) * 2.0 * vec2<f32>(aspect, 1.0);
+    // margin for the elastic overshoot: the portal circle ends up
+    // about 2/3 of the window height in diameter
     coords *= 1.5;
 
     // open/close scale
@@ -185,7 +190,8 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32, d: f32) -> vec4<f32> {
     coords /= max(scale * 0.5 + 0.5, 0.01);
 
     let wobble = get_portal_wobble(coords, p, d);
-    let detail_scale = 10000.0 / (lv.rect.z + lv.rect.w);
+    // finer noise detail: sparkles are dots, not blobs
+    let detail_scale = 10000.0 / (lv.rect.z + lv.rect.w) * 2.0;
 
     // ---- 1. background: whirled radial gradient ----------------------
     var layer_coords = get_whirled_coords(coords - wobble * 1.0, 0.25, 1.0, t, p);
