@@ -308,9 +308,10 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 - [x] invisible placeholders (CSD + chrome rules)
 - [x] **lava** — pool + climbing melt line + flames, per-window
       confined (see the GIF at the top)
-- [ ] lava polish — the pool texture wants another look-dev pass,
-      flame/cool-down timing is tunable, per-column drips at the melt
-      line are drawn but not yet falling
+- [x] lava pool look-dev — dark crust rafts, glowing seams, blisters,
+      hot upwellings (`hypreffectsd puddle` to tune it fullscreen)
+- [ ] lava polish — flame/cool-down timing is tunable, per-column
+      drips at the melt line are drawn but not yet falling
 - [ ] genie-open — new windows materialize with the reverse storm
 - [ ] multi-output, dmabuf zero-copy capture
 - [ ] a focus/address plugin so closes never depend on compositor focus
