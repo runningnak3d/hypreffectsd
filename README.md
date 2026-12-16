@@ -8,9 +8,9 @@ they **melt into a pool of lava** while flames lick off the crust —
 while an invisible ghost placeholder holds their tile so the layout never
 moves.
 
-![the lava melt close: the window chars, stretches and drips into the
-pool while flames rise off the crust — confined to the dying window's
-own tile](docs/melt.gif)
+| the tornado | the lava melt |
+|---|---|
+| ![the tornado close: the window corkscrews into a funnel drain while streamers swirl](docs/tornado.gif) | ![the lava melt close: the window chars, stretches and drips into the pool while flames rise off the crust — confined to the dying window's own tile](docs/melt.gif) |
 
 ```
 SUPER+Q       →  capture → cloth sheet (pixel-identical) → ghost placeholder
