@@ -436,6 +436,7 @@ pub struct TornadoAssets {
     pub flames: StormPiece,
     pub tidalsheet: StormPiece,
     pub tidalspray: StormPiece,
+    pub lavadrips: StormPiece,
     /// lava.wgsl pipeline: the melt effect's own module.
     pub lava_pipe: wgpu::RenderPipeline,
     /// tidal.wgsl pipeline: the wave effect's own module.
@@ -461,7 +462,7 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
-fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 11]) {
+fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     let mut first = idx.len() as u32;
@@ -476,6 +477,7 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 11]) {
     let flames_piece;
     let tidalsheet_piece;
     let tidalspray_piece;
+    let lavadrips_piece;
 
     // -- window quad grid (kind 0): uv = capture coordinates ------------
     {
@@ -793,7 +795,33 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 11]) {
         tidalspray_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
     }
 
-    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece, tidalsheet_piece, tidalspray_piece])
+    // -- lava drips (lava kind 3): molten droplets falling from the ----
+    // melt line into the pool (Doom-style per-column melt leads).
+    {
+        const N: u32 = 60;
+        let base = verts.len() as u32;
+        let mut rng = Lcg(0xd315f00d_0001_0001);
+        for _i in 0..N {
+            let phase = rng.unit() * std::f32::consts::TAU;
+            let frac = rng.unit();
+            for (cx, cy) in [(-1.0f32, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                verts.push(StormVertex {
+                    h: 0.0,
+                    theta: 0.0,
+                    kind: 3.0, // lava.wgsl: falling drip
+                    uv: [cx, cy],
+                    aux: [phase, frac],
+                });
+            }
+        }
+        for i in 0..N {
+            let v = base + i * 4;
+            idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
+        }
+        lavadrips_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+    }
+
+    (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece, tidalsheet_piece, tidalspray_piece, lavadrips_piece])
 }
 
 impl Gpu {
@@ -881,7 +909,7 @@ impl Gpu {
                 source: wgpu::ShaderSource::Wgsl(TIDAL_SHADER.into()),
             });
             let tidal_pipe = make_with(&tidal_shader, "hypreffectsd-tidal-pipe", None);
-            let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames, tidalsheet, tidalspray] = pieces;
+            let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames, tidalsheet, tidalspray, lavadrips] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
                 verts.len(),
@@ -905,6 +933,7 @@ impl Gpu {
                 flames,
                 tidalsheet,
                 tidalspray,
+                lavadrips,
                 lava_pipe,
                 tidal_pipe,
                 pipe_none,
@@ -1163,6 +1192,11 @@ impl Gpu {
                                 pass.draw_indexed(
                                     assets.flames.first_index
                                         ..assets.flames.first_index + assets.flames.count,
+                                    0, 0..1,
+                                );
+                                pass.draw_indexed(
+                                    assets.lavadrips.first_index
+                                        ..assets.lavadrips.first_index + assets.lavadrips.count,
                                     0, 0..1,
                                 );
                             }

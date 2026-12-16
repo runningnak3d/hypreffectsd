@@ -60,6 +60,53 @@ fn sstep(a: f32, b: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// 2D simplex noise — WGSL port of the MIT-licensed Ashima Arts
+// implementation (Ian McEwan, ashima/webgl-noise; the same noise
+// Burn-My-Windows' fractal variants derive from). Smoother than the
+// value-noise fbm above: used where the melt needs silk not speckle.
+fn mod289_2(v: vec2<f32>) -> vec2<f32> {
+    return v - floor(v * (1.0 / 289.0)) * 289.0;
+}
+fn mod289_3(v: vec3<f32>) -> vec3<f32> {
+    return v - floor(v * (1.0 / 289.0)) * 289.0;
+}
+fn permute3(v: vec3<f32>) -> vec3<f32> {
+    return mod289_3(((v * 34.0) + 10.0) * v);
+}
+fn snoise2(v: vec2<f32>) -> f32 {
+    let C = vec4<f32>(0.211324865405187, 0.366025403784439,
+                      -0.577350269189626, 0.024390243902439);
+    var i = floor(v + dot(v, vec2<f32>(C.y, C.y)));
+    let x0 = v - i + dot(i, vec2<f32>(C.x, C.x));
+    let i1 = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), x0.x > x0.y);
+    var x12 = x0.xyxy + vec4<f32>(C.x, C.x, C.x, C.x);
+    x12 = vec4<f32>(x12.xy - i1, x12.zw);
+    i = mod289_2(i);
+    let pp = permute3(permute3(i.y + vec3<f32>(0.0, i1.y, 1.0))
+                    + i.x + vec3<f32>(0.0, i1.x, 1.0));
+    var m = max(vec3<f32>(0.5) - vec3<f32>(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)),
+                vec3<f32>(0.0));
+    m = m * m;
+    m = m * m;
+    let x = 2.0 * fract(pp * vec3<f32>(C.w, C.w, C.w)) - 1.0;
+    let hh = abs(x) - vec3<f32>(0.5);
+    let ox = floor(x + vec3<f32>(0.5));
+    let a0 = x - ox;
+    m *= vec3<f32>(1.79284291400159) - 0.85373472095314 * (a0 * a0 + hh * hh);
+    let g = vec3<f32>(
+        select(-1.0, 1.0, a0.x * x0.x > 0.0),
+        select(-1.0, 1.0, a0.y * x12.x > 0.0),
+        select(-1.0, 1.0, a0.z * x12.z > 0.0));
+    return 130.0 * dot(m, g);
+}
+// 3 octaves with Ashima's lacunarity/gain — output roughly -1..1
+fn snoise2_fractal(p: vec2<f32>) -> f32 {
+    var f = 0.5333333 * snoise2(p);
+    f += 0.2666667 * snoise2(p * 2.04 + vec2<f32>(11.3, 7.1));
+    f += 0.1333333 * snoise2(p * 4.16 + vec2<f32>(4.7, 19.2));
+    return f;
+}
+
 // worley F2 - F1 in pixels: ~0 at plate boundaries (cracks), larger
 // inside a crust plate. Feature points drift slowly with t (viscous).
 fn worley_f2f1(px: f32, py: f32, cell: f32, t: f32) -> f32 {
@@ -178,7 +225,9 @@ fn vs(
         let rel_surf = clamp((surf - rect.y) / rect.w, 0.0, 1.0);
         let mp = sstep(0.10, 0.88, p);
         // per-column front: the line is irregular, some columns lead
-        let front_wobble = (fbm(vec2<f32>(uv.x * 4.0, t * 0.25)) - 0.5) * 0.05;
+        // per-column melt lead: simplex (silk, no grid artifacts)
+        // makes some columns melt ahead of others — the ragged drip line
+        let front_wobble = snoise2(vec2<f32>(uv.x * 5.0, t * 0.3)) * 0.028;
         let line = mix(rel_surf, 0.0, mp) + front_wobble;
         let band = 0.10;                            // conversion band (rel units)
 
@@ -245,7 +294,34 @@ fn vs(
         return out;
     }
 
-    // kind >= 2.5 reserved; every path must return the declared type.
+    if (kind < 3.5) {
+        // FALLING DRIPS — molten droplets detach from the melt line in
+        // the heavy-drip columns and fall into the pool, glowing on the
+        // way down and dying as they hit the surface.
+        let rect = lv.rect;
+        let phase = aux.x;
+        let frac = aux.y;
+        let surf = pool_surface_y(p);
+        let env = sstep(0.12, 0.30, p) * (1.0 - sstep(0.66, 0.90, p));
+        let life = fract(t * (0.35 + frac * 0.35) + phase);
+        let x = rect.x + frac * rect.z;
+        // the melt line's height at this column (matches the sheet)
+        let rel_surf = clamp((surf - rect.y) / rect.w, 0.0, 1.0);
+        let mp = sstep(0.10, 0.88, p);
+        let lead = snoise2(vec2<f32>(frac * 5.0, t * 0.3)) * 0.028;
+        let line = clamp(mix(rel_surf, 0.0, mp) + lead, 0.0, 1.0);
+        let y_line = rect.y + line * rect.w;
+        // fall from the line down to the pool surface
+        let fall = sstep(0.0, 0.55, life);
+        let y = y_line + fall * (surf - y_line);
+        let size = 4.0 + frac * 6.0;
+        out.pos = to_clip(vec3<f32>(x + uv.x * size, y + uv.y * size, 0.0));
+        out.aux = vec2<f32>(kind, life);
+        out.h = frac;
+        return out;
+    }
+
+    // kind >= 3.5 reserved; every path must return the declared type.
     return out;
 }
 
@@ -420,6 +496,18 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         return vec4<f32>(col * a, a);
     }
 
-    // kind >= 2.5 reserved; every path must return.
+    if (kind < 3.5) {
+        // FALLING DRIP: molten droplet detached from the melt line.
+        // Bright yellow-white core, orange rim; dies as it lands.
+        let life = in.aux.y;
+        let env = sstep(0.12, 0.30, p) * (1.0 - sstep(0.66, 0.90, p));
+        let d = length(in.uv);
+        let core = sstep(0.85, 0.15, d);
+        let a = clamp(core * env * (1.0 - sstep(0.55, 0.75, life)) * 0.95, 0.0, 1.0);
+        let col = mix(vec3<f32>(1.0, 0.42, 0.03), vec3<f32>(1.0, 0.85, 0.3), core * 0.7);
+        return vec4<f32>(col * a, a);
+    }
+
+    // kind >= 3.5 reserved; every path must return.
     return vec4<f32>(0.0);
 }
