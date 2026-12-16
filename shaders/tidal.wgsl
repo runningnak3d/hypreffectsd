@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // tidal — the wave close.
 //
 // A breaking wave sweeps horizontally across the closing window,

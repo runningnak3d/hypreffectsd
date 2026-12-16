@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Build-time shader gate: every WGSL file in shaders/ is parsed and
 //! validated with the same naga the runtime uses. A bad shader fails
 //! the BUILD — include_str! alone would happily embed it and the

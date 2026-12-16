@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // tornado — the 3D storm (M2+).
 //
 // A screen-aligned perspective camera (D px out of the screen; z=0

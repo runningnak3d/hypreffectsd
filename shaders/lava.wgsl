@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // lava — the melt effect.
 //
 // A pool of lava forms at the bottom of the screen beneath the target

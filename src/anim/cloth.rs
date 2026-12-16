@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Cloth simulation for the genie close: the captured window becomes a
 //! sheet of fabric that the drain portal sucks into the vortex.
 //!

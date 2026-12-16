@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! wgpu device + presentation surface for the overlay.
 //!
 //! M0 rendered full-screen clear colors (flash). M1 adds:

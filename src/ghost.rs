@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The ghost placeholder — hypreffectsd's own transparent toplevel.
 //!
 //! A tile that simply empties reflows: neighbors resize into the

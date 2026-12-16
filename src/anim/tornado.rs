@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! `tornado` — M2: the storm. A real 3D funnel over the overlay:
 //! perspective camera, parametric tube mesh along genie's S-snake axis,
 //! helical window-content streamers, drain debris billboards, and the

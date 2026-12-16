@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Hyprland integration — the exact `hyprctl eval` invocations verified
 //! live on Hyprland 0.57 (the Lua bridge: `hl.dispatch(hl.dsp...)`).
 //!

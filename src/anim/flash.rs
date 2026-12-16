@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! `flash` — M0's proof-of-life animation: fill the overlay with one
 //! color for a duration, then hand the overlay back to transparent idle.
 

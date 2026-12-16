@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Fullscreen steady-state lava pool — the look-dev rig for the melt
 //! effect's centerpiece. Progress is pinned at the molten steady state
 //! (post-form, pre-cool-down) while real time drives the flow, crust
