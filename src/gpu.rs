@@ -24,15 +24,15 @@ use raw_window_handle::{
 };
 
 const GHOST_SHADER: &str = include_str!("../shaders/ghost.wgsl");
-const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
+pub(crate) const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
 pub const LAVA_SHADER: &str = include_str!("../shaders/lava.wgsl");
 pub const TIDAL_SHADER: &str = include_str!("../shaders/tidal.wgsl");
 pub const PORTAL_SHADER: &str = include_str!("../shaders/portal.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
-const MAX_DRAWS: usize = 8;
+pub(crate) const MAX_DRAWS: usize = 8;
 /// min_uniform_buffer_offset_alignment safe stride.
-const UNIFORM_SLOT: usize = 256;
+pub(crate) const UNIFORM_SLOT: usize = 256;
 
 /// Which window-replacement mesh the storm draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -412,7 +412,7 @@ pub struct StormPiece {
     pub count: u32,
 }
 
-const STORM_ATTRS: [wgpu::VertexAttribute; 5] = [
+pub(crate) const STORM_ATTRS: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 0, shader_location: 0 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4, shader_location: 1 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 8, shader_location: 2 },
@@ -420,7 +420,7 @@ const STORM_ATTRS: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 20, shader_location: 4 },
 ];
 
-const STORM_VBL: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
+pub(crate) const STORM_VBL: wgpu::VertexBufferLayout = wgpu::VertexBufferLayout {
     array_stride: std::mem::size_of::<StormVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &STORM_ATTRS,
@@ -469,7 +469,7 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
-fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12]) {
+pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
     let mut first = idx.len() as u32;

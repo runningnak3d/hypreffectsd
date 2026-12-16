@@ -1,0 +1,382 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Headless effect renderer — the shader look-dev rig.
+//!
+//! Renders one frame of any effect style to an image file with an
+//! offscreen wgpu device: no daemon, no overlay surface, no windows,
+//! no focus, no risk to the live desktop. This exists because close
+//! effects kill the focused window by design, so shader iteration on
+//! the live machine is dangerous — render offline, look, tweak, ship.
+//!
+//! Usage (via the CLI):
+//!   hypreffectsd debugrender <style> <progress> <time_s> <duration> <out.ppm>
+//! PPM output: trivially written here, convert with ImageMagick.
+
+use std::path::Path;
+
+use wgpu::util::DeviceExt;
+
+use crate::gpu::{
+    build_storm_mesh, LAVA_SHADER, PORTAL_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
+    TORNADO_SHADER, UNIFORM_SLOT,
+};
+
+const W: u32 = 1920;
+const H: u32 = 1200;
+
+pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32 {
+    if !(0.0..=1.0).contains(&progress) {
+        eprintln!("debugrender: progress must be 0..1");
+        return 2;
+    }
+    let shader_source = match style {
+        "lava" | "lava-only" => LAVA_SHADER,
+        "tidal" => TIDAL_SHADER,
+        "portal" => PORTAL_SHADER,
+        "genie" | "cloth" => TORNADO_SHADER,
+        other => {
+            eprintln!("debugrender: unknown style {other:?} (lava|lava-only|tidal|portal|genie)");
+            return 2;
+        }
+    };
+
+    // ---- headless wgpu init (no surface) ------------------------------
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        ..Default::default()
+    }))
+    .expect("debugrender: no wgpu adapter");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("hypreffectsd-debugrender"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        default_queue: wgpu::QueueDescriptor { label: Some("hypreffectsd-debugrender") },
+        ..Default::default()
+    }))
+    .expect("debugrender: wgpu device request failed");
+
+    // ---- storm mesh + buffers -----------------------------------------
+    let (verts, idx, pieces) = build_storm_mesh();
+    let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&idx),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    // ---- the tornado bind group layout (mirror of gpu.rs) -------------
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("hypreffectsd-debugrender-bind-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<StormUniforms>() as u64
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            },
+        ],
+    });
+
+    // ---- capture texture: procedural "dark terminal" window -----------
+    // Dark background with bright fastfetch-ish content, so shrink /
+    // refraction / dissolve reads clearly against it.
+    let (cw, ch) = (1896u32, 1116u32);
+    let mut pixels = vec![0u8; (cw * ch * 4) as usize];
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = ((y * cw + x) * 4) as usize;
+            pixels[i] = 0x10; // B
+            pixels[i + 1] = 0x10; // G
+            pixels[i + 2] = 0x14; // R
+            pixels[i + 3] = 0xff; // A
+            // a bright block in the upper left (the "text")
+            if x > 60 && x < 900 && y > 100 && y < 420 && (y / 14) % 2 == 0 && x % 5 != 0 {
+                pixels[i] = 0xd0;
+                pixels[i + 1] = 0xd0;
+                pixels[i + 2] = 0xd8;
+            }
+            // a bright logo shape
+            if x > 100 && x < 380 && y > 460 && y < 760 && ((x / 40 + y / 40) % 2 == 0) {
+                pixels[i] = 0xe0;
+                pixels[i + 1] = 0x30;
+                pixels[i + 2] = 0x30;
+            }
+        }
+    }
+    let capture = device.create_texture_with_data(
+        &queue,
+        &wgpu::TextureDescriptor {
+            label: Some("hypreffectsd-debugrender-capture"),
+            size: wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &pixels,
+    );
+    let capture_view = capture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    // ---- uniforms + cloth + bind group --------------------------------
+    let uniforms = StormUniforms {
+        rect: [12.0, 42.0, 1896.0, 1116.0],
+        out_time: [W as f32, H as f32, t, progress],
+        geom: [0.0; 4],
+        params: [0.8, 1.0, 0.5, 1.0],
+        params2: [1.0, 1.0, 0.0, 0.0],
+        extra: if style == "portal" { [duration, 0.0, 0.0, 0.0] } else { [0.0; 4] },
+    };
+    let uniforms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::bytes_of(&uniforms),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let cloth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hypreffectsd-debugrender-cloth"),
+        size: (29 * 21 * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hypreffectsd-debugrender-bind"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniforms_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<StormUniforms>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&capture_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &cloth_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            },
+        ],
+    });
+
+    // ---- pipeline ------------------------------------------------------
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("hypreffectsd-debugrender-shader"),
+        source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("hypreffectsd-debugrender-pipe-layout"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("hypreffectsd-debugrender-pipe"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(STORM_VBL)],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // ---- offscreen target + draw --------------------------------------
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hypreffectsd-debugrender-target"),
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+    // piece ranges: the array order matches build_storm_mesh's return
+    let names = ["w", "d", "t", "s", "pc", "g", "pool", "lsh", "fl", "tsh", "tsp", "ldr"];
+    let piece = |name: &str| -> (u32, u32) {
+        let i = names.iter().position(|n| *n == name).expect("piece name");
+        (pieces[i].first_index, pieces[i].first_index + pieces[i].count)
+    };
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hypreffectsd-debugrender-encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hypreffectsd-debugrender-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.008, g: 0.008, b: 0.012, a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_vertex_buffer(0, vertex_buf.slice(..));
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_bind_group(0, &bind_group, &[0]);
+        pass.set_pipeline(&pipeline);
+
+        match style {
+            // mirror gpu.rs painter's order per style
+            "lava" => {
+                for name in ["lsh", "pool", "fl", "ldr"] {
+                    let (a, b) = piece(name);
+                    pass.draw_indexed(a..b, 0, 0..1);
+                }
+            }
+            "lava-only" => {
+                let (a, b) = piece("pool");
+                pass.draw_indexed(a..b, 0, 0..1);
+            }
+            "tidal" => {
+                for name in ["tsh", "tsp"] {
+                    let (a, b) = piece(name);
+                    pass.draw_indexed(a..b, 0, 0..1);
+                }
+            }
+            "portal" => {
+                let (a, b) = piece("tsh");
+                pass.draw_indexed(a..b, 0, 0..1);
+            }
+            _ => {
+                let (a, b) = piece("g");
+                pass.draw_indexed(a..b, 0, 0..1);
+            }
+        }
+    }
+
+    // ---- read back + write PPM ----------------------------------------
+    let bytes_per_row = ((W * 4 + 255) / 256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hypreffectsd-debugrender-readback"),
+        size: (bytes_per_row * H) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(H),
+            },
+        },
+        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |result| {
+        tx.send(result).expect("debugrender: map notify");
+    });
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("debugrender: poll failed");
+    rx.recv().expect("debugrender: map recv").expect("debugrender: map failed");
+
+    let data = readback.get_mapped_range(..).expect("debugrender: range failed").to_vec();
+    readback.unmap();
+
+    let mut ppm = format!("P6\n{} {}\n255\n", W, H).into_bytes();
+    let mut alpha_ppm = format!("P6\n{} {}\n255\n", W, H).into_bytes();
+    for y in 0..H {
+        let row = &data[(y * bytes_per_row) as usize..];
+        for x in 0..W {
+            let i = (x * 4) as usize;
+            ppm.push(row[i + 2]); // R
+            ppm.push(row[i + 1]); // G
+            ppm.push(row[i]);     // B
+            alpha_ppm.push(row[i + 3]);
+            alpha_ppm.push(row[i + 3]);
+            alpha_ppm.push(row[i + 3]);
+        }
+    }
+    std::fs::write(out, &ppm).expect("debugrender: write failed");
+    let alpha_out = out.with_extension("alpha.ppm");
+    std::fs::write(&alpha_out, &alpha_ppm).expect("debugrender: alpha write failed");
+    println!("debugrender: wrote {} ({} {} at p={:.2}, t={:.2}s, d={:.1}s)", out.display(), style, style, progress, t, duration);
+    0
+}

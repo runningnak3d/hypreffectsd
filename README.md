@@ -195,6 +195,9 @@ hypreffectsd lava 3000             # slower melt — easier to read
 hypreffectsd tidal                 # tidal close: the wave washes across
 hypreffectsd tidal 5000            # slower wave
 hypreffectsd portal                # portal close: green swirl eats the window
+hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
+                                   # offline shader frame render (look-dev rig,
+                                   # PPM output — no daemon, no windows)
 hypreffectsd puddle                # look-dev: steady-state pool, no window
 hypreffectsd stash                 # storm it, but keep it in a hidden silo
 hypreffectsd open                  # reverse storm: materialize it back

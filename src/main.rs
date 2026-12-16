@@ -15,11 +15,13 @@
 
 mod anim;
 mod api;
+mod debugrender;
 mod ghost;
 mod gpu;
 mod hypr;
 mod wayland;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -191,6 +193,23 @@ fn main() -> ExitCode {
         Some("status") => ExitCode::from(api::run_client(&json!({"cmd": "status"})) as u8),
         Some("stop") => ExitCode::from(api::run_client(&json!({"cmd": "stop"})) as u8),
         Some("shutdown") => ExitCode::from(api::run_client(&json!({"cmd": "shutdown"})) as u8),
+        Some("debugrender") => {
+            // debugrender <style> <progress> <time_s> <duration> <out.ppm>
+            // Offline single-frame shader render — no daemon, no overlay,
+            // no windows. The shader look-dev rig.
+            let usage = "usage: hypreffectsd debugrender <style> <progress 0..1> <time_s> <duration_s> <out.ppm>\nstyles: lava | lava-only | tidal | portal | genie";
+            let (style, progress, t, d, out) = match (args.get(1), args.get(2), args.get(3), args.get(4), args.get(5)) {
+                (Some(s), Some(pr), Some(ti), Some(du), Some(o)) => {
+                    let (pr, ti, du) = match (pr.parse::<f32>(), ti.parse::<f32>(), du.parse::<f32>()) {
+                        (Ok(pr), Ok(ti), Ok(du)) => (pr, ti, du),
+                        _ => { eprintln!("{usage}"); return ExitCode::FAILURE; }
+                    };
+                    (s.clone(), pr, ti, du, PathBuf::from(o))
+                }
+                _ => { eprintln!("{usage}"); return ExitCode::FAILURE; }
+            };
+            ExitCode::from(debugrender::run(&style, progress, t, d, &out) as u8)
+        }
         Some("-h" | "--help" | "help") => {
             print!("{}", HELP.replace("{version}", env!("CARGO_PKG_VERSION")));
             ExitCode::SUCCESS
