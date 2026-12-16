@@ -3,15 +3,25 @@
 **A GPU animation overlay daemon for Hyprland.** A transparent fullscreen
 overlay lives above your desktop; a Wayland client captures windows with
 screencopy and replays their pixels through WGSL shaders. Windows don't
-close — they are **sucked into a tornado, corkscrewing into a drain**
-while a invisible ghost placeholder holds their tile so the layout never
+close — they are **sucked into a tornado, corkscrewing into a drain**, or
+they **melt into a pool of lava** while flames lick off the crust —
+while an invisible ghost placeholder holds their tile so the layout never
 moves.
 
+![the lava melt close: the window chars, stretches and drips into the
+pool while flames rise off the crust — confined to the dying window's
+own tile](docs/melt.gif)
+
 ```
-SUPER+Q  →  capture → cloth sheet (pixel-identical) → ghost placeholder
-         →  target dies under the sheet → pour: the sheet corkscrews
-            around the funnel into the drain → ghost released (or it
-            stays resident, invisibly holding an emptied workspace)
+SUPER+Q       →  capture → cloth sheet (pixel-identical) → ghost placeholder
+                 → target dies under the sheet → pour: the sheet corkscrews
+                 around the funnel into the drain → ghost released (or it
+                 stays resident, invisibly holding an emptied workspace)
+
+SUPER+CTRL+Q  →  the same close, but lava: a crusty pool forms at the
+                 window's bottom edge, the window chars and liquefies
+                 into it behind a climbing melt line, flames rise off
+                 the crust, the pool drains away
 ```
 
 Works today on Hyprland 0.57. The overlay layer (layer-shell +
@@ -77,6 +87,33 @@ claiming a false success.
 
 ---
 
+## The lava melt
+
+The second close style (`lava` on the socket, SUPER+CTRL+Q in Omarchy).
+Same capture/ghost/lifecycle machinery as the pour, different
+shader — `shaders/lava.wgsl`, three pieces painted in painter's order:
+
+1. **The pool** — a shallow (~48px) crusty lava lake at the *closing
+   window's own* bottom edge: worley crust plates over molten flow,
+   blisters that swell and pop, fed-brightness while the melt pours in.
+2. **The melt** — a line that climbs the window from the pool surface
+   to the top edge. A narrow conversion band rides the line: content
+   dims, chars to ember red, **droops** (the source span compresses, so
+   features slide down and stretch — never mirror), and breaks up with
+   noise. Rows below the line are gone; above the band the window is
+   intact. At any instant only ~10% of the window is in transition.
+3. **The flames** — 48 squat tongues rooted in the crust, evenly
+   slotted across the pool: white-hot core → orange → red tip, spine
+   licking sideways with height, per-flame lean, ember sparks breaking
+   off near the tips. Constrained to the closing window's rect.
+
+At the end the crust roasts over, dims, and drains below the window
+edge. There is a pool-only look-dev mode — `hypreffectsd puddle` —
+that pins the pool at steady state fullscreen (well, bottom-strip) so
+you can tune the crust without melting a window every time.
+
+---
+
 ## Install
 
 ```sh
@@ -88,11 +125,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now hypreffectsd
 ```
 
-Bind a key in your Hyprland config (Omarchy Lua style):
+Bind keys in your Hyprland config (Omarchy Lua style):
 
 ```lua
-o.bind("SUPER + Q", "Effect close",
+o.bind("SUPER Q", "Effect close",
        "~/Work/hypreffectsd/target/release/hypreffectsd close")
+o.bind("SUPER + CTRL Q", "Effect lava close",
+       "~/Work/hypreffectsd/target/release/hypreffectsd lava")
 ```
 
 Requires: a wlroots-style compositor with layer-shell +
@@ -109,6 +148,9 @@ One JSON object per request; the CLI is a thin client.
 ```sh
 hypreffectsd close                 # storm the focused window (2000ms)
 hypreffectsd close 700             # quick version
+hypreffectsd lava                  # lava close: pool + melt + flames
+hypreffectsd lava 3000             # slower melt — easier to read
+hypreffectsd puddle                # look-dev: steady-state pool, no window
 hypreffectsd stash                 # storm it, but keep it in a hidden silo
 hypreffectsd open                  # reverse storm: materialize it back
 hypreffectsd flash 200 0x55aad8    # simple color flash
@@ -119,7 +161,8 @@ hypreffectsd status | jq
 JSON shapes (newline-delimited, one request per connection):
 
 ```json
-{"Close": {"duration_ms": 2000}}
+{"Close": {"duration_ms": 2000, "effect": "lava"}}
+{"Puddle": {"duration_ms": 20000}}
 {"Flash": {"duration_ms": 200, "color": [0.33, 0.67, 0.85]}}
 ```
 
@@ -171,9 +214,15 @@ range; the vertex shader switches on `kind`:
 
 | kind (lava.wgsl) | piece | what it is |
 |------|-------|------------|
-| 0 | pool band | the lava lake (24×6 grid, flowing fbm + crust) |
-| 1 | melting sheet | the window's pixels, sagging/dripping/dissolving |
-| 2 | flames | billboards rising off the pool (220, phase+frac in aux) |
+| 0 | pool band | the lava lake (24×6 grid, flowing fbm + worley crust, bubbles) |
+| 1 | melting sheet | the window's pixels — melt line, char, droop, dissolve |
+| 2 | flames | 48 fire tongues rooted in the crust (seed in `h`, `aux.x` is the kind) |
+
+Note the discipline: `aux.x` is the **fragment stage's kind
+discriminator** — the vertex stage must stamp `out.aux.x = kind` on
+every branch, or a piece silently renders through another piece's
+shading (this exact bug was the "flame wall"). Payload rides `aux.y`
+and `h`.
 
 ### The camera
 
@@ -255,9 +304,11 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 - [x] overlay, capture, tornado, close/stash/open lifecycle
 - [x] genie corkscrew close (resident ghost hold, workspace scoping)
 - [x] invisible placeholders (CSD + chrome rules)
-- [ ] **lava** — a pool under the window that it melts into, flames
-      licking neighboring windows (the ghost architecture exists for
-      exactly this: effects that temporarily touch other windows)
+- [x] **lava** — pool + climbing melt line + flames, per-window
+      confined (see the GIF at the top)
+- [ ] lava polish — the pool texture wants another look-dev pass,
+      flame/cool-down timing is tunable, per-column drips at the melt
+      line are drawn but not yet falling
 - [ ] genie-open — new windows materialize with the reverse storm
 - [ ] multi-output, dmabuf zero-copy capture
 - [ ] a focus/address plugin so closes never depend on compositor focus
