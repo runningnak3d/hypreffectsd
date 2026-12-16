@@ -266,57 +266,75 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         let heat = clamp(fbm(vec2<f32>(px * 0.006 + t * 0.03, py * 0.006)) * 0.75
             + fbm(vec2<f32>(px * 0.017 - t * 0.05, py * 0.017)) * 0.5, 0.0, 1.0);
 
-        // crust plates, two drifting worley scales sized for the 48px
-        // band (bigger cells never show seams — the band is one cell
-        // tall). Convert each scale to PIXEL distance to its nearest
-        // seam, then threshold in real pixels — cell-unit thresholds
-        // give different seam widths per scale (sub-pixel at 17px).
-        let e_px = min(
-            worley_f2f1(px, py, 34.0, t) * 34.0,
-            worley_f2f1(px, py, 17.0, t + 7.0) * 17.0);
+        // MELTY CRUST: sample the worley field through a slow domain
+        // warp — plate boundaries wobble like viscous fluid instead of
+        // reading as a polygon grid. Two drifting scales, converted to
+        // PIXEL distance to the nearest seam.
+        let warp = (fbm(vec2<f32>(px * 0.008 + t * 0.025, py * 0.009 - t * 0.02)) - 0.5) * 16.0;
+        let wpx = px + warp;
+        let wpy = py + warp * 0.6;
 
         // base: molten rock under everything — dark ember, hotter patches
         var col = mix(vec3<f32>(0.20, 0.025, 0.0), vec3<f32>(1.0, 0.35, 0.02), heat * heat);
 
-        // thin bright seams: yellow-white where the field runs hot,
-        // deep orange elsewhere; slow pulse so seams breathe
+        // seams OPEN AND CLOSE: a slow merge field slides across the
+        // lake — where it runs high the boundaries fuse shut (rafts
+        // merge into big plates; open_px must drop BELOW the typical
+        // seam distance or nothing ever fuses), where it runs low the
+        // cracks gape molten. That's the melt breathing.
+        let merge_raw = fbm(vec2<f32>(px * 0.0035 + t * 0.02, py * 0.006 - t * 0.012));
+        // push contrast: mostly fused or mostly open, rarely in between
+        let merge = clamp((merge_raw - 0.5) * 2.4 + 0.5, 0.0, 1.0);
+        let open_px = mix(12.0, 0.4, sstep(0.42, 0.60, merge));
+        // where the lake is fused, the FINE cracks seal shut entirely —
+        // only the coarse 34px seams remain, i.e. rafts merged into
+        // big plates. open zones keep the full fine + coarse network.
+        let fine_open = sstep(0.40, 0.58, merge);
+        let e_px = min(
+            worley_f2f1(wpx, wpy, 34.0, t) * 34.0,
+            worley_f2f1(wpx, wpy, 17.0, t + 7.0) * 17.0 + (1.0 - fine_open) * 40.0);
         let seam_pulse = 0.7 + 0.3 * fbm(vec2<f32>(px * 0.004 - t * 0.08, py * 0.01 + t * 0.05));
-        let crack = 1.0 - sstep(2.0, 7.0, e_px);
+        let crack = (1.0 - sstep(open_px * 0.3, open_px, e_px))
+                  * sstep(0.8, 2.0, open_px + fine_open * 3.0);
         let crack_col = mix(vec3<f32>(1.0, 0.32, 0.015), vec3<f32>(1.0, 0.85, 0.3), heat * seam_pulse);
         col = mix(col, crack_col * (0.9 + 0.6 * seam_pulse), crack);
 
-        // crust rafts: near-black, partial around the seams so every
-        // plate keeps a glowing rim; hot spots stay molten (no crust)
-        let cell_id = floor(vec2<f32>(px / 34.0, py / 34.0));
+        // crust rafts: near-black; hot spots stay molten (no crust)
+        let cell_id = floor(vec2<f32>(wpx / 34.0, wpy / 34.0));
         let tone = 0.75 + 0.5 * fract(sin(cell_id.x * 127.1 + cell_id.y * 311.7) * 437.5);
         let raft = vec3<f32>(0.05, 0.028, 0.025) * tone;
-        let plate = sstep(5.0, 11.0, e_px) * (1.0 - 0.6 * sstep(0.75, 0.96, heat));
+        let plate = sstep(open_px * 0.8, open_px + 6.0, e_px) * (1.0 - 0.6 * sstep(0.75, 0.96, heat));
         col = mix(col, raft, plate);
         // seams GLOW past the crust — the light bleeds onto the plates
         col += crack_col * crack * (0.25 + 0.35 * seam_pulse);
 
-        // blisters: molten upwellings push through the crust — a hot
-        // circle melts the plates open, a dark rim rides the swell,
-        // then the blister pops with a flash
-        for (var i = 0; i < 8; i = i + 1) {
+        // BUBBLES rise through the melt and burst at the surface line:
+        // born deep, float up (pushing the crust open as they pass),
+        // then pop — flash + a brief bright splash on the surface seam.
+        for (var i = 0; i < 9; i = i + 1) {
             let fi = f32(i);
             let seed = fi * 7.31 + 3.7;
             let bx = (fract(sin(seed) * 43758.55) * 0.84 + 0.08) * pool_w
-                   + t * 6.0 * fract(seed * 1.7);
-            let by = POOL_H * (0.30 + fract(sin(seed * 2.1) * 999.7) * 0.45);
+                   + t * 5.0 * fract(seed * 1.7);
+            let deep = POOL_H * (0.55 + fract(sin(seed * 2.1) * 999.7) * 0.4);
+            let life = fract(t * (0.22 + fract(seed * 3.3) * 0.2) + fi * 0.37);
+            let rise = sstep(0.12, 0.62, life);
+            let by = mix(deep, 2.5, rise);
+            let swell = sstep(0.10, 0.55, life) * (1.0 - sstep(0.62, 0.72, life));
+            let r = 0.12 + swell * 0.24;   // ~6-17 px
             let d = length(vec2<f32>(bx - px, by - py) / POOL_H);
-            let life = fract(t * (0.07 + fract(seed * 3.3) * 0.08) + fi * 0.37);
-            let swell = sstep(0.05, 0.65, life) * (1.0 - sstep(0.65, 0.75, life));
-            let r = 0.15 + swell * 0.25;   // 7-19 px on the 48px band
-            // molten upwelling: brightens through the crust
+            // molten upwelling: brightens through the crust as it rises
             let upwell = (1.0 - sstep(r * 0.35, r * 1.05, d)) * swell;
             col = mix(col, crack_col * (0.9 + 0.4 * heat), upwell * 0.65);
-            // pushed-up crust rim around the upwelling
+            // pushed-up crust rim around the blister
             let rimring = sstep(r * 0.6, r * 0.85, d) * (1.0 - sstep(r * 0.85, r * 1.15, d)) * swell;
             col *= 1.0 - rimring * 0.45;
-            // pop: bright flash ring, then gone
-            let pop = sstep(0.72, 0.78, life) * (1.0 - sstep(0.78, 1.0, life));
-            col += vec3<f32>(1.0, 0.7, 0.15) * (1.0 - sstep(0.0, r * 1.6, d)) * pop;
+            // burst at the surface: flash, then a splash on the seam
+            let pop = sstep(0.66, 0.72, life) * (1.0 - sstep(0.72, 0.9, life));
+            col += vec3<f32>(1.0, 0.7, 0.15) * (1.0 - sstep(0.0, r * 1.8, d)) * pop;
+            let splash = sstep(0.72, 0.78, life) * (1.0 - sstep(0.78, 0.95, life));
+            col += vec3<f32>(1.0, 0.8, 0.25)
+                 * (1.0 - sstep(0.0, r * 2.2, abs(py - 2.5))) * splash * 0.7;
         }
 
         // waterline: the seam where the melt feeds in glows while fed

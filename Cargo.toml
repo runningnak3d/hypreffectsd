@@ -21,5 +21,8 @@ wayland-protocols = { version = "0.32.1", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = "31.0.1"
 
+[build-dependencies]
+naga = "31.0.1"
+
 [dev-dependencies]
 naga = "31.0.1"
