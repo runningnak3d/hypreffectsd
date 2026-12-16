@@ -200,21 +200,28 @@ fn vs(
     }
 
     if (kind < 2.5) {
-        // FLAMES: billboards rising off the puddle surface, flickering;
-        // die down at cool-down.
+        // FLAMES: tongues of fire licking off the puddle surface.
+        // Tall billboards rooted in the lava: wide at the root,
+        // thinning to a tip; they grow fast, burn, and tip out. The
+        // whole tongue sways and the tip licks further.
         let rect = lv.rect;
         let phase = aux.x;
         let frac = aux.y;
         let flame_h = lv.params2.y;
-        let life = fract(t * (0.45 + frac * 0.45) + phase);
+        let life = fract(t * (0.5 + frac * 0.5) + phase);
         let surf = pool_surface(rect.x + rect.z * 0.5, p, t);
         let cx = rect.x + (frac - 0.5) * rect.z * 0.92;
-        let rise = life * (35.0 + frac * 70.0) * flame_h;
-        let drift = sin(t * (1.2 + frac * 1.5) + phase) * 14.0 * life;
-        let size = (5.0 + frac * 11.0) * (0.35 + life * 1.1) * (1.25 - life);
+        // life envelope: quick birth, long burn, tip-out
+        let env = sstep(0.0, 0.15, life) * (1.0 - sstep(0.62, 0.98, life));
+        let h_px = (45.0 + pow(frac, 1.5) * 140.0) * flame_h * env;
+        let w_px = 10.0 + frac * 16.0;
+        // v: 0 at the root (in the lava), 1 at the tip
+        let v = uv.y * 0.5 + 0.5;
+        // root sways a little; the tip licks much further
+        let sway = sin(t * (1.6 + frac * 1.8) + phase) * (5.0 + 18.0 * v * v);
         out.pos = to_clip(vec3<f32>(
-            cx + drift + uv.x * size,
-            surf - rise - uv.y * size * 1.35,
+            cx + sway + uv.x * w_px,
+            surf - 9.0 - v * h_px,
             0.0,
         ));
         out.aux = vec2<f32>(kind, life);
@@ -331,17 +338,35 @@ fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
         if (lv.extra.x > 0.5) {
             return vec4<f32>(0.0);
         }
-        // Flame billboard: white-yellow core -> orange -> red, fading
-        // in fast and out late, flickering with noise; dies at cool.
+        // Flame tongue: v 0 at the root (in the lava), 1 at the tip.
+        // The spine licks sideways with height, width thins toward the
+        // tip, edges are ragged with noise. Seed = in.h (per-flame;
+        // aux.x is the kind discriminator now).
         let life = in.aux.y;
-        let d = length(in.uv * 2.0 - vec2<f32>(1.0));
-        let flicker = fbm(vec2<f32>(in.uv.x * 5.0 + in.aux.x * 17.0, in.uv.y * 3.0 + t * 2.6));
-        let body = sstep(1.0, 0.10, d + flicker * 0.30);
-        let heat = clamp((1.0 - d) * (1.25 - life * 0.75), 0.0, 1.5);
-        var col = mix(vec3<f32>(0.85, 0.10, 0.0), vec3<f32>(1.0, 0.55, 0.05), heat);
-        col = mix(col, vec3<f32>(1.0, 0.95, 0.55), pow(heat, 3.0));
-        let fade = sstep(0.0, 0.10, life) * (1.0 - sstep(0.45, 0.85, life));
-        let a = clamp(body * fade * (1.0 - cool) * 0.7, 0.0, 1.0);
+        let seed = in.h * 61.0;
+        let v = clamp(in.uv.y * 0.5 + 0.5, 0.0, 1.0);
+        let x = in.uv.x;
+        // per-flame lean: some tongues curl left, some right
+        let lean = (fract(sin(seed * 1.7) * 43758.55) - 0.5) * 0.8;
+        let spine = sin(life * 11.0 + seed) * 0.22 * v * v
+                  + sin(t * 2.3 + seed * 2.0) * 0.12 * v
+                  + lean * v * v;
+        let dx = abs(x - spine);
+        let width = (1.05 - v * 0.72)
+                  * (1.0 - 0.22 * sin(life * 9.0 + v * 6.0 + seed));
+        let rag = fbm(vec2<f32>(x * 3.0 + seed, v * 4.5 - t * 3.2)) - 0.5;
+        let d = dx / max(width, 0.08) + rag * 0.4 * v;
+        let body = sstep(1.0, 0.05, d);
+        // heat: white-hot at the root -> orange -> deep red tip
+        let heat = clamp((1.0 - v * v) * (1.3 - dx * 0.7), 0.0, 1.3);
+        var col = mix(vec3<f32>(0.5, 0.06, 0.01), vec3<f32>(1.0, 0.42, 0.04), heat);
+        col = mix(col, vec3<f32>(1.0, 0.88, 0.5), sstep(0.85, 1.2, heat));
+        // ember sparks breaking off near the tip
+        let sparks = sstep(0.65, 0.95, v)
+                   * sstep(0.5, 0.8, fbm(vec2<f32>(x * 7.0 + seed, v * 6.0 + t * 4.5)));
+        col += vec3<f32>(1.0, 0.5, 0.1) * sparks * 0.9;
+        let fade = sstep(0.0, 0.12, life) * (1.0 - sstep(0.62, 0.98, life));
+        let a = clamp(body * (0.3 + 0.55 * heat) * fade * (1.0 - cool), 0.0, 0.9);
         return vec4<f32>(col * a, a);
     }
 

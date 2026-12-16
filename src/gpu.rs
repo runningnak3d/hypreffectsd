@@ -698,9 +698,11 @@ fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 9]) {
         first = idx.len() as u32;
     }
 
-    // -- lava flames (kind 8): billboards rising off the pool -----------
+    // -- lava flames (kind 8): tongues of fire off the pool -----------
     {
-        const N: u32 = 220;
+        // FEWER, DISTINCT tongues — a dense carpet of tiny blobs reads
+        // as shimmer, not fire.
+        const N: u32 = 110;
         let base = verts.len() as u32;
         let mut rng = Lcg(0x1aba_cafe_5001_0001);
         for _i in 0..N {
