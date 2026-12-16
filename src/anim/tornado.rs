@@ -176,6 +176,18 @@ impl TornadoAnim {
         Self::with_style(texture, rect, buffer, params, duration, false, crate::gpu::StormStyle::Tidal)
     }
 
+    /// Close style: portal — a swirling green portal opens in the
+    /// window's center and the window shrinks into it.
+    pub fn portal(
+        texture: wgpu::Texture,
+        rect: [f32; 4],
+        buffer: [f32; 2],
+        params: TornadoParams,
+        duration: Duration,
+    ) -> Self {
+        Self::with_style(texture, rect, buffer, params, duration, false, crate::gpu::StormStyle::Portal)
+    }
+
     pub fn reversed(
         texture: wgpu::Texture,
         rect: [f32; 4],
@@ -251,7 +263,13 @@ impl TornadoAnim {
                 self.params.horizon,
                 self.params.rim_glow,
             ],
-            extra: [0.0; 4],
+            // the portal reads the animation duration from extra.x —
+            // its elastic open/close pacing is in seconds
+            extra: if self.style == crate::gpu::StormStyle::Portal {
+                [self.duration.as_secs_f32(), 0.0, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            },
         }
     }
 
