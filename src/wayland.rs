@@ -1101,6 +1101,13 @@ impl OverlayState {
                 TornadoParams::default(),
                 duration,
             ),
+            Some("portal") => TornadoAnim::portal(
+                texture,
+                rect_px,
+                [buffer.0 as f32, buffer.1 as f32],
+                TornadoParams::default(),
+                duration,
+            ),
             _ => TornadoAnim::cloth(
                 texture,
                 rect_px,
