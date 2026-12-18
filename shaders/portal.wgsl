@@ -62,6 +62,24 @@ fn snoise2(v: vec2<f32>) -> f32 {
     return 130.0 * dot(m, g);
 }
 
+// ---- noise: value-noise fbm + 2D simplex (Ashima MIT port) ----------
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(p * vec2(0.3183099, 0.7153988));
+    q += dot(q, q.yx + 19.19);
+    return fract((q.x + q.y) * q.x);
+}
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+fn fbm(p: vec2<f32>) -> f32 {
+    return vnoise(p) * 0.55 + vnoise(p * 2.3 + 11.0) * 0.28
+         + vnoise(p * 5.1 + 29.0) * 0.17;
+}
+
 // smoothstep that tolerates reversed edges
 fn sstep(a: f32, b: f32, x: f32) -> f32 {
     let t = clamp((x - a) / (b - a), 0.0, 1.0);
@@ -248,16 +266,41 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
 
 // the window: scaled down, squished, tilted and faded into the portal
 // during the first WINDOW_OPEN_TIME seconds of the animation
-fn get_window_color(uv: vec2<f32>, p: f32) -> vec4<f32> {
+fn get_window_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
     let progress = ease_in_back(clamp(p / WINDOW_FRAC, 0.0, 1.0), 1.2);
 
     var coords = uv * 2.0 - vec2<f32>(1.0);
+    // the shrink: the whole window drains toward the portal center
     coords /= mix(vec2<f32>(1.0), vec2<f32>(WINDOW_SCALE), progress);
     coords.y /= mix(1.0, 1.0 - 0.2 * WINDOW_SQUISH, progress);
     coords.x /= mix(1.0, 1.0 - 0.1 * WINDOW_TILT * coords.y, progress);
+    // the whirl: the content spins faster the deeper it is drawn in
+    let spin = progress * 1.5;
+    let s = sin(spin);
+    let c = cos(spin);
+    coords = vec2<f32>(dot(coords, vec2<f32>(c, -s)), dot(coords, vec2<f32>(s, c)));
     coords = coords * 0.5 + vec2<f32>(0.5);
 
     var o = textureSampleLevel(tex, samp, coords, 0.0);
+
+    // THE EAT: the portal consumes the window from its edges inward.
+    // The consumption front sweeps from the window rim to the center,
+    // ragged with noise, with green-white foam at the front line.
+    let rd = length(uv * 2.0 - vec2<f32>(1.0));
+    let rag = (fbm(uv * 16.0 + vec2<f32>(t * 1.1, 0.0)) - 0.5) * 0.35;
+    let front = mix(1.42, 0.06, progress) + rag;
+    let eaten = sstep(front - 0.22, front + 0.05, rd);
+    // foam sparkle at the consumption front
+    let foam_n = fbm(uv * 22.0 + vec2<f32>(t * 2.0, 3.0));
+    let foam = (1.0 - sstep(0.0, 0.16, abs(rd - front))) * (0.35 + 0.65 * foam_n);
+    // consume: dissolve alpha from the rim inward, tint toward green
+    o.a *= 1.0 - eaten;
+    // NOTE: WGSL forbids assignments to swizzles (o.rgb = ...) — write
+    // the whole vector instead
+    let tinted = mix(o.rgb, o.rgb * vec3<f32>(0.55, 0.9, 0.7), eaten * 0.6);
+    let foam_add = vec3<f32>(0.45, 0.9, 0.45) * foam * 0.55;
+    o = vec4<f32>(tinted + foam_add, o.a);
+    // while the pass lasts, the surviving window stays fully readable
     o.a *= clamp((1.0 - progress) * 3.0, 0.0, 1.0);
     return o;
 }
@@ -265,7 +308,7 @@ fn get_window_color(uv: vec2<f32>, p: f32) -> vec4<f32> {
 @fragment
 fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     let portal = get_portal_color(in.uv, lv.out_time.z, lv.out_time.w);
-    let window = get_window_color(in.uv, lv.out_time.w);
+    let window = get_window_color(in.uv, lv.out_time.z, lv.out_time.w);
     // composite in straight alpha, output premultiplied for the blend
     let out = alpha_over(portal, window);
     return vec4<f32>(out.rgb * out.a, out.a);
