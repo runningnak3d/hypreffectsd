@@ -8,7 +8,7 @@
 //
 // Ported from Burn-My-Windows' portal.frag (GPL-3.0-or-later,
 // (c) Simon Schneegans) — same five-layer composition, adapted to the
-// hypreffectsd uniform contract (rect / out_time / extra.x = duration).
+// hypreffectsd uniform contract (rect / out_time; pacing is fraction-based).
 //
 // Kinds: 0 = portal sheet (grid over the window; everything is
 // per-pixel in the fragment stage).
@@ -99,11 +99,11 @@ fn whirl(coords: vec2<f32>, warping: f32, rotation: f32) -> vec2<f32> {
     return vec2<f32>(dot(coords, vec2<f32>(c, -s)), dot(coords, vec2<f32>(s, c)));
 }
 
-// ---- effect constants (seconds, matching BMW's defaults) ------------
-const PORTAL_OPEN_TIME: f32 = 0.4;
-const PORTAL_CLOSE_TIME: f32 = 0.4;
-const WINDOW_OPEN_TIME: f32 = 0.35;
-const PORTAL_WOBBLE_TIME: f32 = 0.8;
+// ---- effect constants (fractions of the animation, duration-free) ---
+const PORTAL_OPEN_FRAC: f32 = 0.15;   // portal snaps open in the first 15%
+const PORTAL_CLOSE_FRAC: f32 = 0.15;  // and snaps shut in the last 15%
+const WINDOW_FRAC: f32 = 0.35;        // window shrinks into it over the first 35%
+const WOBBLE_WIN: f32 = 0.12;         // elastic wobble spans 12% around the pass
 const PORTAL_WOBBLE_STRENGTH: f32 = 1.2;
 const WINDOW_SCALE: f32 = 0.3;
 const WINDOW_SQUISH: f32 = 1.0;
@@ -140,24 +140,22 @@ fn vs(
     return out;
 }
 
-// elastic distortion when the window passes through the portal
-fn get_portal_wobble(coords: vec2<f32>, p: f32, d: f32) -> vec2<f32> {
-    let progress = p * d / WINDOW_OPEN_TIME;
-    let w = clamp(1.0 - abs((progress - 1.0) / PORTAL_WOBBLE_TIME), 0.0, 1.0);
+// elastic distortion while the window passes through the portal —
+// peaks when the window finishes its pass (p = WINDOW_FRAC)
+fn get_portal_wobble(coords: vec2<f32>, p: f32) -> vec2<f32> {
+    let w = clamp(1.0 - abs((p - WINDOW_FRAC) / WOBBLE_WIN), 0.0, 1.0);
     let eased = ease_in_back(w, 1.7);
     let dist = length(coords);
     return coords * (1.0 - dist) * exp(-dist) * eased * PORTAL_WOBBLE_STRENGTH;
 }
 
 // portal scale: snaps open with overshoot, holds, snaps shut
-fn get_portal_scale(p: f32, d: f32) -> f32 {
-    let open_time = PORTAL_OPEN_TIME / d;
-    let close_time = PORTAL_CLOSE_TIME / d;
-    if (p < open_time) {
-        return ease_out_back(p / open_time, 1.5);
+fn get_portal_scale(p: f32) -> f32 {
+    if (p < PORTAL_OPEN_FRAC) {
+        return ease_out_back(p / PORTAL_OPEN_FRAC, 1.5);
     }
-    if (p > 1.0 - close_time) {
-        return ease_out_back(1.0 - (p - 1.0 + close_time) / close_time, 1.5);
+    if (p > 1.0 - PORTAL_CLOSE_FRAC) {
+        return ease_out_back(1.0 - (p - 1.0 + PORTAL_CLOSE_FRAC) / PORTAL_CLOSE_FRAC, 1.5);
     }
     return 1.0;
 }
@@ -176,26 +174,23 @@ fn get_whirled_coords(coords: vec2<f32>, speed_mult: f32, warp_mult: f32,
 }
 
 // the five-layer portal (straight-alpha color)
-fn get_portal_color(uv: vec2<f32>, t: f32, p: f32, d: f32) -> vec4<f32> {
+fn get_portal_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
     // the classic green
     let u_color = vec3<f32>(0.35, 0.85, 0.12);
     // per-run seed from the window position (stable within a close)
     let u_seed = vec2<f32>(fract(lv.rect.x * 0.013) * 40.0, fract(lv.rect.y * 0.017) * 40.0);
 
-    // origin to the window center. ASPECT-CORRECT: x is scaled by the
-    // window aspect so dist <= 1 is a true circle on screen (raw uv
-    // coords make it an ellipse that fills wide windows).
+    // the portal's own size: 25% of the window height in diameter,
+    // centered — margin 4.0 puts the rim at a quarter-window radius
     let aspect = lv.rect.z / lv.rect.w;
     var coords = (uv - vec2<f32>(0.5)) * 2.0 * vec2<f32>(aspect, 1.0);
-    // margin for the elastic overshoot: the portal circle ends up
-    // about 2/3 of the window height in diameter
-    coords *= 1.5;
+    coords *= 4.0;
 
     // open/close scale
-    let scale = get_portal_scale(p, d);
+    let scale = get_portal_scale(p);
     coords /= max(scale * 0.5 + 0.5, 0.01);
 
-    let wobble = get_portal_wobble(coords, p, d);
+    let wobble = get_portal_wobble(coords, p);
     // finer noise detail: sparkles are dots, not blobs
     let detail_scale = 10000.0 / (lv.rect.z + lv.rect.w) * 2.0;
 
@@ -253,8 +248,8 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32, d: f32) -> vec4<f32> {
 
 // the window: scaled down, squished, tilted and faded into the portal
 // during the first WINDOW_OPEN_TIME seconds of the animation
-fn get_window_color(uv: vec2<f32>, p: f32, d: f32) -> vec4<f32> {
-    let progress = ease_in_back(clamp(p * d / WINDOW_OPEN_TIME, 0.0, 1.0), 1.2);
+fn get_window_color(uv: vec2<f32>, p: f32) -> vec4<f32> {
+    let progress = ease_in_back(clamp(p / WINDOW_FRAC, 0.0, 1.0), 1.2);
 
     var coords = uv * 2.0 - vec2<f32>(1.0);
     coords /= mix(vec2<f32>(1.0), vec2<f32>(WINDOW_SCALE), progress);
@@ -269,9 +264,8 @@ fn get_window_color(uv: vec2<f32>, p: f32, d: f32) -> vec4<f32> {
 
 @fragment
 fn fs(in: VOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
-    let d = max(lv.extra.x, 1.0);
-    let portal = get_portal_color(in.uv, lv.out_time.z, lv.out_time.w, d);
-    let window = get_window_color(in.uv, lv.out_time.w, d);
+    let portal = get_portal_color(in.uv, lv.out_time.z, lv.out_time.w);
+    let window = get_window_color(in.uv, lv.out_time.w);
     // composite in straight alpha, output premultiplied for the blend
     let out = alpha_over(portal, window);
     return vec4<f32>(out.rgb * out.a, out.a);
