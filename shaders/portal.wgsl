@@ -118,10 +118,12 @@ fn whirl(coords: vec2<f32>, warping: f32, rotation: f32) -> vec2<f32> {
 }
 
 // ---- effect constants (fractions of the animation, duration-free) ---
-const PORTAL_OPEN_FRAC: f32 = 0.15;   // portal snaps open in the first 15%
-const PORTAL_CLOSE_FRAC: f32 = 0.15;  // and snaps shut in the last 15%
-const WINDOW_FRAC: f32 = 0.35;        // window shrinks into it over the first 35%
-const WOBBLE_WIN: f32 = 0.12;         // elastic wobble spans 12% around the pass
+const PORTAL_OPEN_FRAC: f32 = 0.12;   // portal snaps open in the first 12%
+const PORTAL_CLOSE_FRAC: f32 = 0.15;  // snaps shut in the last 15%
+const WINDOW_START: f32 = 0.10;       // window pass: p 0.10 -> 0.55 — the
+const WINDOW_END: f32 = 0.55;         //   suck gets real screen time, then
+                                      //   the portal HOLDS ALONE until the shut
+const WOBBLE_WIN: f32 = 0.10;         // elastic wobble spans 10% around the pass
 const PORTAL_WOBBLE_STRENGTH: f32 = 1.2;
 const WINDOW_SCALE: f32 = 0.3;
 const WINDOW_SQUISH: f32 = 1.0;
@@ -161,7 +163,7 @@ fn vs(
 // elastic distortion while the window passes through the portal —
 // peaks when the window finishes its pass (p = WINDOW_FRAC)
 fn get_portal_wobble(coords: vec2<f32>, p: f32) -> vec2<f32> {
-    let w = clamp(1.0 - abs((p - WINDOW_FRAC) / WOBBLE_WIN), 0.0, 1.0);
+    let w = clamp(1.0 - abs((p - WINDOW_END) / WOBBLE_WIN), 0.0, 1.0);
     let eased = ease_in_back(w, 1.7);
     let dist = length(coords);
     return coords * (1.0 - dist) * exp(-dist) * eased * PORTAL_WOBBLE_STRENGTH;
@@ -267,15 +269,17 @@ fn get_portal_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
 // the window: scaled down, squished, tilted and faded into the portal
 // during the first WINDOW_OPEN_TIME seconds of the animation
 fn get_window_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
-    let progress = ease_in_back(clamp(p / WINDOW_FRAC, 0.0, 1.0), 1.2);
+    let window_p = clamp((p - WINDOW_START) / (WINDOW_END - WINDOW_START), 0.0, 1.0);
+    let progress = ease_in_back(window_p, 1.2);
 
     var coords = uv * 2.0 - vec2<f32>(1.0);
     // the shrink: the whole window drains toward the portal center
     coords /= mix(vec2<f32>(1.0), vec2<f32>(WINDOW_SCALE), progress);
     coords.y /= mix(1.0, 1.0 - 0.2 * WINDOW_SQUISH, progress);
     coords.x /= mix(1.0, 1.0 - 0.1 * WINDOW_TILT * coords.y, progress);
-    // the whirl: the content spins faster the deeper it is drawn in
-    let spin = progress * 1.5;
+    // the whirl: slow start, accelerating finish — the content visibly
+    // spins up as the portal takes it
+    let spin = window_p * window_p * 3.2;
     let s = sin(spin);
     let c = cos(spin);
     coords = vec2<f32>(dot(coords, vec2<f32>(c, -s)), dot(coords, vec2<f32>(s, c)));
@@ -288,7 +292,7 @@ fn get_window_color(uv: vec2<f32>, t: f32, p: f32) -> vec4<f32> {
     // ragged with noise, with green-white foam at the front line.
     let rd = length(uv * 2.0 - vec2<f32>(1.0));
     let rag = (fbm(uv * 16.0 + vec2<f32>(t * 1.1, 0.0)) - 0.5) * 0.35;
-    let front = mix(1.42, 0.06, progress) + rag;
+    let front = mix(1.42, 0.06, window_p) + rag + sin(window_p * 14.0) * 0.06;
     let eaten = sstep(front - 0.22, front + 0.05, rd);
     // foam sparkle at the consumption front
     let foam_n = fbm(uv * 22.0 + vec2<f32>(t * 2.0, 3.0));
