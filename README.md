@@ -345,6 +345,12 @@ Default close duration is 2000ms (`default_close_duration_ms` in
   until a window opens there (`openwindow` via socket2) or the view
   moves on. It is invisible by rule (`no_blur`, `no_shadow`,
   `border_size 0`, `rounding 0`) and requests client-side decorations.
+  That rule is registered at runtime, and Hyprland **wipes every
+  runtime rule on config reload** — so the daemon re-registers it on
+  every `configreloaded` event. Skip that, and the first edited config
+  file brings the placeholder back: transparent, but blurred and
+  bordered. The placeholder can also hold focus (that is how it keeps
+  the tile), so `close` refuses to storm it — nothing real is focused.
 
 ---
 

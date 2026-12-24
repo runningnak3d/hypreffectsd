@@ -202,8 +202,14 @@ pub fn focus_direction(dir: &str) -> Result<(), String> {
 
 /// Register the chrome-kill window rule for the ghost placeholder
 /// class: no blur, no shadow, no border, no rounding — the resident
-/// ghost must be completely invisible. Runtime + session-scoped:
-/// re-registered on every daemon (re)connect.
+/// ghost must be completely invisible.
+///
+/// The rule lives ONLY at runtime, and Hyprland wipes every runtime
+/// rule on config reload (`CConfigManager::reload()` clears the rule
+/// engine and its Lua rule map; only file-declared rules come back).
+/// So it is registered on every daemon (re)connect AND again on every
+/// `configreloaded` event — see the socket2 loop. Registration is
+/// idempotent by name and re-applies to already-mapped windows.
 pub fn set_ghost_chrome_rule() -> Result<(), String> {
     eval(
         "hl.window_rule({ name = 'hypreffectsd-ghost-chrome', match = { class = 'hypreffectsd-ghost' }, \

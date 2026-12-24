@@ -1577,6 +1577,31 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                                         line.strip_prefix("destroyworkspace>>")
                                     {
                                         state.release_resident(rest);
+                                    } else if line.strip_prefix("configreloaded>>").is_some() {
+                                        // A config reload wipes EVERY
+                                        // runtime-registered window rule:
+                                        // Hyprland's CConfigManager::reload()
+                                        // clears the rule engine and its
+                                        // Lua rule map, and only file-declared
+                                        // rules come back. The ghost's
+                                        // chrome-kill rule is runtime-only,
+                                        // so one reload (an edited config, a
+                                        // bar plugin rewriting its file)
+                                        // leaves the placeholder visible —
+                                        // transparent, but blurred and
+                                        // bordered. Re-register it now.
+                                        // Registration is idempotent by name
+                                        // and re-applies to windows already
+                                        // mapped, so long-lived resident
+                                        // ghosts heal too.
+                                        match hypr::set_ghost_chrome_rule() {
+                                            Ok(()) => log::info!(
+                                                "config reloaded — ghost chrome rule re-registered"
+                                            ),
+                                            Err(e) => log::warn!(
+                                                "ghost chrome rule after config reload: {e}"
+                                            ),
+                                        }
                                     }
                                 }
                             }
@@ -1801,6 +1826,18 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     return;
                 }
             };
+            // The invisible placeholder can hold focus — by design it
+            // takes the compositor's refocus when its target dies so
+            // the tile never moves. A close keybind pressed then would
+            // storm our own ghost: an effect over nothing, a fresh
+            // ghost to hold the ghost's tile, and a confusing WARN
+            // trail. Nothing real is focused, so there is nothing to
+            // close.
+            if win.class == crate::ghost::GHOST_APP_ID {
+                log::info!("close: only the ghost placeholder is focused — nothing to close");
+                api::respond(&stream, &api::ok_response("nothing-to-close"));
+                return;
+            }
             log::info!("close: storming {} ({})", win.address, win.class);
             match state.begin_capture(Some(win.rect), stream) {
                 Ok(()) => {
@@ -1826,6 +1863,12 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                     return;
                 }
             };
+            // Same guard as Close: never storm our own placeholder.
+            if win.class == crate::ghost::GHOST_APP_ID {
+                log::info!("stash: only the ghost placeholder is focused — nothing to stash");
+                api::respond(&stream, &api::ok_response("nothing-to-stash"));
+                return;
+            }
             log::info!("stash: storming {} ({})", win.address, win.class);
             match state.begin_capture(Some(win.rect), stream) {
                 Ok(()) => {

@@ -20,7 +20,7 @@ use wgpu::util::DeviceExt;
 
 use crate::gpu::{
     build_storm_mesh, LAVA_SHADER, PORTAL_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
-    TORNADO_SHADER, UNIFORM_SLOT,
+    TORNADO_SHADER,
 };
 
 const W: u32 = 1920;
