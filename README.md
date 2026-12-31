@@ -14,8 +14,8 @@ placeholder holds their tile so the layout never moves.
 | ![the tornado close: the window corkscrews into a funnel drain while streamers swirl](docs/tornado.gif) | ![the lava melt close: the window drips and is pulled down into the pool in long sheets while flames rise off the crust](docs/melt.gif) |
 | **the portal** (Burn-My-Windows' own) | **fire** (Burn-My-Windows' own) |
 | ![the portal close: the window is sucked toward its centre, then a green swirling portal holds alone and closes](docs/portal.gif) | ![the fire close: a burn front sweeps down the window, the flames cool to embers and fade](docs/fire.gif) |
-| the tidal wave | |
-| ![the tidal close: a breaking wave sweeps across the window and drains](docs/tidal.gif) | |
+| the tidal wave | the cloth morph (float / swap) |
+| ![the tidal close: a breaking wave sweeps across the window and drains](docs/tidal.gif) | ![the cloth morph: a window travels from one half of the screen to the other like fabric picked up by its leading edge](docs/morph-cloth.gif) |
 
 Every GIF but the tornado is rendered by the headless rig
 (`debugrender`) on its procedural dark window — live uniforms, true
@@ -254,7 +254,12 @@ floating state, `swap <dir>` swaps it with a neighbour — and the
 window's capture glides from where the window was to where the
 compositor put it (`anim/morph.rs`, the `WinWin` shape: one window,
 from → to). The real window is hidden under the glide and revealed
-under its last frame.
+under its last frame. Two effects, picked the way a close's list picks:
+`glide` (the capture moved and stretched on an ease-in-out) and
+`cloth` (`shaders/morph.wgsl`: the sheet picked up by its leading
+edge, a wave running front to back through it, each point lifting
+toward the viewer mid-flight). `[float]` and `[swap]` tables in
+`config.toml`; with none, a random pick that never repeats.
 
 Hiding is **a tag plus a rule, by construction reversible**. The window
 is tagged `hypreffectsd-hidden` (`hl.dsp.window.tag`, the same
@@ -530,8 +535,9 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 - [x] hide-morph-reveal: `float` and `swap` glide a window from rect A
       to rect B while the real one hides under a tag — with a ledger,
       a watchdog, a startup sweep and an ExecStopPost failsafe
-- [ ] more morph effects (`[float] effects = [...]` is read; `glide`
-      is the only one), cloth re-authored natively
+- [x] two morph effects — `glide` and `cloth` — picked per action
+      from `[float]` / `[swap]` lists (`hypreffectsd debugrender
+      morph-cloth <p> …` for the cloth's look-dev)
 - [ ] workspace transitions (freeze → switch → capture → animate)
 - [ ] open — new windows materialize, behind a flag and a failsafe
 - [ ] lava polish — Brian's list; the melt is the real shader's since

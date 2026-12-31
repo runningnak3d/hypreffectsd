@@ -204,7 +204,7 @@ enum AfterCapture {
     Preview { effect: String, duration: Duration },
     /// A morph action: hide the window, let the compositor move it,
     /// glide its capture to the new place, reveal it.
-    Morph { address: String, workspace: String, action: MorphAction, duration: Duration },
+    Morph { address: String, workspace: String, action: MorphAction, duration: Duration, list: &'static str },
 }
 
 /// What to do when the running animation completes.
@@ -334,6 +334,10 @@ enum MorphPhase {
 struct MorphChain {
     address: String,
     action: MorphAction,
+    /// The config table this action picks its effect from.
+    list: &'static str,
+    /// The previous pick in that list, for `random` / `cycle`.
+    pick_last: Option<usize>,
     /// The capture texture, at rect A (buffer px).
     tex_id: u64,
     rect_a: [f32; 4],
@@ -1151,8 +1155,8 @@ impl OverlayState {
                     log::warn!("preview rejected: {e}");
                 }
             }
-            Some(AfterCapture::Morph { address, workspace, action, duration }) => {
-                if let Err(e) = self.execute_morph(&pending, address, workspace, action, duration) {
+            Some(AfterCapture::Morph { address, workspace, action, duration, list }) => {
+                if let Err(e) = self.execute_morph(&pending, address, workspace, action, duration, list, None) {
                     log::warn!("morph rejected: {e}");
                 }
             }
@@ -1386,6 +1390,7 @@ impl OverlayState {
     /// Morph: capture A → sheet → hide → dispatch → settle → glide →
     /// reveal. The sheet (the capture at rect A) goes up first, exactly
     /// as a close does; the chain then runs on its own ticks.
+    #[allow(clippy::too_many_arguments)]
     fn execute_morph(
         &mut self,
         pending: &PendingCapture,
@@ -1393,6 +1398,8 @@ impl OverlayState {
         workspace: String,
         action: MorphAction,
         duration: Duration,
+        list: &'static str,
+        last: Option<usize>,
     ) -> Result<(), String> {
         let texture = match self.textures.get(&pending.tex_id) {
             Some(e) => e.tex.texture.clone(),
@@ -1420,6 +1427,8 @@ impl OverlayState {
         self.morph = Some(MorphChain {
             address,
             action,
+            list,
+            pick_last: last,
             tex_id: pending.tex_id,
             rect_a,
             duration,
@@ -1504,8 +1513,10 @@ impl OverlayState {
                             let from = c.rect_a;
                             let duration = c.duration;
                             let tex_id = c.tex_id;
+                            let list = c.list;
+                            let last = c.pick_last;
                             c.phase = MorphPhase::Anim;
-                            self.start_glide(address.clone(), from, rect_b, duration, tex_id);
+                            self.start_glide(address.clone(), from, rect_b, duration, tex_id, list, last);
                         }
                     }
                 }
@@ -1516,7 +1527,17 @@ impl OverlayState {
 
     /// The glide: the capture from rect A to rect B over the duration,
     /// revealing at its end.
-    fn start_glide(&mut self, address: String, from: [f32; 4], rect_b: Rect, duration: Duration, tex_id: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn start_glide(
+        &mut self,
+        address: String,
+        from: [f32; 4],
+        rect_b: Rect,
+        duration: Duration,
+        tex_id: u64,
+        list: &'static str,
+        last: Option<usize>,
+    ) {
         let chain_age = self.morph.as_ref().map(|c| c.started.elapsed());
         let scale = self.scale as f32;
         let to = [
@@ -1534,12 +1555,16 @@ impl OverlayState {
             self.cancel_morph("the sheet ended before the glide could start".into());
             return;
         };
+        // Which morph effect: the action's list decides, as a close's does.
+        let effect = pick_morph_effect(list, last);
         log::info!(
-            "morph: gliding {address} from {:?} to {:?} over {} ms",
-            from, to, duration.as_millis()
+            "morph: {} {address} from {:?} to {:?} over {} ms",
+            effect.name, from, to, duration.as_millis()
         );
         self.after_anim = None;
-        if let Err(e) = self.begin_anim(Box::new(MorphAnim::new(texture, from, to, duration)), notify) {
+        let buffer = [self.buffer_size().0 as f32, self.buffer_size().1 as f32];
+        let anim = Box::new(MorphAnim::new(texture, from, to, buffer, duration, effect.effect));
+        if let Err(e) = self.begin_anim(anim, notify) {
             self.cancel_morph(format!("glide rejected: {e}"));
             return;
         }
@@ -2102,6 +2127,35 @@ fn focused_real_window(state: &OverlayState, stream: &UnixStream) -> Option<crat
     Some(win)
 }
 
+/// A morph effect picked by name.
+struct MorphPick {
+    effect: crate::anim::morph::MorphEffect,
+    name: &'static str,
+}
+
+/// Which morph effect an action's list gives this time — the same
+/// `random` / `cycle` / `first` a close's list uses. An empty or
+/// missing list is every morph effect; an unknown name is glide.
+fn pick_morph_effect(list: &'static str, last: Option<usize>) -> MorphPick {
+    let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+        log::warn!("config: {e}; using the defaults");
+        crate::config::Config::default()
+    });
+    let action = match list {
+        "swap" => &cfg.swap,
+        _ => &cfg.float,
+    };
+    let name: &'static str = match cfg.choose(action, crate::anim::morph::MORPH_EFFECTS, last) {
+        Ok(ch) if ch.effect == "cloth" => "cloth",
+        Ok(_) => "glide",
+        Err(e) => {
+            log::warn!("morph: {e}; glide");
+            "glide"
+        }
+    };
+    MorphPick { effect: crate::anim::morph::MorphEffect::by_name(name).unwrap_or_default(), name }
+}
+
 /// A morph's duration: the client's, else its action list's, else the
 /// default glide.
 fn morph_duration(action: &str, requested: Option<u64>) -> Duration {
@@ -2115,13 +2169,20 @@ fn morph_duration(action: &str, requested: Option<u64>) -> Duration {
 }
 
 /// Capture the window and hand the capture to the morph chain.
-fn begin_morph(state: &mut OverlayState, stream: UnixStream, win: crate::compositor::WindowInfo, action: MorphAction, duration: Duration) {
+fn begin_morph(
+    state: &mut OverlayState,
+    stream: UnixStream,
+    win: crate::compositor::WindowInfo,
+    action: MorphAction,
+    duration: Duration,
+    list: &'static str,
+) {
     let workspace = win.workspace.clone();
     let address = win.address.clone();
     if let Err(e) = state.begin_capture(Some(win.rect), stream) {
         log::warn!("morph rejected: {e}");
     } else {
-        state.after_capture = Some(AfterCapture::Morph { address, workspace, action, duration });
+        state.after_capture = Some(AfterCapture::Morph { address, workspace, action, duration, list });
     }
 }
 
@@ -2381,7 +2442,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let duration = morph_duration("float", duration_ms);
             let Some(win) = focused_real_window(state, &stream) else { return };
             log::info!("morph: floating toggle on {} ({})", win.address, win.class);
-            begin_morph(state, stream, win, MorphAction::ToggleFloat, duration);
+            begin_morph(state, stream, win, MorphAction::ToggleFloat, duration, "float");
         }
         api::Request::Swap { direction, duration_ms } => {
             if !state.compositor.capabilities().hide_window
@@ -2397,7 +2458,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let duration = morph_duration("swap", duration_ms);
             let Some(win) = focused_real_window(state, &stream) else { return };
             log::info!("morph: swap {direction} on {} ({})", win.address, win.class);
-            begin_morph(state, stream, win, MorphAction::Swap(direction), duration);
+            begin_morph(state, stream, win, MorphAction::Swap(direction), duration, "swap");
         }
         api::Request::Stash { duration_ms } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));

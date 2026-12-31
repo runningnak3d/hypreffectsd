@@ -24,7 +24,7 @@ use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::gpu::UNIFORM_SLOT;
 use crate::gpu::{
-    build_storm_mesh, LAVA_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
+    build_storm_mesh, LAVA_SHADER, MORPH_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
     TORNADO_SHADER,
 };
 
@@ -44,6 +44,7 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         (_, Some(_)) => TORNADO_SHADER, // unused; the effect brings its module
         ("lava" | "lava-only", None) => LAVA_SHADER,
         ("tidal", None) => TIDAL_SHADER,
+        ("morph-cloth", None) => MORPH_SHADER,
         ("genie" | "cloth", None) => TORNADO_SHADER,
         (other, None) => {
             eprintln!(
@@ -202,7 +203,14 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         "tidal" => TornadoAnim::tidal(capture.clone(), rect_px, buffer_px, new(), dur),
         _ => TornadoAnim::genie(capture.clone(), rect_px, buffer_px, new(), dur),
     };
-    let uniforms: StormUniforms = anim.uniforms(t, progress);
+    let mut uniforms: StormUniforms = anim.uniforms(t, progress);
+    // The cloth morph, look-dev: a window travelling from the left half
+    // of the screen to the right half.
+    if style == "morph-cloth" {
+        uniforms.rect = [12.0, 42.0, 941.0, 1116.0];
+        uniforms.geom = [967.0, 42.0, 941.0, 1116.0];
+        uniforms.params = [0.45, 70.0, 12.0, 0.0];
+    }
     // A whole ring slot, zero-padded: the layout binds UNIFORM_SLOT for
     // every style, so a library effect's larger block validates too.
     let mut slot_bytes = [0u8; UNIFORM_SLOT];
@@ -421,6 +429,10 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                 }
                 "lava-only" => {
                     let (a, b) = piece("pool");
+                    pass.draw_indexed(a..b, 0, 0..1);
+                }
+                "morph-cloth" => {
+                    let (a, b) = piece("tsh");
                     pass.draw_indexed(a..b, 0, 0..1);
                 }
                 "tidal" => {

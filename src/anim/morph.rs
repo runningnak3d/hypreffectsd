@@ -2,27 +2,57 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `morph` — the `WinWin` effect: a window's capture glides from where
+//! `morph` — the `WinWin` effects: a window's capture travels from where
 //! the window was to where the compositor just put it, while the real
-//! window stays hidden underneath. The first and, for now, only morph
-//! effect (`glide`); cloth is the plan.
+//! window stays hidden underneath. Two so far: `glide`, the capture
+//! moved and stretched on an ease; `cloth` (`shaders/morph.wgsl`), the
+//! sheet picked up by its leading edge with a wave running through it.
 
 use std::time::Duration;
 
 use super::Animation;
-use crate::gpu::DrawOp;
+use crate::gpu::{DrawOp, StormStyle, StormUniforms};
+
+/// Every morph effect, by the name the config and the socket use.
+pub const MORPH_EFFECTS: &[&str] = &["glide", "cloth"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MorphEffect {
+    #[default]
+    Glide,
+    Cloth,
+}
+
+impl MorphEffect {
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "glide" => Some(Self::Glide),
+            "cloth" => Some(Self::Cloth),
+            _ => None,
+        }
+    }
+}
 
 pub struct MorphAnim {
     texture: wgpu::Texture,
     /// [x, y, w, h] in buffer pixels.
     from: [f32; 4],
     to: [f32; 4],
+    buffer: [f32; 2],
     duration: Duration,
+    effect: MorphEffect,
 }
 
 impl MorphAnim {
-    pub fn new(texture: wgpu::Texture, from: [f32; 4], to: [f32; 4], duration: Duration) -> Self {
-        Self { texture, from, to, duration }
+    pub fn new(
+        texture: wgpu::Texture,
+        from: [f32; 4],
+        to: [f32; 4],
+        buffer: [f32; 2],
+        duration: Duration,
+        effect: MorphEffect,
+    ) -> Self {
+        Self { texture, from, to, buffer, duration, effect }
     }
 
     /// Where the sheet is at progress `p`.
@@ -61,11 +91,27 @@ impl Animation for MorphAnim {
             return false;
         }
         ops.push(DrawOp::Clear([0.0; 4]));
-        ops.push(DrawOp::Texture {
-            texture: &self.texture,
-            rect: self.rect_at(p),
-            alpha: 1.0,
-        });
+        match self.effect {
+            MorphEffect::Glide => ops.push(DrawOp::Texture {
+                texture: &self.texture,
+                rect: self.rect_at(p),
+                alpha: 1.0,
+            }),
+            MorphEffect::Cloth => ops.push(DrawOp::Tornado {
+                texture: &self.texture,
+                uniforms: Box::new(StormUniforms {
+                    rect: self.from,
+                    out_time: [self.buffer[0], self.buffer[1], elapsed.as_secs_f32(), p],
+                    geom: self.to,
+                    // lag, lift (px toward the viewer), ripple (px across)
+                    params: [0.45, 70.0, 12.0, 0.0],
+                    params2: [0.0; 4],
+                    extra: [0.0; 4],
+                }),
+                style: StormStyle::MorphCloth,
+                cloth: &[],
+            }),
+        }
         true
     }
 }

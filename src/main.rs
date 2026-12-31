@@ -180,7 +180,7 @@ fn main() -> ExitCode {
                     eprintln!("hypreffectsd: cannot create {}: {e}", dir.display());
                     return ExitCode::FAILURE;
                 }
-                match std::fs::write(&path, config::Config::template(&crate::anim::close_effects())) {
+                match std::fs::write(&path, config::Config::template(&crate::anim::close_effects(), crate::anim::morph::MORPH_EFFECTS)) {
                     Ok(()) => println!("wrote {}", path.display()),
                     Err(e) => {
                         eprintln!("hypreffectsd: cannot write {}: {e}", path.display());

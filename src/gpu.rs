@@ -28,6 +28,7 @@ const GHOST_SHADER: &str = include_str!("../shaders/ghost.wgsl");
 pub(crate) const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
 pub const LAVA_SHADER: &str = include_str!("../shaders/lava.wgsl");
 pub const TIDAL_SHADER: &str = include_str!("../shaders/tidal.wgsl");
+pub const MORPH_SHADER: &str = include_str!("../shaders/morph.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 pub(crate) const MAX_DRAWS: usize = 8;
@@ -60,6 +61,9 @@ pub enum StormStyle {
     /// Tidal: a breaking wave sweeps across the window from the
     /// monitor's far edge, drowning the content in foam, then drains.
     Tidal,
+    /// Morph cloth: a window's capture travels from rect A to rect B
+    /// like fabric picked up by its leading edge (morph.wgsl).
+    MorphCloth,
 }
 
 /// One frame's work. Colors are premultiplied at clear time; textures
@@ -508,6 +512,8 @@ pub struct TornadoAssets {
     pub lava_pipe: wgpu::RenderPipeline,
     /// tidal.wgsl pipeline: the wave effect's own module.
     pub tidal_pipe: wgpu::RenderPipeline,
+    /// morph.wgsl pipeline: the cloth morph on the tidal sheet's grid.
+    pub morph_pipe: wgpu::RenderPipeline,
     pipe_none: wgpu::RenderPipeline,
     /// cull front → the far side of the tube (drawn dim, behind).
     pipe_back: wgpu::RenderPipeline,
@@ -1005,6 +1011,11 @@ impl Gpu {
                 source: wgpu::ShaderSource::Wgsl(TIDAL_SHADER.into()),
             });
             let tidal_pipe = make_with(&tidal_shader, "hypreffectsd-tidal-pipe", None);
+            let morph_shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("hypreffectsd-morph-shader"),
+                source: wgpu::ShaderSource::Wgsl(MORPH_SHADER.into()),
+            });
+            let morph_pipe = make_with(&morph_shader, "hypreffectsd-morph-pipe", None);
             let [window, debris, tube, streamers, pieces, genie, pool, lavasheet, flames, tidalsheet, tidalspray, lavadrips] = pieces;
             log::info!(
                 "storm mesh: verts={} idx={} window={:?} debris={:?} tube={:?} streamers={:?}",
@@ -1032,6 +1043,7 @@ impl Gpu {
                 lavadrips,
                 lava_pipe,
                 tidal_pipe,
+                morph_pipe,
                 pipe_none,
                 pipe_back,
                 pipe_front,
@@ -1374,6 +1386,17 @@ impl Gpu {
                                     0, 0..1,
                                 );
                             }
+                            StormStyle::MorphCloth => {
+                                // The cloth morph (morph.wgsl): the
+                                // tidal sheet's grid, warped in the vertex
+                                // stage from rect A to rect B.
+                                pass.set_pipeline(&assets.morph_pipe);
+                                pass.draw_indexed(
+                                    assets.tidalsheet.first_index
+                                        ..assets.tidalsheet.first_index + assets.tidalsheet.count,
+                                    0, 0..1,
+                                );
+                            }
                             StormStyle::Tidal => {
                                 // The wave (tidal.wgsl): sheet with the
                                 // drowned capture, then spray droplets
@@ -1393,7 +1416,7 @@ impl Gpu {
                         }
                         // Lava draws only its own pieces (pool, sheet,
                         // flames) — the funnel machinery stays home.
-                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal) {
+                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal | StormStyle::MorphCloth) {
                             pass.draw_indexed(
                                 assets.debris.first_index..assets.debris.first_index + assets.debris.count,
                                 0, 0..1,
@@ -1422,7 +1445,7 @@ impl Gpu {
                         // the funnel machinery stays home (the
                         // streamers read as giant rings around the
                         // pool mouth).
-                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal) {
+                        if !matches!(*style, StormStyle::Lava | StormStyle::Tidal | StormStyle::MorphCloth) {
                             pass.set_pipeline(&assets.pipe_none);
                             pass.draw_indexed(
                                 assets.streamers.first_index
@@ -1701,6 +1724,17 @@ mod shader_tests {
             naga::valid::Capabilities::empty(),
         );
         validator.validate(&module).expect("ghost.wgsl validation error");
+    }
+
+    #[test]
+    fn morph_shader_parses() {
+        let source = include_str!("../shaders/morph.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("morph.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).expect("morph.wgsl validation error");
     }
 
     #[test]

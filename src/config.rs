@@ -102,8 +102,13 @@ impl Config {
 
     /// The file as `config init` writes it: every effect the daemon has,
     /// with the comments that explain it.
-    pub fn template(available: &[&str]) -> String {
+    pub fn template(available: &[&str], morph: &[&str]) -> String {
         let list = available
+            .iter()
+            .map(|e| format!("\"{e}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let morph = morph
             .iter()
             .map(|e| format!("\"{e}\""))
             .collect::<Vec<_>>()
@@ -122,7 +127,16 @@ impl Config {
             # Optional: a duration for every effect here, in ms. Leave it out\n\
             # and each effect takes its own default (genie 2000, fire 1500,\n\
             # portal 1250 …).\n\
-            # duration_ms = 2000\n"
+            # duration_ms = 2000\n\n\
+            [float]\n\
+            # SUPER+T: the window glides (or travels as cloth) from its old\n\
+            # rect to the new one while the real one hides.\n\
+            effects = [{morph}]\n\
+            pick = \"random\"\n\n\
+            [swap]\n\
+            # SUPER+SHIFT+arrows: the same, to the neighbour's place.\n\
+            effects = [{morph}]\n\
+            pick = \"random\"\n"
         )
     }
 
@@ -258,7 +272,7 @@ mod tests {
 
     #[test]
     fn the_template_parses() {
-        let t = Config::template(ALL);
+        let t = Config::template(ALL, &["glide", "cloth"]);
         let c: Config = toml::from_str(&t).unwrap();
         assert_eq!(c.close.effects.len(), ALL.len());
         assert_eq!(c.close.pick, Pick::Random);
