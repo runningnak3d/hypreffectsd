@@ -41,6 +41,19 @@ pub static DEFAULTS: &[EffectDefaults] = &[
         ],
     },
     EffectDefaults {
+        nick: "broken-glass",
+        animation_ms: 1000,
+        actor_scale: [2.0, 2.0],
+        uniforms: &[
+            ("uSeed", Def::Random),
+            ("uEpicenter", Def::Val(Val::V2([0.5, 0.5]))),
+            ("uShardShape", Def::Val(Val::F(0.0))),
+            ("uShardScale", Def::Val(Val::F(1.0))),
+            ("uBlowForce", Def::Val(Val::F(0.5))),
+            ("uGravity", Def::Val(Val::F(-1.0))),
+        ],
+    },
+    EffectDefaults {
         nick: "doom",
         animation_ms: 1000,
         actor_scale: [1.0, 2.0],
@@ -156,6 +169,18 @@ pub static DEFAULTS: &[EffectDefaults] = &[
         ],
     },
     EffectDefaults {
+        nick: "matrix",
+        animation_ms: 1500,
+        actor_scale: [1.0, 1.25],
+        uniforms: &[
+            ("uTrailColor", Def::Val(Val::V3([0.098, 1.0, 0.349]))),
+            ("uTipColor", Def::Val(Val::V3([1.0, 1.0, 1.0]))),
+            ("uLetterSize", Def::Val(Val::F(20.0))),
+            ("uRandomness", Def::Val(Val::F(1.0))),
+            ("uOverShoot", Def::Val(Val::F(0.25))),
+        ],
+    },
+    EffectDefaults {
         nick: "mushroom",
         animation_ms: 1500,
         actor_scale: [1.0, 1.0],
@@ -175,6 +200,14 @@ pub static DEFAULTS: &[EffectDefaults] = &[
             ("uRingRotation", Def::Val(Val::F(1.33))),
             ("uStarCount", Def::Val(Val::F(5.0))),
             ("uSeed", Def::Random),
+        ],
+    },
+    EffectDefaults {
+        nick: "paint-brush",
+        animation_ms: 1000,
+        actor_scale: [1.0, 1.0],
+        uniforms: &[
+            ("uBrushSize", Def::Val(Val::F(3.0))),
         ],
     },
     EffectDefaults {
@@ -239,6 +272,16 @@ pub static DEFAULTS: &[EffectDefaults] = &[
         ],
     },
     EffectDefaults {
+        nick: "snap",
+        animation_ms: 1500,
+        actor_scale: [1.2, 1.2],
+        uniforms: &[
+            ("uDustColor", Def::Val(Val::V4([0.1961, 0.1569, 0.1373, 1.0]))),
+            ("uSeed", Def::Random),
+            ("uDustScale", Def::Val(Val::F(3.0))),
+        ],
+    },
+    EffectDefaults {
         nick: "team-rocket",
         animation_ms: 1500,
         actor_scale: [1.0, 1.0],
@@ -250,6 +293,18 @@ pub static DEFAULTS: &[EffectDefaults] = &[
             ("uSparkleRot", Def::Val(Val::F(0.33))),
             ("uSparkleSize", Def::Val(Val::F(0.75))),
             ("uSeed", Def::Random),
+        ],
+    },
+    EffectDefaults {
+        nick: "trex",
+        animation_ms: 1000,
+        actor_scale: [1.075, 1.075],
+        uniforms: &[
+            ("uFlashColor", Def::Val(Val::V4([0.6667, 0.0, 0.0, 1.0]))),
+            ("uSeed", Def::Random),
+            ("uClawSize", Def::Val(Val::F(1.0))),
+            ("uNumClaws", Def::Val(Val::F(5.0))),
+            ("uWarpIntensity", Def::Val(Val::F(0.15))),
         ],
     },
     EffectDefaults {

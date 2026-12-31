@@ -16,6 +16,8 @@ raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2"
+# Decodes the Burn-My-Windows effects' own images (PNG only).
+image = { version = "0.25", default-features = false, features = ["png"] }
 smithay-client-toolkit = "0.21.1"
 wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.1", features = ["client"] }

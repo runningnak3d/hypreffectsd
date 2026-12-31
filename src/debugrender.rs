@@ -125,6 +125,16 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -229,6 +239,35 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
+    // A library effect's own image (font atlas, brush…), or the capture
+    // texture standing in for an unused binding 4.
+    let effect_image = match library.and_then(|e| {
+        let (name, _, _, image) = crate::bmw::effect(e).expect("ported effect");
+        image.and_then(|_| crate::anim::bmw_textures::decode(name))
+    }) {
+        Some(Ok((rgba, [w, h]))) => Some(device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("hypreffectsd-debugrender-effect-image"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &rgba,
+        )),
+        Some(Err(e)) => panic!("{e}"),
+        None => None,
+    };
+    let effect_image_view = match &effect_image {
+        Some(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+        None => capture.create_view(&wgpu::TextureViewDescriptor::default()),
+    };
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("hypreffectsd-debugrender-bind"),
         layout: &layout,
@@ -256,6 +295,10 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                     offset: 0,
                     size: None,
                 }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&effect_image_view),
             },
         ],
     });
@@ -304,7 +347,7 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     // A library effect brings its own module from the build-time table.
     let mut library_pipe = None;
     if let Some(effect) = library {
-        let (name, source, _) = crate::bmw::effect(effect).expect("ported effect");
+        let (name, source, _, _) = crate::bmw::effect(effect).expect("ported effect");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(std::format!("hypreffectsd-debugrender-bmw-{name}").leak()),
             source: wgpu::ShaderSource::Wgsl(source.into()),

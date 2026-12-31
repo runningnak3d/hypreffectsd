@@ -20,10 +20,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "resources", "bmw", "defaults.json")
 OUT = os.path.join(ROOT, "src", "anim", "bmw_defaults.rs")
 
-LAYERED_OR_TEXTURE = {
+LAYERED = {
     # keep in step with resources/bmw/skip.txt
-    "aperture-panels", "morph", "wormhole", "broken-glass", "matrix",
-    "paint-brush", "snap", "trex",
+    "aperture-panels", "morph", "wormhole",
 }
 
 
@@ -60,7 +59,7 @@ def main():
     ]
     n = 0
     for nick in sorted(d):
-        if nick in LAYERED_OR_TEXTURE:
+        if nick in LAYERED:
             continue
         e = d[nick]
         sx, sy = e["actor_scale"]

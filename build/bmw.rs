@@ -114,7 +114,10 @@ pub fn build(out_dir: &Path) {
         let src = resolve_conditionals(&src, &nick);
 
         // -- 2. the shim ----------------------------------------------------
-        let (body, members) = collect(&[(&common, "common.glsl"), (&src, &nick)]);
+        let (body, members, samplers) = collect(&[(&common, "common.glsl"), (&src, &nick)]);
+        // Effects with a texture of their own (a font atlas, a brush…):
+        // the image is bound at 4, sampled with the window's sampler.
+        let textures: Vec<&str> = samplers.iter().skip(1).map(String::as_str).collect();
         let mut glsl = String::new();
         glsl.push_str("#version 450\n");
         glsl.push_str("layout(location = 0) in vec4 cogl_tex_coord_in[1];\n");
@@ -130,8 +133,11 @@ pub fn build(out_dir: &Path) {
                 let _ = writeln!(glsl, "#define {orig} ({} > 0.5)", m.glsl_name);
             }
         }
-        glsl.push_str("layout(binding = 1) uniform texture2D uTexture;\n");
+        let _ = writeln!(glsl, "layout(binding = 1) uniform texture2D {};", samplers[0]);
         glsl.push_str("layout(binding = 2) uniform sampler uTexture_sampler;\n");
+        for (i, t) in textures.iter().enumerate() {
+            let _ = writeln!(glsl, "layout(binding = {}) uniform texture2D {t};", 4 + i as u32);
+        }
         glsl.push_str(&body);
 
         // -- 3. compile + write back ----------------------------------------
@@ -229,12 +235,14 @@ pub fn build(out_dir: &Path) {
         }
         writeln!(modules, "    ];").unwrap();
         writeln!(modules, "}}").unwrap();
+        let image = textures.first().copied();
         writeln!(
             table,
-            "    Effect {{ name: {:?}, source: include_str!({:?}), size: {}::SIZE }},",
+            "    Effect {{ name: {:?}, source: include_str!({:?}), size: {}::SIZE, image: {:?} }},",
             nick,
             wgsl_path.display().to_string(),
-            ident(&nick)
+            ident(&nick),
+            image
         )
         .unwrap();
     }
@@ -254,12 +262,19 @@ pub fn build(out_dir: &Path) {
     let code = format!(
         "// @generated from resources/bmw/ by build/bmw.rs — do not edit.\n\
         /// A ported library effect: its name on the socket API and its WGSL.\n\
-        pub struct Effect {{ pub name: &'static str, pub source: &'static str, /// Bytes of uniform block the shader binds.\n    pub size: usize }}\n\
+        /// `image`: the GLSL name of a second sampler the effect samples — its
+\
+        /// own texture, bound at 4 — or None.
+\
+        pub struct Effect {{ pub name: &'static str, pub source: &'static str, pub size: usize, pub image: Option<&'static str> }}
+\
         /// Every ported effect, in file order; `EffectId(n)` indexes this.\n\
         pub static EFFECTS: &[Effect] = &[\n{table}];\n\
         /// The effect behind an id: its name, its WGSL, its block size.\n\
-        pub fn effect(id: crate::gpu::EffectId) -> Option<(&'static str, &'static str, usize)> {{\n\
-            EFFECTS.get(id.0 as usize).map(|e| (e.name, e.source, e.size))\n\
+        pub fn effect(id: crate::gpu::EffectId) -> Option<(&'static str, &'static str, usize, Option<&'static str>)> {{
+\
+            EFFECTS.get(id.0 as usize).map(|e| (e.name, e.source, e.size, e.image))
+\
         }}\n\
         /// The id of the effect called `name`, if it was ported.\n\
         pub fn id_of(name: &str) -> Option<crate::gpu::EffectId> {{\n\
@@ -373,9 +388,21 @@ fn condition(expr: &str, what: &str) -> bool {
 
 /// Strip `#include`s and plain `uniform` declarations from the two
 /// sources, recording the uniforms in declaration order, and rewrite the
-/// sampler use to naga's split form. Returns the shader body.
-fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>) {
+/// sampler use to naga's split form. Returns the shader body and the
+/// uniforms; the window's sampler is the first `sampler2D` declared
+/// (the prelude's), any others are effect textures.
+fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>, Vec<String>) {
     let mut members: Vec<Member> = Vec::new();
+    let mut samplers: Vec<String> = Vec::new();
+    for (src, _) in sources {
+        for line in src.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix("uniform sampler2D ") {
+                samplers.push(rest.split(';').next().unwrap_or("").trim().to_string());
+            }
+        }
+    }
+    assert!(!samplers.is_empty(), "no sampler2D in the prelude");
     let mut body = String::new();
     for (src, what) in sources {
         for line in src.lines() {
@@ -406,11 +433,15 @@ fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>) {
                     panic!("resources/bmw/{what}: uniform {ty} {name} needs a layout rule in build/bmw.rs");
                 }
             }
-            let line = line
-                .replace("texture2D(sampler,", "texture(sampler2D(uTexture, uTexture_sampler),")
-                .replace("texture2D(uTexture,", "texture(sampler2D(uTexture, uTexture_sampler),");
+            let mut line = line.to_string();
+            for name in &samplers {
+                line = line.replace(
+                    &format!("texture2D({name},"),
+                    &format!("texture(sampler2D({name}, uTexture_sampler),"),
+                );
+            }
             body.push_str(&line);
-            body.push('\n');
+            body.push_str("\n");
         }
     }
     // Host adaptations to the resolved GNOME prelude, each anchored to
@@ -438,7 +469,7 @@ fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>) {
         "void setOutputColor(vec4 outColor) { cogl_color_out = vec4(outColor.rgb * outColor.a, outColor.a); }",
         1,
     );
-    (body, members)
+    (body, members, samplers)
 }
 
 /// The binding-0 block's layout as naga computed it: `(offset, name,

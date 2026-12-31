@@ -184,17 +184,22 @@ hand translation:
    std140 — are read from the compiled module and emitted as constants
    (`crate::bmw::fire::U_SCALE` …).
 
-**Twenty-four of BMW's thirty-two effects run today**, at BMW's own
+**Twenty-nine of BMW's thirty-two effects run today**, at BMW's own
 defaults (`resources/bmw/defaults.json` → `bmw_defaults.rs`, read out
-of its schema and effect JS): Apparition, Aura Glow, Doom, Energize A/B,
-Fire, Focus, Glide, Glitch, Hexagon, Incinerate, Materialize, Mushroom,
-Pixel Wheel/Wipe/ate, Portal, RGB Warp, Shredder, Team Rocket, TV, TV
-Glitch, Venetian Blinds, Wisps. The eight that do not are in
-`resources/bmw/skip.txt` with the reason — five need a second texture
-(a font atlas, a brush, a claw map…) and three are *layered* effects
-that draw the desktop behind the window with per-frame stage geometry.
-Anything not listed there must compile; a new upstream effect fails the
-build until it is ported or classified.
+of its schema and effect JS): Apparition, Aura Glow, Broken Glass, Doom,
+Energize A/B, Fire, Focus, Glide, Glitch, Hexagon, Incinerate,
+Materialize, Matrix, Mushroom, Paint Brush, Pixel Wheel/Wipe/ate,
+Portal, RGB Warp, Shredder, Snap, T-Rex Attack, Team Rocket, TV, TV
+Glitch, Venetian Blinds, Wisps. The three that do not are in
+`resources/bmw/skip.txt` with the reason — *layered* effects that draw
+the desktop behind the window with per-frame stage geometry (Aperture
+Panels, Morph, Wormhole). Anything not listed there must compile; a new
+upstream effect fails the build until it is ported or classified.
+
+Five effects sample an image of their own (a font atlas, a brush, a
+claw map…), embedded from `resources/bmw/img/` and decoded once on
+first use; the bind-group layout has a fourth binding for it, which
+every other effect fills with the dummy texture.
 
 An effect whose actor BMW scales (Apparition ×2, Shredder ×2.5, Doom
 to the floor) gets a larger quad with the window's texture stretched to
@@ -480,16 +485,15 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       from the wider gap — two windows wash in from the neighbor's
       side, per-window confined)
 - [x] **library effects** — Burn-My-Windows' shaders compiled at build
-      time: 24 of their 32 at their own defaults through one generic
+      time: 29 of their 32 at their own defaults through one generic
       path; `preview` plays any effect over a window without closing it
 - [x] **compositor seam** — one trait between the engine and Hyprland,
       with capabilities and a test that keeps it that way
 - [x] mesh piece ranges guarded (three pieces once drew their
       neighbours through the wrong shader), close chain never dispatches
       onto an unverified window, slow closers get a grace period
-- [ ] the library's other eight — five need a second texture bound
-      (font atlas, brush, claw, shard, dust maps), three are layered
-      effects that draw the desktop behind the window (`skip.txt`)
+- [ ] the library's last three — layered effects that draw the desktop
+      behind the window (Aperture Panels, Morph, Wormhole; `skip.txt`)
 - [x] per-action effect lists with `random` / `cycle` / `first`
       (`config.toml`, read per request; `config init` writes one)
 - [ ] hide-morph-reveal choreography: float/unfloat and tile moves as

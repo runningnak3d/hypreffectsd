@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt as _;
 use raw_window_handle::{
     DisplayHandle, HasDisplayHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle,
@@ -180,6 +181,9 @@ pub struct Gpu {
     /// Library-effect pipelines, built on first use on the storm layout
     /// and kept for the session.
     effect_pipes: std::collections::HashMap<EffectId, wgpu::RenderPipeline>,
+    /// The images library effects sample besides the window (their font
+    /// atlas, brush…), decoded on first use.
+    effect_images: std::collections::HashMap<EffectId, wgpu::Texture>,
 }
 
 /// A captured window texture, ready for animation modules to reference.
@@ -398,6 +402,18 @@ pub unsafe fn create_gpu(
                 },
                 count: None,
             },
+            // A library effect's own image (font atlas, brush…), bound
+            // only by those that sample one.
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -431,6 +447,7 @@ pub unsafe fn create_gpu(
         dummy_tex,
         tornado: None,
         effect_pipes: std::collections::HashMap::new(),
+        effect_images: std::collections::HashMap::new(),
     })
 }
 
@@ -1033,9 +1050,35 @@ impl Gpu {
         }
         self.tornado_assets();
         let layout = self.tornado.as_ref().expect("tornado assets built").pipe_layout.clone();
-        let (name, source, size) = crate::bmw::effect(effect)
+        let (name, source, size, image) = crate::bmw::effect(effect)
             .unwrap_or_else(|| panic!("unknown library effect {:?}", effect.0));
         log::info!("library effect {name}: pipeline on the storm layout, {size} B uniform block");
+        if image.is_some() && !self.effect_images.contains_key(&effect) {
+            match crate::anim::bmw_textures::decode(name) {
+                Some(Ok((rgba, [w, h]))) => {
+                    let tex = self.device.create_texture_with_data(
+                        &self.queue,
+                        &wgpu::TextureDescriptor {
+                            label: Some(std::format!("hypreffectsd-bmw-{name}-image").leak()),
+                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        &rgba,
+                    );
+                    log::info!("library effect {name}: image {w}x{h}");
+                    self.effect_images.insert(effect, tex);
+                }
+                Some(Err(e)) => log::error!("{e}"),
+                None => {}
+            }
+        }
         let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(std::format!("hypreffectsd-bmw-{name}-shader").leak()),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1262,6 +1305,12 @@ impl Gpu {
                                             },
                                         ),
                                     },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &self.dummy_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                                        ),
+                                    },
                                 ],
                             },
                         );
@@ -1387,6 +1436,12 @@ impl Gpu {
                         let pipe = self.effect_pipeline(*effect);
                         self.tornado_assets();
                         let assets = self.tornado.as_ref().expect("tornado assets built");
+                        // The effect's own image, if it samples one; the
+                        // dummy otherwise, so binding 4 is never empty.
+                        let image_view = match self.effect_images.get(effect) {
+                            Some(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+                            None => self.dummy_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                        };
                         let effect_slot = slot % MAX_DRAWS;
                         self.queue.write_buffer(
                             &self.uniforms,
@@ -1429,6 +1484,10 @@ impl Gpu {
                                                 size: None,
                                             },
                                         ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::TextureView(&image_view),
                                     },
                                 ],
                             },

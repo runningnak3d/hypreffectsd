@@ -19,6 +19,7 @@ pub mod flash;
 pub mod pool;
 pub mod ghost;
 pub mod tornado;
+pub mod bmw_textures;
 
 use std::time::Duration;
 
