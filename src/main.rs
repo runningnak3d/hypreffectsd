@@ -18,7 +18,7 @@ mod api;
 mod debugrender;
 mod ghost;
 mod gpu;
-mod hypr;
+mod compositor;
 mod wayland;
 
 use std::path::PathBuf;
@@ -247,7 +247,9 @@ fn daemon() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match wayland::run_session(session_listener) {
+        // The composition root: the one place outside the adapter that
+        // names it. Everything below talks to the Compositor trait.
+        match wayland::run_session(session_listener, Box::new(compositor::hypr::Hyprland)) {
             Ok(wayland::LoopExit::Shutdown) => break,
             Ok(reason) => {
                 log::warn!("wayland session ended ({reason:?}); reconnecting in 1 s");

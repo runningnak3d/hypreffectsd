@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Hyprland integration — the exact `hyprctl eval` invocations verified
-//! live on Hyprland 0.57 (the Lua bridge: `hl.dispatch(hl.dsp...)`).
+//! Hyprland — the compositor adapter.
+//!
+//! The exact `hyprctl eval` invocations verified live on Hyprland
+//! 0.57 (the Lua bridge: `hl.dispatch(hl.dsp...)`).
 //!
 //! Verified by side effect on this machine:
 //! - `hl.dsp.window.move({ address, workspace })` — silent teleport,
@@ -21,24 +23,117 @@
 //! Other address-targeted bridge calls (`window.set_prop`,
 //! `window.fullscreen_state`, `exec_cmd`) are INERT on this build —
 //! `ok` with no effect. Do not build on them.
+//!
+//! Everything above the seam ([`Compositor`]) is this file's business
+//! and nobody else's. Socket2 lines are decoded here into
+//! [`Event`]s; the engine never sees a `workspace>>` string.
 
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
 
-use crate::ghost::GHOST_APP_ID;
+use super::{Capabilities, Compositor, Event, OutputInfo, WindowInfo};
 use crate::api::Rect;
+use crate::ghost::GHOST_APP_ID;
 
-/// A mapped window, as far as the storm cares.
-#[derive(Debug, Clone)]
-pub struct WindowInfo {
-    pub address: String,
-    /// Workspace name as Hyprland reports it (`"6"`, `"special:storm"`…).
-    pub workspace: String,
-    #[allow(dead_code)] // used by M4 restore-fidelity
-    pub floating: bool,
-    pub rect: Rect,
-    pub class: String,
+/// The Hyprland adapter. Stateless: every call is a fresh `hyprctl`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Hyprland;
+
+impl Compositor for Hyprland {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            placeholder_rules: true,
+            window_geometry: true,
+            close_by_address: true,
+            park_window: true,
+            directional_focus: true,
+            events: true,
+        }
+    }
+
+    fn focused_window(&self) -> Result<WindowInfo, String> {
+        focused_window()
+    }
+
+    fn window_by_address(&self, address: &str) -> Result<WindowInfo, String> {
+        window_by_address(address)
+    }
+
+    fn window_workspace(&self, address: &str) -> Option<String> {
+        window_workspace(address)
+    }
+
+    fn view_workspace(&self) -> Result<String, String> {
+        view_workspace()
+    }
+
+    fn workspace_has_real_windows(&self, ws: &str) -> bool {
+        workspace_has_windows(ws)
+    }
+
+    fn newest_window_by_class(&self, class: &str) -> Option<WindowInfo> {
+        newest_window_by_class(class)
+    }
+
+    fn focused_output(&self) -> Option<OutputInfo> {
+        focused_output()
+    }
+
+    fn close_window(&self, address: &str) -> Result<(), String> {
+        close_window(address)
+    }
+
+    fn focus_workspace(&self, ws: &str) -> Result<(), String> {
+        focus_workspace(ws)
+    }
+
+    fn focus_direction(&self, dir: &str) -> Result<(), String> {
+        focus_direction(dir)
+    }
+
+    fn move_window(&self, address: &str, workspace: &str) -> Result<(), String> {
+        move_window(address, workspace)
+    }
+
+    fn keep_placeholder_invisible(&self) -> Result<(), String> {
+        set_ghost_chrome_rule()
+    }
+
+    fn event_stream(&self) -> Result<UnixStream, String> {
+        let path = event_socket_path().map_err(|e| format!("hypr event socket: {e}"))?;
+        let stream = UnixStream::connect(&path)
+            .map_err(|e| format!("connect {}: {e}", path.display()))?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("event socket nonblocking: {e}"))?;
+        Ok(stream)
+    }
+
+    /// Socket2 lines are `event>>data`, even when the data is empty.
+    fn decode_event(&self, line: &str) -> Option<Event> {
+        if let Some(ws) = line.strip_prefix("workspace>>") {
+            return Some(Event::ViewChanged { workspace: ws.to_string() });
+        }
+        if let Some(rest) = line.strip_prefix("openwindow>>") {
+            // ADDR,WS,CLASS,TITLE
+            let ws = rest.split(',').nth(1)?;
+            return Some(Event::WindowOpened { workspace: ws.to_string() });
+        }
+        if let Some(ws) = line.strip_prefix("destroyworkspace>>") {
+            return Some(Event::WorkspaceGone { workspace: ws.to_string() });
+        }
+        if line.strip_prefix("configreloaded>>").is_some() {
+            return Some(Event::ConfigReloaded);
+        }
+        None
+    }
 }
 
 fn hyprctl(args: &[&str]) -> Result<Vec<u8>, String> {
@@ -84,7 +179,7 @@ fn parse_window(v: &Value) -> Option<WindowInfo> {
 }
 
 /// The focused mapped window.
-pub fn focused_window() -> Result<WindowInfo, String> {
+fn focused_window() -> Result<WindowInfo, String> {
     let out = hyprctl(&["activewindow", "-j"])?;
     let v: Value = serde_json::from_slice(&out)
         .map_err(|e| format!("hyprctl activewindow unparsable: {e}"))?;
@@ -92,7 +187,7 @@ pub fn focused_window() -> Result<WindowInfo, String> {
 }
 
 /// A window by address (hex string with 0x prefix).
-pub fn window_by_address(address: &str) -> Result<WindowInfo, String> {
+fn window_by_address(address: &str) -> Result<WindowInfo, String> {
     let out = hyprctl(&["clients", "-j"])?;
     let v: Value = serde_json::from_slice(&out)
         .map_err(|e| format!("hyprctl clients unparsable: {e}"))?;
@@ -106,7 +201,7 @@ pub fn window_by_address(address: &str) -> Result<WindowInfo, String> {
 }
 
 /// Silently teleport a window to a workspace (`"special:storm"`…).
-pub fn move_window(address: &str, workspace: &str) -> Result<(), String> {
+fn move_window(address: &str, workspace: &str) -> Result<(), String> {
     // Addresses are `0x` + hex — safe to inline into the Lua chunk.
     // `silent` keeps the view on the current workspace: without it the
     // compositor switches to the target workspace (a lone siloed window
@@ -122,26 +217,21 @@ pub fn move_window(address: &str, workspace: &str) -> Result<(), String> {
 /// `ok` even when it silently drops the dispatch (observed for
 /// `window.move` in particular), so a hide is never trusted on its
 /// return value — it is confirmed against a fresh `clients` query.
-pub fn window_workspace(address: &str) -> Option<String> {
+fn window_workspace(address: &str) -> Option<String> {
     window_by_address(address).ok().map(|w| w.workspace)
 }
 
-/// Hyprland's event socket — `workspace>>NAME` lines announce view
-/// changes (the basis for keeping the overlay scoped to the storm's
-/// workspace).
-pub fn event_socket_path() -> Result<std::path::PathBuf, String> {
+/// Hyprland's event socket — `$XDG_RUNTIME_DIR/hypr/<signature>/.socket2.sock`.
+fn event_socket_path() -> Result<PathBuf, String> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .map_err(|_| "HYPRLAND_INSTANCE_SIGNATURE not set".to_string())?;
     let runtime =
         std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR not set".to_string())?;
-    Ok(std::path::PathBuf::from(runtime)
-        .join("hypr")
-        .join(sig)
-        .join(".socket2.sock"))
+    Ok(PathBuf::from(runtime).join("hypr").join(sig).join(".socket2.sock"))
 }
 
 /// The workspace the user is looking at right now.
-pub fn view_workspace() -> Result<String, String> {
+fn view_workspace() -> Result<String, String> {
     let out = hyprctl(&["activeworkspace", "-j"])?;
     let v: Value = serde_json::from_slice(&out)
         .map_err(|e| format!("hyprctl activeworkspace unparsable: {e}"))?;
@@ -157,7 +247,7 @@ pub fn view_workspace() -> Result<String, String> {
 /// Ghost placeholders do NOT count: when only the ghost remains, the
 /// workspace is effectively empty.) Fails open: keep drawing when
 /// unsure.
-pub fn workspace_has_windows(ws: &str) -> bool {
+fn workspace_has_windows(ws: &str) -> bool {
     let Ok(out) = hyprctl(&["clients", "-j"]) else { return true };
     let Ok(v) = serde_json::from_slice::<Value>(&out) else { return true };
     v.as_array()
@@ -177,7 +267,7 @@ pub fn workspace_has_windows(ws: &str) -> bool {
 }
 
 /// Close (kill) a window by address.
-pub fn close_window(address: &str) -> Result<(), String> {
+fn close_window(address: &str) -> Result<(), String> {
     eval(&format!(
         "hl.dispatch(hl.dsp.window.close({{ address = '{}' }}))",
         address
@@ -185,7 +275,7 @@ pub fn close_window(address: &str) -> Result<(), String> {
 }
 
 /// Focus a workspace (the view follows; a real window gets keyboard).
-pub fn focus_workspace(ws: &str) -> Result<(), String> {
+fn focus_workspace(ws: &str) -> Result<(), String> {
     eval(&format!(
         "hl.dispatch(hl.dsp.focus({{ workspace = '{}' }}))",
         ws
@@ -193,7 +283,7 @@ pub fn focus_workspace(ws: &str) -> Result<(), String> {
 }
 
 /// Focus the neighboring window in a direction (`up/down/left/right`).
-pub fn focus_direction(dir: &str) -> Result<(), String> {
+fn focus_direction(dir: &str) -> Result<(), String> {
     eval(&format!(
         "hl.dispatch(hl.dsp.focus({{ direction = '{}' }}))",
         dir
@@ -208,9 +298,9 @@ pub fn focus_direction(dir: &str) -> Result<(), String> {
 /// rule on config reload (`CConfigManager::reload()` clears the rule
 /// engine and its Lua rule map; only file-declared rules come back).
 /// So it is registered on every daemon (re)connect AND again on every
-/// `configreloaded` event — see the socket2 loop. Registration is
-/// idempotent by name and re-applies to already-mapped windows.
-pub fn set_ghost_chrome_rule() -> Result<(), String> {
+/// `configreloaded` event. Registration is idempotent by name and
+/// re-applies to already-mapped windows.
+fn set_ghost_chrome_rule() -> Result<(), String> {
     eval(
         "hl.window_rule({ name = 'hypreffectsd-ghost-chrome', match = { class = 'hypreffectsd-ghost' }, \
          no_blur = true, no_shadow = true, border_size = 0, rounding = 0, enabled = true })",
@@ -220,7 +310,7 @@ pub fn set_ghost_chrome_rule() -> Result<(), String> {
 /// The newest mapped window of `class` (for ghost discovery: our own
 /// placeholder carries a unique app_id; `clients -j` is map-ordered so
 /// the last match is the newest).
-pub fn newest_window_by_class(class: &str) -> Option<WindowInfo> {
+fn newest_window_by_class(class: &str) -> Option<WindowInfo> {
     let out = hyprctl(&["clients", "-j"]).ok()?;
     let v: Value = serde_json::from_slice(&out).ok()?;
     v.as_array()?
@@ -228,4 +318,57 @@ pub fn newest_window_by_class(class: &str) -> Option<WindowInfo> {
         .filter_map(parse_window)
         .filter(|w| w.class == class)
         .next_back()
+}
+
+/// The focused monitor, straight from `hyprctl monitors -j`.
+fn focused_output() -> Option<OutputInfo> {
+    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    for m in v.as_array()? {
+        let focused = m.get("focused").and_then(|f| f.as_bool()).unwrap_or(false);
+        if !focused {
+            continue;
+        }
+        let name = m.get("name").and_then(|n| n.as_str())?.to_owned();
+        let (x, y) = (m.get("x")?.as_i64()? as i32, m.get("y")?.as_i64()? as i32);
+        let (w, h) = (m.get("width")?.as_u64()? as u32, m.get("height")?.as_u64()? as u32);
+        return Some(OutputInfo { name, rect: Rect { x, y, w, h } });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Socket2 lines, as Hyprland 0.57 formats them: `event>>data`, the
+    /// data empty when there is none.
+    #[test]
+    fn decodes_socket2_lines() {
+        let h = Hyprland;
+        assert_eq!(
+            h.decode_event("workspace>>3"),
+            Some(Event::ViewChanged { workspace: "3".into() })
+        );
+        assert_eq!(
+            h.decode_event("openwindow>>0x5570111,5,kitty,term — ~/Work"),
+            Some(Event::WindowOpened { workspace: "5".into() })
+        );
+        assert_eq!(
+            h.decode_event("openwindow>>0x5570111,special:storm,kitty,"),
+            Some(Event::WindowOpened { workspace: "special:storm".into() })
+        );
+        assert_eq!(
+            h.decode_event("destroyworkspace>>special:storm"),
+            Some(Event::WorkspaceGone { workspace: "special:storm".into() })
+        );
+        assert_eq!(h.decode_event("configreloaded>>"), Some(Event::ConfigReloaded));
+        // Events the daemon does not care about, and malformed ones.
+        assert_eq!(h.decode_event("movewindow>>0x1,2"), None);
+        assert_eq!(h.decode_event("openwindow>>0x1"), None);
+        assert_eq!(h.decode_event(""), None);
+    }
 }

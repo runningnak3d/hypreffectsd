@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use polling::{Event, Events, Poller};
@@ -54,7 +53,7 @@ use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
 use crate::gpu::{self, Capture, DrawOp, Gpu};
-use crate::hypr;
+use crate::compositor::{wait_for_window, Compositor, Event as CompositorEvent};
 
 /// The hidden workspace storm-closed windows wait in.
 const SILO_WS: &str = "special:storm";
@@ -66,7 +65,7 @@ const UNHIDE_LEAD: Duration = Duration::from_millis(250);
 const TOK_WAYLAND: usize = 0;
 const TOK_API: usize = 1;
 const TOK_CLIENT: usize = 2;
-const TOK_HYPR: usize = 3;
+const TOK_EVENTS: usize = 3;
 
 /// The idle color: fully transparent, zero GPU work.
 const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
@@ -85,11 +84,12 @@ pub enum LoopExit {
 /// State that survives wayland reconnects (owned by `main`).
 pub struct Core {
     pub listener: UnixListener,
-    /// Hyprland event socket (socket2) — view-workspace changes.
-    pub hypr_events: Option<UnixStream>,
-    /// Partial line from `hypr_events` (events are \n-delimited and a
-    /// read may end mid-line).
-    hypr_buf: String,
+    /// The compositor's event stream (none if it has none — the overlay
+    /// then does not scope to workspaces).
+    pub events: Option<UnixStream>,
+    /// Partial line from `events` (lines are \n-delimited and a read may
+    /// end mid-line).
+    event_buf: String,
     /// Client whose request is still being read.
     client: Option<UnixStream>,
     /// Accumulated request bytes for `client`.
@@ -104,8 +104,8 @@ impl Core {
     pub fn new(listener: UnixListener) -> Self {
         Self {
             listener,
-            hypr_events: None,
-            hypr_buf: String::new(),
+            events: None,
+            event_buf: String::new(),
             client: None,
             buf: Vec::with_capacity(1024),
             eof: false,
@@ -244,8 +244,9 @@ pub(crate) struct OverlayState {
     /// xdg-decoration manager: ghosts request NoDecoration so the
     /// transparent placeholder draws no border.
     deco_mgr: Option<ZxdgDecorationManagerV1>,
-    /// wl_compositor (stored so the ghost can create its surface).
-    compositor: Option<CompositorState>,
+    /// wl_compositor (stored so the ghost can create its surface). Not
+    /// the desktop compositor — that is `compositor`, the adapter.
+    wl_compositor: Option<CompositorState>,
     /// All ghost placeholders: the close chain's active ghost (the one
     /// non-resident) + residents holding emptied workspaces open.
     ghosts: Vec<GhostWindow>,
@@ -254,6 +255,9 @@ pub(crate) struct OverlayState {
     /// Set when wgpu init failed inside a configure callback, so
     /// `run_session` can abort the session cleanly.
     gpu_error: Option<String>,
+    /// The one place the engine may talk to the compositor from. Chosen
+    /// by `main`; everything here goes through the trait.
+    compositor: Box<dyn Compositor>,
 }
 /// Ghost-close chain state (see execute_close).
 struct CloseChain {
@@ -268,6 +272,7 @@ struct CloseChain {
 
 impl OverlayState {
     fn new(
+        compositor: Box<dyn Compositor>,
         globals: &GlobalList,
         qh: &QueueHandle<Self>,
         surface: wl_surface::WlSurface,
@@ -298,7 +303,9 @@ impl OverlayState {
                 None
             }
         };
+        let view_ws = compositor.view_workspace().ok();
         Self {
+            compositor,
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
             shm,
@@ -323,7 +330,7 @@ impl OverlayState {
             silo: Vec::new(),
             after_capture: None,
             after_anim: None,
-            view_ws: hypr::view_workspace().ok(),
+            view_ws,
             storm_ws: None,
             storm_ws_emptied: false,
             restore_pending: false,
@@ -331,7 +338,7 @@ impl OverlayState {
             chain_started: None,
             wm_base,
             deco_mgr,
-            compositor: None,
+            wl_compositor: None,
             ghosts: Vec::new(),
             close_chain: None,
             layer_closed: false,
@@ -392,7 +399,7 @@ impl OverlayState {
     fn on_view_change(&mut self, ws: String) {
         self.view_ws = Some(ws.clone());
         if self.storm_ws.is_some() {
-            self.storm_ws_emptied = !hypr::workspace_has_windows(
+            self.storm_ws_emptied = !self.compositor.workspace_has_real_windows(
                 self.storm_ws.as_deref().unwrap_or_default(),
             );
             log::debug!(
@@ -532,7 +539,7 @@ impl OverlayState {
         let Some(wm) = self.wm_base.as_ref() else {
             return Err("xdg_wm_base not bound".into());
         };
-        let Some(comp) = self.compositor.as_ref() else {
+        let Some(comp) = self.wl_compositor.as_ref() else {
             return Err("wl_compositor not bound".into());
         };
         let g = GhostWindow::map(comp, wm, self.deco_mgr.as_ref(), qh)
@@ -584,7 +591,7 @@ impl OverlayState {
             .filter_map(|g| g.address.clone())
             .collect();
         let ghost_on_ws = if mapped {
-            hypr::newest_window_by_class(GHOST_APP_ID).filter(|w| {
+            self.compositor.newest_window_by_class(GHOST_APP_ID).filter(|w| {
                 !resident_addrs.contains(&w.address)
                     && Some(&w.workspace) == storm_ws.as_ref()
             })
@@ -609,9 +616,9 @@ impl OverlayState {
             // it is adjacent by construction (the ghost split its
             // tile) — and verify the handoff before killing anything.
             let dir = direction_between(&w.rect, &target_rect);
-            let _ = hypr::focus_direction(&dir);
+            let _ = self.compositor.focus_direction(&dir);
             let focused_target =
-                hypr::focused_window().map(|f| f.class == class).unwrap_or(false);
+                self.compositor.focused_window().map(|f| f.class == class).unwrap_or(false);
             if !focused_target {
                 // Could not refocus the target: destroy the ghost and
                 // degrade to kill-under-sheet (focus falls back to the
@@ -624,13 +631,13 @@ impl OverlayState {
             // ghost is the only candidate and takes focus — the view
             // never moves.
             for _ in 0..2 {
-                let _ = hypr::close_window(&address);
-                if wait_for_window(&address, None) {
+                let _ = self.compositor.close_window(&address);
+                if wait_for_window(self.compositor.as_ref(), &address, None) {
                     break;
                 }
                 log::warn!("close: target {} survived; retrying", address);
             }
-            let still = hypr::window_by_address(&address).is_ok();
+            let still = self.compositor.window_by_address(&address).is_ok();
             if still {
                 log::error!("close: {} still tiled after retries; cancelling storm", address);
                 self.close_chain = None;
@@ -644,11 +651,11 @@ impl OverlayState {
             // workspace (the refocus fallback bounces on empty — rare
             // now that the ghost takes focus, but verified anyway).
             if let Some(ws) = &storm_ws {
-                if hypr::view_workspace().ok().as_deref() != Some(ws.as_str()) {
+                if self.compositor.view_workspace().ok().as_deref() != Some(ws.as_str()) {
                     for _ in 0..3 {
-                        let _ = hypr::focus_workspace(ws);
+                        let _ = self.compositor.focus_workspace(ws);
                         std::thread::sleep(Duration::from_millis(30));
-                        if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                        if self.compositor.view_workspace().ok().as_deref() == Some(ws.as_str()) {
                             break;
                         }
                     }
@@ -660,19 +667,19 @@ impl OverlayState {
 
         if age > Duration::from_millis(1200) {
             log::warn!("close: ghost never tiled; falling back to kill-under-sheet");
-            let _ = hypr::close_window(&address);
+            let _ = self.compositor.close_window(&address);
             if let Some(ws) = &storm_ws {
-                let _ = hypr::focus_workspace(ws);
+                let _ = self.compositor.focus_workspace(ws);
             }
-            let ok = wait_for_window(&address, None);
+            let ok = wait_for_window(self.compositor.as_ref(), &address, None);
             if !ok {
                 log::warn!("close: target {} survived the fallback vanish", address);
             }
             if let Some(ws) = &storm_ws {
                 for _ in 0..3 {
-                    let _ = hypr::focus_workspace(ws);
+                    let _ = self.compositor.focus_workspace(ws);
                     std::thread::sleep(Duration::from_millis(30));
-                    if hypr::view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                    if self.compositor.view_workspace().ok().as_deref() == Some(ws.as_str()) {
                         break;
                     }
                 }
@@ -730,7 +737,7 @@ impl OverlayState {
 
         let requested = match rect {
             Some(r) => r,
-            None => match focused_window_rect() {
+            None => match self.compositor.focused_window().map(|w| w.rect) {
                 Ok(r) => r,
                 Err(e) => return reject(&notify, e),
             },
@@ -976,7 +983,7 @@ impl OverlayState {
                         Some(ws) => {
                             self.ghosts[i].workspace = Some(ws.clone());
                             self.ghosts[i].mapped
-                                && !hypr::workspace_has_windows(ws)
+                                && !self.compositor.workspace_has_real_windows(ws)
                         }
                         None => false,
                     };
@@ -1027,8 +1034,8 @@ impl OverlayState {
         // still retrieve it), so log loudly and carry on.
         let mut back = false;
         for _ in 0..3 {
-            if hypr::move_window(&entry.address, &entry.workspace).is_ok()
-                && wait_for_window(&entry.address, Some(&entry.workspace))
+            if self.compositor.move_window(&entry.address, &entry.workspace).is_ok()
+                && wait_for_window(self.compositor.as_ref(), &entry.address, Some(&entry.workspace))
             {
                 back = true;
                 break;
@@ -1149,12 +1156,12 @@ impl OverlayState {
         }
         // 2b. Fallback: kill under the sheet — verified, one retry.
         log::warn!("close: ghost unavailable; killing under the sheet");
-        let mut gone = hypr::close_window(&address).is_ok()
-            && wait_for_window(&address, None);
+        let mut gone = self.compositor.close_window(&address).is_ok()
+            && wait_for_window(self.compositor.as_ref(), &address, None);
         if !gone {
             log::warn!("close: {address} survived the close; retrying");
-            gone = hypr::close_window(&address).is_ok()
-                && wait_for_window(&address, None);
+            gone = self.compositor.close_window(&address).is_ok()
+                && wait_for_window(self.compositor.as_ref(), &address, None);
         }
         if !gone {
             let e = format!("could not vanish window {address}");
@@ -1205,7 +1212,7 @@ impl OverlayState {
         // Vanish the real window under the identical cloth sheet —
         // verified (the bridge drops moves silently sometimes); on
         // failure the storm is cancelled and the window stays put.
-        if !silo_verified(&address) {
+        if !silo_verified(self.compositor.as_ref(), &address) {
             let e = format!("could not hide window {address}");
             log::warn!("stash: {e}; cancelling storm");
             let notify = self.stop_anim();
@@ -1277,26 +1284,6 @@ impl OverlayState {
     }
 }
 
-/// Brian's focused output, straight from the compositor of record.
-fn focused_output() -> Option<(String, Rect)> {
-    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    for m in v.as_array()? {
-        let focused = m.get("focused").and_then(|f| f.as_bool()).unwrap_or(false);
-        if !focused {
-            continue;
-        }
-        let name = m.get("name").and_then(|n| n.as_str())?.to_owned();
-        let (x, y) = (m.get("x")?.as_i64()? as i32, m.get("y")?.as_i64()? as i32);
-        let (w, h) = (m.get("width")?.as_u64()? as u32, m.get("height")?.as_u64()? as u32);
-        return Some((name, Rect { x, y, w, h }));
-    }
-    None
-}
-
 /// Dominant-axis direction from rect `from`'s center to `to`'s — for
 /// direction-based focus (the ghost and the target are adjacent by
 /// construction).
@@ -1314,31 +1301,14 @@ fn direction_between(from: &Rect, to: &Rect) -> &'static str {
     }
 }
 
-    /// Poll until the window is where the flow needs it. `want = None`
-    /// waits for it to be unmapped (close); `Some(ws)` waits for it to
-    /// land on that workspace (silo). The bridge needs a beat to
-    /// process a dispatch, and the compositor's close fade keeps the
-    /// window mapped briefly — give both room (10 × 20 ms). Blocking
-    /// here is safe: the caller has just presented the pixel-identical
-    /// cloth frame, so any frames missed while blocking are invisible.
-fn wait_for_window(address: &str, want: Option<&str>) -> bool {
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(20));
-        if hypr::window_workspace(address).as_deref() == want {
-            return true;
-        }
-    }
-    false
-}
-
 /// Vanish the window into the silo — verified, with one retry. The
 /// compositor's Lua bridge sometimes drops a `window.move` silently
 /// while still answering `ok`; an unverified vanish is what left the
 /// original window fully tiled next to the pouring cloth.
-fn silo_verified(address: &str) -> bool {
+fn silo_verified(compositor: &dyn Compositor, address: &str) -> bool {
     for _ in 0..3 {
-        if hypr::move_window(address, SILO_WS).is_ok()
-            && wait_for_window(address, Some(SILO_WS))
+        if compositor.move_window(address, SILO_WS).is_ok()
+            && wait_for_window(compositor, address, Some(SILO_WS))
         {
             return true;
         }
@@ -1347,35 +1317,13 @@ fn silo_verified(address: &str) -> bool {
     false
 }
 
-/// The focused window's rect (`hyprctl activewindow -j`).
-fn focused_window_rect() -> Result<Rect, String> {
-    let out = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-        .map_err(|e| format!("hyprctl: {e}"))?;
-    if !out.status.success() {
-        return Err("hyprctl activewindow failed".into());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("hyprctl output unparsable: {e}"))?;
-    if v.get("mapped").and_then(|m| m.as_bool()) != Some(true) {
-        return Err("no focused window".into());
-    }
-    let at = v.get("at").and_then(|a| a.as_array()).ok_or("window has no position")?;
-    let size = v.get("size").and_then(|a| a.as_array()).ok_or("window has no size")?;
-    let x = at.first().and_then(|v| v.as_i64()).ok_or("bad x")? as i32;
-    let y = at.get(1).and_then(|v| v.as_i64()).ok_or("bad y")? as i32;
-    let w = size.first().and_then(|v| v.as_u64()).ok_or("bad w")? as u32;
-    let h = size.get(1).and_then(|v| v.as_u64()).ok_or("bad h")? as u32;
-    if w == 0 || h == 0 {
-        return Err("focused window has zero size".into());
-    }
-    Ok(Rect { x, y, w, h })
-}
-
 /// Run one wayland session: connect, map the overlay, multiplex the
 /// wayland socket with the API listener until something ends the session.
-pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
+pub fn run_session(
+    listener: UnixListener,
+    compositor: Box<dyn Compositor>,
+) -> Result<LoopExit, String> {
+    log::info!("compositor adapter: {}", compositor.name());
     let conn =
         Connection::connect_to_env().map_err(|e| format!("wayland connect failed: {e}"))?;
     let (globals, mut queue) =
@@ -1383,32 +1331,32 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
             .map_err(|e| format!("registry init failed: {e}"))?;
     let qh = queue.handle();
 
-    let compositor =
+    let wl_compositor =
         CompositorState::bind(&globals, &qh).map_err(|_| "wl_compositor unavailable".to_string())?;
     let layer_shell = LayerShell::bind(&globals, &qh)
         .map_err(|_| "zwlr_layer_shell_v1 unavailable (not a wlroots-style compositor?)".to_string())?;
 
-    let surface = compositor.create_surface(&qh);
+    let surface = wl_compositor.create_surface(&qh);
     // The overlay is pure visuals: empty input region so it never
     // intercepts clicks or focus, even while a storm is mid-flight.
-    let no_input = Region::new(&compositor).map_err(|e| format!("region: {e}"))?;
+    let no_input = Region::new(&wl_compositor).map_err(|e| format!("region: {e}"))?;
     surface.set_input_region(Some(no_input.wl_region()));
     // Sys wayland backend: raw wl_display pointer for the wgpu surface.
     let display_ptr = conn.backend().display_ptr() as *mut std::ffi::c_void;
-    let mut state = OverlayState::new(&globals, &qh, surface.clone(), display_ptr);
-    state.compositor = Some(compositor.clone());
+    let mut state = OverlayState::new(compositor, &globals, &qh, surface.clone(), display_ptr);
+    state.wl_compositor = Some(wl_compositor.clone());
 
     // Let output names arrive so the focused output can be matched below.
     queue.roundtrip(&mut state).map_err(|e| format!("initial roundtrip failed: {e}"))?;
 
-    // Focused output per hyprctl; fall back to the first output, then to
-    // the compositor's choice.
-    let focused = focused_output();
-    let target = focused.as_ref().and_then(|(name, _)| {
+    // The focused output per the compositor; fall back to the first
+    // output, then to the compositor's choice.
+    let focused = state.compositor.focused_output();
+    let target = focused.as_ref().and_then(|focused| {
         state
             .output_state
             .outputs()
-            .find(|o| state.output_state.info(o).and_then(|i| i.name).as_deref() == Some(name))
+            .find(|o| state.output_state.info(o).and_then(|i| i.name).as_deref() == Some(focused.name.as_str()))
     });
     let target = match target {
         Some(o) => Some(o),
@@ -1418,11 +1366,11 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         .as_ref()
         .and_then(|o| state.output_state.info(o).and_then(|i| i.name));
     state.output = target.clone();
-    state.output_rect = focused.as_ref().map(|(_, r)| *r);
+    state.output_rect = focused.as_ref().map(|o| o.rect);
     log::info!(
-        "overlay on output {} (hyprctl focus: {})",
+        "overlay on output {} (compositor focus: {})",
         state.output_name.as_deref().unwrap_or("default"),
-        focused.as_ref().map(|(n, _)| n.as_str()).unwrap_or("unknown")
+        focused.as_ref().map(|o| o.name.as_str()).unwrap_or("unknown")
     );
 
     // Fullscreen transparent overlay on the top layer. exclusive_zone -1
@@ -1444,22 +1392,14 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
 
     // --- event loop -------------------------------------------------------
     let mut core = Core::new(listener);
-    // Hyprland's event socket: view-workspace changes scope the overlay.
-    // The ghost placeholder must be invisible: register the chrome-kill
-    // rule for its class before anything can map.
-    if let Err(e) = hypr::set_ghost_chrome_rule() {
+    // The compositor's event stream: view-workspace changes scope the
+    // overlay. The ghost placeholder must be invisible: register the
+    // chrome-kill rule for its class before anything can map.
+    if let Err(e) = state.compositor.keep_placeholder_invisible() {
         log::warn!("ghost chrome rule: {e}");
     }
-    match hypr::event_socket_path()
-        .map_err(|e| format!("hypr event socket: {e}"))
-        .and_then(|p| {
-            std::os::unix::net::UnixStream::connect(&p)
-                .map_err(|e| format!("connect {}: {e}", p.display()))
-        }) {
-        Ok(stream) => {
-            let _ = stream.set_nonblocking(true);
-            core.hypr_events = Some(stream);
-        }
+    match state.compositor.event_stream() {
+        Ok(stream) => core.events = Some(stream),
         Err(e) => log::warn!("{e}; overlay will not scope to workspaces"),
     }
     let poller = Poller::new().map_err(|e| format!("poller: {e}"))?;
@@ -1469,9 +1409,9 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
         .map_err(|e| format!("register wayland fd: {e}"))?;
     unsafe { poller.add(&core.listener, Event::readable(TOK_API)) }
         .map_err(|e| format!("register api fd: {e}"))?;
-    if let Some(hypr) = core.hypr_events.as_ref() {
-        unsafe { poller.add(hypr, Event::readable(TOK_HYPR)) }
-            .map_err(|e| format!("register hypr event fd: {e}"))?;
+    if let Some(events) = core.events.as_ref() {
+        unsafe { poller.add(events, Event::readable(TOK_EVENTS)) }
+            .map_err(|e| format!("register compositor event fd: {e}"))?;
     }
     let mut events = Events::with_capacity(std::num::NonZeroUsize::new(8).unwrap());
 
@@ -1493,10 +1433,10 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                 .modify(client, Event::readable(TOK_CLIENT))
                 .map_err(|e| format!("rearm client: {e}"))?;
         }
-        if let Some(hypr) = core.hypr_events.as_ref() {
+        if let Some(events) = core.events.as_ref() {
             poller
-                .modify(hypr, Event::readable(TOK_HYPR))
-                .map_err(|e| format!("rearm hypr events: {e}"))?;
+                .modify(events, Event::readable(TOK_EVENTS))
+                .map_err(|e| format!("rearm compositor events: {e}"))?;
         }
 
         // Block until: wayland traffic, API traffic, or a deadline
@@ -1551,62 +1491,63 @@ pub fn run_session(listener: UnixListener) -> Result<LoopExit, String> {
                     Err(e) => log::warn!("accept failed: {e}"),
                 },
                 TOK_CLIENT => handle_client(&mut core, &mut state),
-                TOK_HYPR => {
-                    // Hyprland events, \n-delimited; a read can end
+                TOK_EVENTS => {
+                    // Compositor events, \n-delimited; a read can end
                     // mid-line, so buffer across reads.
                     let mut buf = [0u8; 4096];
-                    if let Some(stream) = core.hypr_events.as_mut() {
+                    if let Some(stream) = core.events.as_mut() {
                         match stream.read(&mut buf) {
                             Ok(0) => {}
                             Ok(n) => {
-                                core.hypr_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
-                                while let Some(pos) = core.hypr_buf.find('\n') {
-                                    let line: String = core.hypr_buf.drain(..=pos).collect();
-                                    let line = line.trim_end();
-                                    if let Some(ws) = line.strip_prefix("workspace>>") {
-                                        state.on_view_change(ws.to_string());
-                                    } else if let Some(rest) = line.strip_prefix("openwindow>>") {
-                                        // ADDR,WS,CLASS,TITLE — a window
-                                        // opened on a resident's workspace:
-                                        // release the resident so the new
-                                        // window takes the full space.
-                                        if let Some(ws) = rest.split(',').nth(1) {
-                                            state.release_resident(ws);
+                                core.event_buf.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                while let Some(pos) = core.event_buf.find('\n') {
+                                    let line: String = core.event_buf.drain(..=pos).collect();
+                                    let Some(event) = state.compositor.decode_event(line.trim_end()) else {
+                                        continue;
+                                    };
+                                    match event {
+                                        CompositorEvent::ViewChanged { workspace } => {
+                                            state.on_view_change(workspace);
                                         }
-                                    } else if let Some(rest) =
-                                        line.strip_prefix("destroyworkspace>>")
-                                    {
-                                        state.release_resident(rest);
-                                    } else if line.strip_prefix("configreloaded>>").is_some() {
+                                        // A window opened on a resident's
+                                        // workspace: release the resident so
+                                        // the new window takes the full space.
+                                        CompositorEvent::WindowOpened { workspace } => {
+                                            state.release_resident(&workspace);
+                                        }
+                                        CompositorEvent::WorkspaceGone { workspace } => {
+                                            state.release_resident(&workspace);
+                                        }
                                         // A config reload wipes EVERY
-                                        // runtime-registered window rule:
-                                        // Hyprland's CConfigManager::reload()
-                                        // clears the rule engine and its
-                                        // Lua rule map, and only file-declared
-                                        // rules come back. The ghost's
-                                        // chrome-kill rule is runtime-only,
-                                        // so one reload (an edited config, a
-                                        // bar plugin rewriting its file)
-                                        // leaves the placeholder visible —
-                                        // transparent, but blurred and
-                                        // bordered. Re-register it now.
-                                        // Registration is idempotent by name
-                                        // and re-applies to windows already
-                                        // mapped, so long-lived resident
-                                        // ghosts heal too.
-                                        match hypr::set_ghost_chrome_rule() {
-                                            Ok(()) => log::info!(
-                                                "config reloaded — ghost chrome rule re-registered"
-                                            ),
-                                            Err(e) => log::warn!(
-                                                "ghost chrome rule after config reload: {e}"
-                                            ),
+                                        // runtime-registered window rule
+                                        // (Hyprland's CConfigManager::reload()
+                                        // clears the rule engine and its Lua
+                                        // rule map; only file-declared rules
+                                        // come back). The ghost's chrome-kill
+                                        // rule is runtime-only, so one reload
+                                        // (an edited config, a bar plugin
+                                        // rewriting its file) leaves the
+                                        // placeholder visible — transparent,
+                                        // but blurred and bordered. Re-register
+                                        // it now. Registration is idempotent
+                                        // by name and re-applies to windows
+                                        // already mapped, so long-lived
+                                        // resident ghosts heal too.
+                                        CompositorEvent::ConfigReloaded => {
+                                            match state.compositor.keep_placeholder_invisible() {
+                                                Ok(()) => log::info!(
+                                                    "config reloaded — ghost chrome rule re-registered"
+                                                ),
+                                                Err(e) => log::warn!(
+                                                    "ghost chrome rule after config reload: {e}"
+                                                ),
+                                            }
                                         }
                                     }
                                 }
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(e) => log::warn!("hypr event socket read: {e}"),
+                            Err(e) => log::warn!("compositor event socket read: {e}"),
                         }
                     }
                 }
@@ -1819,7 +1760,13 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
         }
         api::Request::Close { duration_ms, effect } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
-            let win = match hypr::focused_window() {
+            // The action names what it needs from the compositor; a
+            // compositor without it is refused, not faked.
+            if !state.compositor.capabilities().close_by_address {
+                api::respond(&stream, &api::err_response("this compositor cannot close a window by address"));
+                return;
+            }
+            let win = match state.compositor.focused_window() {
                 Ok(w) => w,
                 Err(e) => {
                     api::respond(&stream, &api::err_response(&e));
@@ -1856,7 +1803,11 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
         }
         api::Request::Stash { duration_ms } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
-            let win = match hypr::focused_window() {
+            if !state.compositor.capabilities().park_window {
+                api::respond(&stream, &api::err_response("this compositor cannot park a window on another workspace"));
+                return;
+            }
+            let win = match state.compositor.focused_window() {
                 Ok(w) => w,
                 Err(e) => {
                     api::respond(&stream, &api::err_response(&e));
@@ -1921,6 +1872,8 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "ok": true,
                 "event": "status",
                 "version": env!("CARGO_PKG_VERSION"),
+                "compositor": state.compositor.name(),
+                "capabilities": state.compositor.capabilities(),
                 "output": state.output_name,
                 "overlay": state.gpu.is_some(),
                 "buffer_size": [w, h],
