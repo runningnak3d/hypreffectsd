@@ -24,7 +24,7 @@ use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::gpu::UNIFORM_SLOT;
 use crate::gpu::{
-    build_storm_mesh, LAVA_SHADER, PORTAL_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
+    build_storm_mesh, LAVA_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
     TORNADO_SHADER,
 };
 
@@ -44,11 +44,10 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         (_, Some(_)) => TORNADO_SHADER, // unused; the effect brings its module
         ("lava" | "lava-only", None) => LAVA_SHADER,
         ("tidal", None) => TIDAL_SHADER,
-        ("portal-old", None) => PORTAL_SHADER,
         ("genie" | "cloth", None) => TORNADO_SHADER,
         (other, None) => {
             eprintln!(
-                "debugrender: unknown style {other:?} (lava|lava-only|tidal|portal|fire|portal-old|genie)"
+                "debugrender: unknown style {other:?} (lava|lava-only|tidal|<library effect>|genie)"
             );
             return 2;
         }
@@ -191,7 +190,6 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     let anim = match style {
         "lava" | "lava-only" => TornadoAnim::lava(capture.clone(), rect_px, buffer_px, new(), dur),
         "tidal" => TornadoAnim::tidal(capture.clone(), rect_px, buffer_px, new(), dur),
-        "portal-old" => TornadoAnim::portal(capture.clone(), rect_px, buffer_px, new(), dur),
         _ => TornadoAnim::genie(capture.clone(), rect_px, buffer_px, new(), dur),
     };
     let uniforms: StormUniforms = anim.uniforms(t, progress);
@@ -387,10 +385,6 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                         let (a, b) = piece(name);
                         pass.draw_indexed(a..b, 0, 0..1);
                     }
-                }
-                "portal-old" => {
-                    let (a, b) = piece("tsh");
-                    pass.draw_indexed(a..b, 0, 0..1);
                 }
                 _ => {
                     let (a, b) = piece("g");

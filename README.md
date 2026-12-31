@@ -158,7 +158,9 @@ the closing window over 0.4 s while the window is sucked into it over
 alone and closes over the last 0.4 s of the duration. At the default
 1250 ms the hold is just under half a second; `hypreffectsd portal
 4000` gives it three. The earlier hand port (eat-from-the-edges, a
-25 % portal, fraction-based pacing) is gone from the close path.
+25 % portal, fraction-based pacing) is gone — Brian's verdict on this
+one was "nailed it out of the park", and it kept neither the timeline
+nor the detail of the original.
 
 ---
 
