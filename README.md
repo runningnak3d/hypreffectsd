@@ -254,7 +254,11 @@ floating state, `swap <dir>` swaps it with a neighbour — and the
 window's capture glides from where the window was to where the
 compositor put it (`anim/morph.rs`, the `WinWin` shape: one window,
 from → to). The real window is hidden under the glide and revealed
-under its last frame. Two effects, picked the way a close's list picks:
+under its last frame. A swap moves **both** windows: the neighbour is
+found by position first, captured too, hidden too, and its capture
+travels to the target's old place at the same moment the target's
+travels to its — neither one pops. Both get the same effect; the
+target draws on top where the two cross. Two effects, picked the way a close's list picks:
 `glide` (the capture moved and stretched on an ease-in-out) and
 `cloth` (`shaders/morph.wgsl`: the sheet picked up by its leading
 edge, a wave running front to back through it, each point lifting
@@ -325,6 +329,8 @@ hypreffectsd fire                  # BMW's Fire: 1500ms by default
 hypreffectsd preview fire          # Fire over the focused window; nothing is closed
 hypreffectsd float [ms]            # float/unfloat the focused window under a glide
 hypreffectsd swap <dir> [ms]       # swap it with its neighbour (left/right/up/down)
+hypreffectsd preview morph-glide  # the morph effects over the focused window; nothing is moved
+hypreffectsd preview morph-cloth  # (rect B is a stand-in: a third in from the edge)
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
@@ -468,6 +474,14 @@ Default close duration is 2000ms (`default_close_duration_ms` in
   offsets; the bind groups bind explicit per-slot ranges (an unbounded
   `size: None` + dynamic offsets overruns the ring and silently drops
   every draw after the first — this bug cost a day).
+- **Present cadence.** Mailbox, when the compositor offers it (this
+  Hyprland does), FIFO otherwise; and the loop never presents twice
+  inside 12 ms. The loop renders on every wakeup, and a layout change
+  wakes it five times in 24 ms — under FIFO that burst filled the
+  swapchain and the next acquire blocked for wgpu's full one-second
+  timeout — longer than the morph: the sixth acquire waited a second,
+  and when it returned the morph was over. The screen had held frame
+  five the whole time.
 - **Ghost discipline.** The compositor's close/signal act on the
   *focused* window regardless of any address. Every kill in the chain
   is therefore preceded by a verified direction-refocus and followed by
@@ -535,6 +549,8 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 - [x] hide-morph-reveal: `float` and `swap` glide a window from rect A
       to rect B while the real one hides under a tag — with a ledger,
       a watchdog, a startup sweep and an ExecStopPost failsafe
+- [x] a swap glides both windows — the neighbour is captured and
+      hidden with the target, and travels to its place at the same time
 - [x] two morph effects — `glide` and `cloth` — picked per action
       from `[float]` / `[swap]` lists (`hypreffectsd debugrender
       morph-cloth <p> …` for the cloth's look-dev)

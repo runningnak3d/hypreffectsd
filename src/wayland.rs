@@ -50,7 +50,7 @@ use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, GHOST_APP_ID};
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
 use crate::anim::effect;
-use crate::anim::morph::MorphAnim;
+use crate::anim::morph::{draw_order, MorphAnim, Part, SheetAnim};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
@@ -68,6 +68,13 @@ const TOK_WAYLAND: usize = 0;
 const TOK_API: usize = 1;
 const TOK_CLIENT: usize = 2;
 const TOK_EVENTS: usize = 3;
+
+/// Two presents closer together than this are one frame shown twice —
+/// and, under FIFO, a queue filling. The loop skips them.
+const MIN_PRESENT: Duration = Duration::from_millis(12);
+
+/// `HYPREFFECTSD_FRAME_TRACE=1`: one journal line per present.
+static FRAME_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The idle color: fully transparent, zero GPU work.
 const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
@@ -202,9 +209,10 @@ enum AfterCapture {
     Stash { address: String, workspace: String, duration: Duration },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
-    /// A morph action: hide the window, let the compositor move it,
-    /// glide its capture to the new place, reveal it.
-    Morph { address: String, workspace: String, action: MorphAction, duration: Duration, list: &'static str },
+    /// A morph action: hide the windows, let the compositor move them,
+    /// glide their captures to the new places, reveal them. One
+    /// capture per window, in order.
+    Morph(Box<MorphPlan>),
 }
 
 /// What to do when the running animation completes.
@@ -213,8 +221,8 @@ enum AnimAfter {
     /// close kills under the sheet at the start, open moves the window
     /// back near the end; both leave only cleanup for the end).
     Drop { address: String, tex_id: u64 },
-    /// A morph ends: reveal the window it hid, then drop the capture.
-    Reveal { address: String, tex_id: u64 },
+    /// A morph ends: reveal every window it hid, then drop the captures.
+    Reveal { parts: Vec<(String, u64)> },
 }
 
 /// Per-session overlay state (also the sctk dispatch target).
@@ -305,51 +313,73 @@ pub(crate) struct OverlayState {
     /// The close list's previous pick, so `random` does not repeat it
     /// and `cycle` knows where it is.
     close_last: Option<usize>,
+    /// The morph lists' previous picks: `[float, swap]`.
+    morph_last: [Option<usize>; 2],
     /// The running morph chain, if any (see `tick_morph_chain`).
     morph: Option<MorphChain>,
+    /// When the overlay last presented a frame; the loop never
+    /// presents twice inside one frame interval (see `MIN_PRESENT`).
+    last_present: Option<Instant>,
     /// Every window this daemon is hiding, and since when. The ledger
     /// behind the failsafe: nothing leaves it without a reveal, and
     /// `hidden_watchdog` reveals anything that outlives its action.
     hidden: Vec<(String, Instant)>,
 }
 
-/// What a morph asks the compositor to do with the hidden window.
+/// What a morph asks the compositor to do with the hidden windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MorphAction {
     ToggleFloat,
-    Swap(String),
+    Swap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MorphPhase {
     Hide,
     Dispatch,
-    /// Polling the window's rect until it stops moving.
+    /// Polling every window's rect until they all stop moving.
     Settle,
     /// The glide plays; the anim's end reveals.
     Anim,
 }
 
+/// One window of a morph chain: its capture at rect A (buffer px), and
+/// what the settle poll has seen of its rect.
+struct ChainPart {
+    address: String,
+    tex_id: u64,
+    rect_a: [f32; 4],
+    last_rect: Option<Rect>,
+    stable: u8,
+}
+
 /// Morph chain state (see `execute_morph`).
 struct MorphChain {
-    address: String,
+    parts: Vec<ChainPart>,
+    /// With `Swap`, the first part swaps with the second.
     action: MorphAction,
     /// The config table this action picks its effect from.
     list: &'static str,
-    /// The previous pick in that list, for `random` / `cycle`.
-    pick_last: Option<usize>,
-    /// The capture texture, at rect A (buffer px).
-    tex_id: u64,
-    rect_a: [f32; 4],
     duration: Duration,
     started: Instant,
     last: Instant,
     phase: MorphPhase,
     settle_since: Option<Instant>,
-    last_rect: Option<Rect>,
-    stable: u8,
 }
-/// How the ghost-close chain stands. See `tick_close_chain`.
+
+/// A morph as planned from the request: who moves, how, and — as the
+/// captures land — what they looked like.
+pub struct MorphPlan {
+    /// The windows, target first. With `Swap`, exactly two.
+    windows: Vec<crate::compositor::WindowInfo>,
+    action: MorphAction,
+    duration: Duration,
+    list: &'static str,
+    /// Captures so far: (address, tex id, rect in buffer px), in
+    /// `windows` order.
+    captured: Vec<(String, u64, [f32; 4])>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChainPhase {
     /// Waiting for the placeholder to map and tile.
@@ -421,8 +451,10 @@ impl OverlayState {
         Self {
             compositor,
             close_last: None,
+            morph_last: [None; 2],
             morph: None,
             hidden: Vec::new(),
+            last_present: None,
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
             shm,
@@ -567,8 +599,10 @@ impl OverlayState {
         if ops.is_empty() {
             ops.push(DrawOp::Clear(TRANSPARENT));
         }
+        let n_ops = ops.len();
         let gpu = self.gpu.as_mut().expect("gpu presence checked above");
-        match gpu.render(&ops) {
+        self.last_present = Some(Instant::now());
+        let r = match gpu.render(&ops) {
             Ok(()) => Ok(()),
             // Surface lost its swapchain (scale/size change): reconfigure
             // and try once more before giving up.
@@ -577,7 +611,17 @@ impl OverlayState {
                 gpu.render(&ops).map_err(|e| format!("render retry failed: {e:?}"))
             }
             Err(e) => Err(format!("render failed: {e:?}")),
+        };
+        if *FRAME_TRACE.get_or_init(|| std::env::var_os("HYPREFFECTSD_FRAME_TRACE").is_some()) {
+            log::info!(
+                "frame trace: anim={} visible={visible} ops={n_ops} elapsed={:?} storm_ws={:?} view_ws={:?} res={r:?}",
+                self.anim.as_ref().map(|_| "some").unwrap_or("none"),
+                self.anim_start.elapsed(),
+                self.storm_ws,
+                self.view_ws
+            );
         }
+        r
     }
 
     /// Start a new animation, superseding any running one (its waiting
@@ -594,7 +638,10 @@ impl OverlayState {
             self.run_pending_unhide();
             let storm_ws = self.storm_ws.clone();
             self.run_after_anim(storm_ws);
-            let old = self.stop_anim();
+            // No blank in between: frame 0 below is the next thing on
+            // screen, and every extra present is one more frame for
+            // the compositor to release before the swapchain frees.
+            let old = self.end_anim(false);
             if let Some(s) = old {
                 api::respond(&s, &api::ok_response("superseded"));
             }
@@ -899,6 +946,14 @@ impl OverlayState {
     }
 
     fn stop_anim(&mut self) -> Option<UnixStream> {
+        self.end_anim(true)
+    }
+
+    /// End the animation and run its tail, drawing the idle frame
+    /// unless `clear` is false — for a supersede, where the caller
+    /// draws the next frame itself and a blank nobody would see is one
+    // more present for the swapchain to absorb.
+    fn end_anim(&mut self, clear: bool) -> Option<UnixStream> {
         self.anim = None;
         let storm_ws = self.storm_ws.take();
         self.storm_ws_emptied = false;
@@ -909,7 +964,7 @@ impl OverlayState {
         if matches!(self.after_anim, Some(AnimAfter::Reveal { .. })) {
             self.run_after_anim(storm_ws.clone());
         }
-        if self.gpu.is_some() {
+        if clear && self.gpu.is_some() {
             match self.render_current_frame() {
                 Ok(()) => self.restore_pending = false,
                 // Swapchain Timeout under burst load: keep the overlay's
@@ -1155,8 +1210,34 @@ impl OverlayState {
                     log::warn!("preview rejected: {e}");
                 }
             }
-            Some(AfterCapture::Morph { address, workspace, action, duration, list }) => {
-                if let Err(e) = self.execute_morph(&pending, address, workspace, action, duration, list, None) {
+            Some(AfterCapture::Morph(mut plan)) => {
+                let scale = self.scale as f32;
+                let rect_px = [
+                    pending.rect.x as f32 * scale,
+                    pending.rect.y as f32 * scale,
+                    pending.rect.w as f32 * scale,
+                    pending.rect.h as f32 * scale,
+                ];
+                let index = plan.captured.len();
+                plan.captured.push((plan.windows[index].address.clone(), pending.tex_id, rect_px));
+                if plan.captured.len() < plan.windows.len() {
+                    // The next window's capture; the ones that landed
+                    // stay in the plan.
+                    let next = plan.windows[plan.captured.len()].clone();
+                    let stream = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+                    self.after_capture = None;
+                    // Only a capture really in flight may carry the
+                    // plan on; a rejected one has answered the client.
+                    let started = self.begin_capture(Some(next.rect), stream).is_ok() && self.pending.is_some();
+                    if started {
+                        self.after_capture = Some(AfterCapture::Morph(plan));
+                    } else {
+                        log::warn!("morph: the next capture did not start; dropping the ones that landed");
+                        for (_, tex_id, _) in &plan.captured {
+                            self.textures.remove(tex_id);
+                        }
+                    }
+                } else if let Err(e) = self.execute_morph(&pending, *plan) {
                     log::warn!("morph rejected: {e}");
                 }
             }
@@ -1196,9 +1277,11 @@ impl OverlayState {
     fn run_after_anim(&mut self, storm_ws: Option<String>) {
         let Some(after) = self.after_anim.take() else { return };
         match after {
-            AnimAfter::Reveal { address, tex_id } => {
-                self.reveal_hidden(&address);
-                self.textures.remove(&tex_id);
+            AnimAfter::Reveal { parts } => {
+                for (address, tex_id) in &parts {
+                    self.reveal_hidden(address);
+                    self.textures.remove(tex_id);
+                }
             }
             AnimAfter::Drop { address, tex_id } => {
                 log::info!("lifecycle: dropped {address} from storm");
@@ -1375,7 +1458,12 @@ impl OverlayState {
     }
 
     /// Reveal a window this daemon hid, and take it off the ledger.
+    /// An address not on the ledger was never hidden — nothing to do,
+    /// whatever a chain's record says about it.
     fn reveal_hidden(&mut self, address: &str) {
+        if !self.hidden.iter().any(|(a, _)| a == address) {
+            return;
+        }
         if let Err(e) = self.compositor.reveal_window(address) {
             log::error!("reveal {address}: {e} — it stays on the ledger for the watchdog");
             return;
@@ -1387,57 +1475,49 @@ impl OverlayState {
         }
     }
 
-    /// Morph: capture A → sheet → hide → dispatch → settle → glide →
-    /// reveal. The sheet (the capture at rect A) goes up first, exactly
-    /// as a close does; the chain then runs on its own ticks.
-    #[allow(clippy::too_many_arguments)]
-    fn execute_morph(
-        &mut self,
-        pending: &PendingCapture,
-        address: String,
-        workspace: String,
-        action: MorphAction,
-        duration: Duration,
-        list: &'static str,
-        last: Option<usize>,
-    ) -> Result<(), String> {
-        let texture = match self.textures.get(&pending.tex_id) {
-            Some(e) => e.tex.texture.clone(),
-            None => {
+    /// Morph: capture every window → sheets → hide → dispatch → settle
+    /// → glide → reveal. The sheets (the captures at rect A) go up
+    /// first, exactly as a close does; the chain then runs on its own
+    /// ticks.
+    fn execute_morph(&mut self, pending: &PendingCapture, plan: MorphPlan) -> Result<(), String> {
+        let mut chain_parts = Vec::new();
+        for ((_, tex_id, rect_a), window) in plan.captured.iter().zip(&plan.windows) {
+            chain_parts.push(ChainPart {
+                address: window.address.clone(),
+                tex_id: *tex_id,
+                rect_a: *rect_a,
+                last_rect: None,
+                stable: 0,
+            });
+        }
+        // The sheets hold rect A until the glide replaces them. Their
+        // own duration is only a backstop: longer than the whole chain.
+        let mut parts = Vec::new();
+        for i in draw_order(chain_parts.len()) {
+            let Some(texture) = self.textures.get(&chain_parts[i].tex_id).map(|e| e.tex.texture.clone()) else {
                 let e = "capture tex missing";
                 api::respond(&pending.notify, &api::err_response(e));
                 return Err(e.into());
-            }
-        };
-        let scale = self.scale as f32;
-        let rect_a = [
-            pending.rect.x as f32 * scale,
-            pending.rect.y as f32 * scale,
-            pending.rect.w as f32 * scale,
-            pending.rect.h as f32 * scale,
-        ];
-        // The sheet holds rect A until the glide replaces it. Its own
-        // duration is only a backstop: longer than the whole chain.
-        let hold = duration + MORPH_SETTLE_MAX + HIDE_GRACE;
-        let sheet = Box::new(GhostAnim::new(texture, rect_a, hold));
+            };
+            parts.push(Part { texture, from: chain_parts[i].rect_a, to: chain_parts[i].rect_a });
+        }
+        let hold = plan.duration + MORPH_SETTLE_MAX + HIDE_GRACE;
+        let sheet = Box::new(SheetAnim { parts, duration: hold });
         let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
         self.begin_anim(sheet, notify)?;
-        self.storm_ws = Some(workspace);
+        // The storm is scoped to the target window's workspace, as a
+        // close's is: hidden if the view goes elsewhere.
+        self.storm_ws = Some(plan.windows[0].workspace.clone());
         self.storm_ws_emptied = false;
         self.morph = Some(MorphChain {
-            address,
-            action,
-            list,
-            pick_last: last,
-            tex_id: pending.tex_id,
-            rect_a,
-            duration,
+            parts: chain_parts,
+            action: plan.action,
+            list: plan.list,
+            duration: plan.duration,
             started: Instant::now(),
             last: Instant::now(),
             phase: MorphPhase::Hide,
             settle_since: None,
-            last_rect: None,
-            stable: 0,
         });
         Ok(())
     }
@@ -1446,136 +1526,188 @@ impl OverlayState {
     /// exit that can leave a window hidden goes through `reveal_hidden`
     /// or leaves the window on the ledger for the watchdog.
     fn tick_morph_chain(&mut self) {
-        let Some(chain) = self.morph.as_mut() else { return };
-        if chain.last.elapsed() < MORPH_TICK {
-            return;
-        }
-        chain.last = Instant::now();
-        let address = chain.address.clone();
-        let phase = chain.phase;
+        // Copy what the tick needs out of the chain, so `self` can be
+        // mutated freely below (hides, dispatches, anim changes).
+        let (phase, settle_since, chain_started, addresses): (MorphPhase, Option<Instant>, Instant, Vec<String>) = {
+            let Some(chain) = self.morph.as_mut() else { return };
+            if chain.last.elapsed() < MORPH_TICK {
+                return;
+            }
+            chain.last = Instant::now();
+            (
+                chain.phase,
+                chain.settle_since,
+                chain.started,
+                chain.parts.iter().map(|p| p.address.clone()).collect(),
+            )
+        };
 
         match phase {
-            MorphPhase::Hide => match self.compositor.hide_window(&address) {
-                Ok(()) => {
-                    self.hidden.push((address.clone(), Instant::now()));
-                    log::info!("morph: hid {address}");
+            MorphPhase::Hide => {
+                // One window per tick: each hide is a compositor round
+                // trip, and a still sheet covers every window meanwhile.
+                let next = self
+                    .morph
+                    .as_ref()
+                    .expect("chain present")
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| !self.hidden.iter().any(|(a, _)| *a == p.address))
+                    .map(|(i, _)| i);
+                let Some(index) = next else {
                     self.morph.as_mut().expect("chain present").phase = MorphPhase::Dispatch;
+                    return;
+                };
+                let address = self.morph.as_ref().expect("chain present").parts[index].address.clone();
+                match self.compositor.hide_window(&address) {
+                    Ok(()) => {
+                        self.hidden.push((address.clone(), Instant::now()));
+                        log::info!("morph: hid {address}");
+                    }
+                    Err(e) => {
+                        log::warn!("morph: could not hide {address}: {e}");
+                        self.cancel_morph(format!("could not hide {address}: {e}"));
+                    }
                 }
-                Err(e) => {
-                    log::warn!("morph: could not hide {address}: {e}");
-                    self.cancel_morph(format!("could not hide {address}: {e}"));
-                }
-            },
+            }
             MorphPhase::Dispatch => {
-                let action = chain.action.clone();
-                let result = match &action {
-                    MorphAction::ToggleFloat => self.compositor.toggle_float(&address),
-                    MorphAction::Swap(dir) => self.compositor.swap_window(&address, dir),
+                let action = self.morph.as_ref().expect("chain present").action.clone();
+                let result = match (&action, addresses.first(), addresses.get(1)) {
+                    (MorphAction::ToggleFloat, Some(a), _) => self.compositor.toggle_float(a),
+                    (MorphAction::Swap, Some(a), Some(b)) => self.compositor.swap_windows(a, b),
+                    _ => Err("a swap needs two windows".into()),
                 };
                 match result {
                     Ok(()) => {
-                        log::info!("morph: dispatched {action:?} on {address}; waiting for its rect to settle");
+                        log::info!("morph: dispatched {action:?} on {}; waiting for the rects to settle", addresses.join(", "));
                         let c = self.morph.as_mut().expect("chain present");
                         c.phase = MorphPhase::Settle;
                         c.settle_since = Some(Instant::now());
                     }
                     Err(e) => {
-                        log::warn!("morph: {action:?} on {address} failed: {e}");
-                        self.cancel_morph(format!("{action:?} on {address}: {e}"));
+                        log::warn!("morph: {action:?} on {} failed: {e}", addresses.join(", "));
+                        self.cancel_morph(format!("{action:?}: {e}"));
                     }
                 }
             }
             MorphPhase::Settle => {
-                let since = chain.settle_since.unwrap_or(chain.started);
-                match self.compositor.window_by_address(&address) {
-                    Err(_) => {
-                        // Gone — closed under the sheet. Nothing to reveal.
-                        log::warn!("morph: {address} vanished while hidden; dropping the chain");
-                        self.hidden.retain(|(a, _)| a != &address);
-                        self.morph = None;
-                        self.after_anim = None;
-                        let notify = self.stop_anim();
-                        if let Some(s) = notify {
-                            api::respond(&s, &api::ok_response("vanished"));
+                let since = settle_since.unwrap_or(chain_started);
+                let n_parts = self.morph.as_ref().map_or(0, |c| c.parts.len());
+                let mut all_settled = true;
+                for i in 0..n_parts {
+                    let address = self.morph.as_ref().expect("chain present").parts[i].address.clone();
+                    match self.compositor.window_by_address(&address) {
+                        Err(_) => {
+                            // Gone — closed under the sheet. Nothing to reveal
+                            // for it; the others still get theirs.
+                            log::warn!("morph: {address} vanished while hidden");
+                            self.hidden.retain(|(a, _)| a != &address);
+                            let gone = self.morph.as_mut().expect("chain present").parts.remove(i);
+                            self.textures.remove(&gone.tex_id);
+                            // Its sheet stays up with the others' until
+                            // the glide replaces them; a frame of it
+                            // more is not worth a redraw here.
+                            if self.morph.as_ref().is_some_and(|c| c.parts.is_empty()) {
+                                self.morph = None;
+                                self.after_anim = None;
+                                let notify = self.stop_anim();
+                                if let Some(s) = notify {
+                                    api::respond(&s, &api::ok_response("vanished"));
+                                }
+                            }
+                            return;
+                        }
+                        Ok(w) => {
+                            let c = &mut self.morph.as_mut().expect("chain present").parts[i];
+                            if c.last_rect == Some(w.rect) {
+                                c.stable += 1;
+                            } else {
+                                c.stable = 0;
+                            }
+                            c.last_rect = Some(w.rect);
+                            if c.stable < MORPH_STABLE_POLLS {
+                                all_settled = false;
+                            }
                         }
                     }
-                    Ok(w) => {
-                        let c = self.morph.as_mut().expect("chain present");
-                        if c.last_rect == Some(w.rect) {
-                            c.stable += 1;
-                        } else {
-                            c.stable = 0;
-                        }
-                        c.last_rect = Some(w.rect);
-                        let settled = c.stable >= MORPH_STABLE_POLLS || since.elapsed() >= MORPH_SETTLE_MAX;
-                        if settled {
-                            let rect_b = w.rect;
-                            let from = c.rect_a;
-                            let duration = c.duration;
-                            let tex_id = c.tex_id;
-                            let list = c.list;
-                            let last = c.pick_last;
-                            c.phase = MorphPhase::Anim;
-                            self.start_glide(address.clone(), from, rect_b, duration, tex_id, list, last);
-                        }
-                    }
+                }
+                if all_settled || since.elapsed() >= MORPH_SETTLE_MAX {
+                    let parts: Vec<(String, u64, [f32; 4], Rect)> = self
+                        .morph
+                        .as_ref()
+                        .expect("chain present")
+                        .parts
+                        .iter()
+                        .map(|p| (p.address.clone(), p.tex_id, p.rect_a, p.last_rect.unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 })))
+                        .collect();
+                    let list = self.morph.as_ref().expect("chain present").list;
+                    let duration = self.morph.as_ref().expect("chain present").duration;
+                    self.morph.as_mut().expect("chain present").phase = MorphPhase::Anim;
+                    self.start_glide(parts, duration, list);
                 }
             }
             MorphPhase::Anim => {}
         }
     }
 
-    /// The glide: the capture from rect A to rect B over the duration,
-    /// revealing at its end.
-    #[allow(clippy::too_many_arguments)]
-    fn start_glide(
-        &mut self,
-        address: String,
-        from: [f32; 4],
-        rect_b: Rect,
-        duration: Duration,
-        tex_id: u64,
-        list: &'static str,
-        last: Option<usize>,
-    ) {
+    /// The glide: every capture from rect A to rect B over the
+    /// duration, revealing at its end.
+    fn start_glide(&mut self, parts: Vec<(String, u64, [f32; 4], Rect)>, duration: Duration, list: &'static str) {
         let chain_age = self.morph.as_ref().map(|c| c.started.elapsed());
         let scale = self.scale as f32;
-        let to = [
-            rect_b.x as f32 * scale,
-            rect_b.y as f32 * scale,
-            rect_b.w as f32 * scale,
-            rect_b.h as f32 * scale,
-        ];
-        let Some(texture) = self.textures.get(&tex_id).map(|e| e.tex.texture.clone()) else {
-            self.cancel_morph("capture tex missing".into());
-            return;
-        };
+        let mut anim_parts = Vec::new();
+        let mut after = Vec::new();
+        let mut log_parts = Vec::new();
+        for i in draw_order(parts.len()) {
+            let (address, tex_id, from, rect_b) = &parts[i];
+            let Some(texture) = self.textures.get(tex_id).map(|e| e.tex.texture.clone()) else {
+                self.cancel_morph("capture tex missing".into());
+                return;
+            };
+            let to = [
+                rect_b.x as f32 * scale,
+                rect_b.y as f32 * scale,
+                rect_b.w as f32 * scale,
+                rect_b.h as f32 * scale,
+            ];
+            log_parts.push(format!("{address} {from:?} -> {to:?}"));
+            anim_parts.push(Part { texture, from: *from, to });
+            after.push((address.clone(), *tex_id));
+        }
         let Some(notify) = self.notify.take() else {
             log::warn!("morph: the sheet ended before the glide could start (chain ran {:#?} in)", chain_age);
             self.cancel_morph("the sheet ended before the glide could start".into());
             return;
         };
-        // Which morph effect: the action's list decides, as a close's does.
-        let effect = pick_morph_effect(list, last);
+        // Which morph effect: the action's list decides, as a close's
+        // does — and like a close, it remembers its last pick.
+        let slot = usize::from(list != "float");
+        let effect = pick_morph_effect(list, self.morph_last[slot]);
         log::info!(
-            "morph: {} {address} from {:?} to {:?} over {} ms",
-            effect.name, from, to, duration.as_millis()
+            "morph: {} over {} ms: {}",
+            effect.name, duration.as_millis(), log_parts.join("; ")
         );
+        self.morph_last[slot] = Some(effect.index);
         self.after_anim = None;
+        // The glide is the same storm as its sheet: same workspace.
+        // begin_anim clears it along with the sheet; this puts it back.
+        let storm_ws = self.storm_ws.clone();
         let buffer = [self.buffer_size().0 as f32, self.buffer_size().1 as f32];
-        let anim = Box::new(MorphAnim::new(texture, from, to, buffer, duration, effect.effect));
+        let anim = Box::new(MorphAnim::new(anim_parts, buffer, duration, effect.effect));
         if let Err(e) = self.begin_anim(anim, notify) {
             self.cancel_morph(format!("glide rejected: {e}"));
             return;
         }
-        self.after_anim = Some(AnimAfter::Reveal { address, tex_id });
+        self.storm_ws = storm_ws;
+        self.after_anim = Some(AnimAfter::Reveal { parts: after });
     }
 
     /// The chain cannot go on: reveal whatever it hid, clear the
     /// overlay, tell the client.
     fn cancel_morph(&mut self, why: String) {
-        let address = self.morph.take().map(|c| c.address);
-        if let Some(a) = &address {
+        let addresses: Vec<String> = self.morph.take().map(|c| c.parts.into_iter().map(|p| p.address).collect()).unwrap_or_default();
+        for a in &addresses {
             self.reveal_hidden(a);
         }
         self.after_anim = None;
@@ -1596,7 +1728,7 @@ impl OverlayState {
             .collect();
         for a in overdue {
             log::error!("watchdog: {a} has been hidden too long; revealing");
-            if self.morph.as_ref().is_some_and(|c| c.address == a) {
+            if self.morph.as_ref().is_some_and(|c| c.parts.iter().any(|p| p.address == a)) {
                 self.morph = None;
                 self.after_anim = None;
                 let notify = self.stop_anim();
@@ -1635,14 +1767,28 @@ impl OverlayState {
         ];
         let buffer = self.buffer_size();
         let buffer_px = [buffer.0 as f32, buffer.1 as f32];
-        let pointer = self.compositor.pointer().map(|[x, y]| [x * scale, y * scale]);
-        let subject = crate::anim::effect::Subject {
-            rect: rect_px,
-            buffer: buffer_px,
-            fullscreen: false,
-            pointer,
+        // A morph effect previewed: rect A is the window, rect B a
+        // smaller rect down and to the right — the same DrawOp path the
+        // chain uses, with nothing hidden and nothing dispatched.
+        let morph = crate::anim::morph::MorphEffect::by_name(effect.trim_start_matches("morph-"))
+            .filter(|_| effect.starts_with("morph-"));
+        let anim: Box<dyn Animation> = match morph {
+            Some(effect) => {
+                let [x, y, w, h] = rect_px;
+                let to = [x + w * 0.3, y + h * 0.12, w * 0.75, h * 0.75];
+                Box::new(MorphAnim::new(vec![Part { texture, from: rect_px, to }], buffer_px, duration, effect))
+            }
+            None => {
+                let pointer = self.compositor.pointer().map(|[x, y]| [x * scale, y * scale]);
+                let subject = crate::anim::effect::Subject {
+                    rect: rect_px,
+                    buffer: buffer_px,
+                    fullscreen: false,
+                    pointer,
+                };
+                crate::anim::close_effect(texture, subject, duration, Some(effect))
+            }
         };
-        let anim = crate::anim::close_effect(texture, subject, duration, Some(effect));
         let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
         self.begin_anim(anim, notify)?;
         // Scoped to the workspace the view is on, like a storm.
@@ -2045,8 +2191,11 @@ pub fn run_session(
             }
         }
 
-        // Animated piece: render the next frame (timer-paced).
+        // Animated piece: render the next frame (timer-paced). Not
+        // within one frame interval of the last present: begin_anim
+        // and the chain ticks already drew theirs this iteration.
         if state.anim.as_ref().is_some_and(|a| a.animated())
+            && state.last_present.is_none_or(|t| t.elapsed() >= MIN_PRESENT)
             && let Err(e) = state.render_current_frame()
         {
             log::warn!("frame render failed: {e}");
@@ -2131,6 +2280,8 @@ fn focused_real_window(state: &OverlayState, stream: &UnixStream) -> Option<crat
 struct MorphPick {
     effect: crate::anim::morph::MorphEffect,
     name: &'static str,
+    /// Its index into the effective list, for the next pick.
+    index: usize,
 }
 
 /// Which morph effect an action's list gives this time — the same
@@ -2145,15 +2296,15 @@ fn pick_morph_effect(list: &'static str, last: Option<usize>) -> MorphPick {
         "swap" => &cfg.swap,
         _ => &cfg.float,
     };
-    let name: &'static str = match cfg.choose(action, crate::anim::morph::MORPH_EFFECTS, last) {
-        Ok(ch) if ch.effect == "cloth" => "cloth",
-        Ok(_) => "glide",
+    let (name, index): (&'static str, usize) = match cfg.choose(action, crate::anim::morph::MORPH_EFFECTS, last) {
+        Ok(ch) if ch.effect == "cloth" => ("cloth", ch.index),
+        Ok(ch) => ("glide", ch.index),
         Err(e) => {
             log::warn!("morph: {e}; glide");
-            "glide"
+            ("glide", 0)
         }
     };
-    MorphPick { effect: crate::anim::morph::MorphEffect::by_name(name).unwrap_or_default(), name }
+    MorphPick { effect: crate::anim::morph::MorphEffect::by_name(name).unwrap_or_default(), name, index }
 }
 
 /// A morph's duration: the client's, else its action list's, else the
@@ -2168,21 +2319,35 @@ fn morph_duration(action: &str, requested: Option<u64>) -> Duration {
     Duration::from_millis(requested.or(from_list).unwrap_or(DEFAULT_MORPH_MS).min(api::MAX_DURATION_MS))
 }
 
-/// Capture the window and hand the capture to the morph chain.
+/// Capture the window — and, for a swap, the window it swaps with —
+/// and hand the captures to the morph chain. Both glide: the other
+/// window travels to the first one's old place at the same time,
+/// instead of popping there.
 fn begin_morph(
     state: &mut OverlayState,
     stream: UnixStream,
     win: crate::compositor::WindowInfo,
     action: MorphAction,
+    direction: &str,
     duration: Duration,
     list: &'static str,
 ) {
-    let workspace = win.workspace.clone();
-    let address = win.address.clone();
-    if let Err(e) = state.begin_capture(Some(win.rect), stream) {
+    let mut windows = vec![win.clone()];
+    if action == MorphAction::Swap {
+        match state.compositor.swap_neighbour(&win.address, direction) {
+            Ok(other) => windows.push(other),
+            Err(e) => {
+                api::respond(&stream, &api::err_response(&format!("swap {direction}: {e}")));
+                return;
+            }
+        }
+    }
+    let plan = MorphPlan { windows: windows.clone(), action, duration, list, captured: Vec::new() };
+    let first = windows[0].clone();
+    if let Err(e) = state.begin_capture(Some(first.rect), stream) {
         log::warn!("morph rejected: {e}");
     } else {
-        state.after_capture = Some(AfterCapture::Morph { address, workspace, action, duration, list });
+        state.after_capture = Some(AfterCapture::Morph(Box::new(plan)));
     }
 }
 
@@ -2402,7 +2567,8 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Preview { effect, duration_ms } => {
-            if !&crate::anim::close_effects().contains(&effect.as_str()) {
+            let morph_names = ["morph-glide", "morph-cloth"];
+            if !&crate::anim::close_effects().contains(&effect.as_str()) && !morph_names.contains(&effect.as_str()) {
                 api::respond(
                     &stream,
                     &api::err_response(&format!(
@@ -2442,7 +2608,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let duration = morph_duration("float", duration_ms);
             let Some(win) = focused_real_window(state, &stream) else { return };
             log::info!("morph: floating toggle on {} ({})", win.address, win.class);
-            begin_morph(state, stream, win, MorphAction::ToggleFloat, duration, "float");
+            begin_morph(state, stream, win, MorphAction::ToggleFloat, "", duration, "float");
         }
         api::Request::Swap { direction, duration_ms } => {
             if !state.compositor.capabilities().hide_window
@@ -2458,7 +2624,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let duration = morph_duration("swap", duration_ms);
             let Some(win) = focused_real_window(state, &stream) else { return };
             log::info!("morph: swap {direction} on {} ({})", win.address, win.class);
-            begin_morph(state, stream, win, MorphAction::Swap(direction), duration, "swap");
+            begin_morph(state, stream, win, MorphAction::Swap, &direction, duration, "swap");
         }
         api::Request::Stash { duration_ms } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));

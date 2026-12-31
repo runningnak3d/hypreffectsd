@@ -187,22 +187,23 @@ impl Compositor for Hyprland {
     /// neighbours — two floating windows got "No window to swap with in
     /// that direction". So the neighbour is picked here, by position,
     /// and the dispatcher is given it explicitly.
-    fn swap_window(&self, address: &str, direction: &str) -> Result<(), String> {
+    fn swap_neighbour(&self, address: &str, direction: &str) -> Result<WindowInfo, String> {
         if !matches!(direction, "left" | "right" | "up" | "down") {
             return Err(format!("swap direction {direction:?} is not left/right/up/down"));
         }
         let target = window_by_address(address)?;
         let all = all_windows()?;
-        let other = neighbour(&target, &all, direction)
-            .ok_or_else(|| format!("no window to the {direction} to swap with"))?;
+        neighbour(&target, &all, direction)
+            .cloned()
+            .ok_or_else(|| format!("no window to the {direction} to swap with"))
+    }
+
+    fn swap_windows(&self, a: &str, b: &str) -> Result<(), String> {
         eval_checked(&format!(
-            "{}local o = hl.get_window('address:{}'); \
-             if not o or o.address ~= '{}' then error('no such window {}') end; \
+            "{}local o = hl.get_window('address:{b}'); \
+             if not o or o.address ~= '{b}' then error('no such window {b}') end; \
              hl.dispatch(hl.dsp.window.swap({{ with = o, window = w }}))",
-            window_guard(address)?,
-            other.address,
-            other.address,
-            other.address
+            window_guard(a)?
         ))
     }
 

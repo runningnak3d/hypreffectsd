@@ -143,10 +143,12 @@ pub trait Compositor {
     /// Toggle the window's floating state. Its geometry settles
     /// afterwards; the caller polls for that.
     fn toggle_float(&self, address: &str) -> Result<(), String>;
-    /// Swap the window with the nearest window in `direction` — chosen
-    /// by position, so it means the same thing for floating windows as
-    /// for tiled ones.
-    fn swap_window(&self, address: &str, direction: &str) -> Result<(), String>;
+    /// The window a swap in `direction` acts on: the nearest one by
+    /// position, so it means the same thing for floating windows as
+    /// for tiled ones — and a caller can capture it first.
+    fn swap_neighbour(&self, address: &str, direction: &str) -> Result<WindowInfo, String>;
+    /// Swap two windows — both by address, whichever is focused.
+    fn swap_windows(&self, a: &str, b: &str) -> Result<(), String>;
 
     // -- events -----------------------------------------------------------
     /// A non-blocking stream of `line`-delimited events, or `Err` if the

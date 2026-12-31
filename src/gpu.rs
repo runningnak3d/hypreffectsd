@@ -165,6 +165,8 @@ pub struct Gpu {
     width: u32,
     height: u32,
     configured: bool,
+    /// Chosen once from the surface's capabilities (see `create_gpu`).
+    present_mode: wgpu::PresentMode,
 
     ghost_pipeline: wgpu::RenderPipeline,
     ghost_layout: wgpu::BindGroupLayout,
@@ -255,6 +257,27 @@ pub unsafe fn create_gpu(
     if caps.formats.is_empty() {
         return Err("surface reports no usable formats".into());
     }
+    // How to present. FIFO queues every frame and makes the next
+    // acquire BLOCK when the queue is full — and its releases are the
+    // compositor's to send: on this Hyprland a burst of presents at an
+    // animation's start (a supersede's blank, frame 0, then a loop
+    // render per event, seven in 40 ms) sat a full second waiting, and
+    // a 500 ms morph was over when it returned ("cloth doesn't work at
+    // all"). Mailbox never blocks: a queued frame nobody has shown yet
+    // is replaced by the newer one, so the screen always gets the
+    // latest frame and the swapchain cannot fill. FIFO is the fallback.
+    let present_mode = [
+        wgpu::PresentMode::Mailbox,
+        wgpu::PresentMode::Immediate,
+        wgpu::PresentMode::Fifo,
+    ]
+    .into_iter()
+    .find(|m| caps.present_modes.contains(m))
+    .unwrap_or(wgpu::PresentMode::Fifo);
+    log::info!(
+        "present mode {present_mode:?} (compositor offers {:?})",
+        caps.present_modes
+    );
     // Non-sRGB format: clear colors are written as sRGB-encoded values
     // directly; captures upload raw BGRA bytes.
     let preferred = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
@@ -442,6 +465,7 @@ pub unsafe fn create_gpu(
         width: 0,
         height: 0,
         configured: false,
+        present_mode,
         ghost_pipeline,
         ghost_layout,
         uniforms,
@@ -1140,7 +1164,7 @@ impl Gpu {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: self.present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: self.alpha_mode,
             view_formats: vec![self.format],
