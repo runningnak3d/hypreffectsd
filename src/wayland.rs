@@ -1995,11 +1995,13 @@ pub fn run_session(
                                         // it now. Registration is idempotent
                                         // by name and re-applies to windows
                                         // already mapped, so long-lived
-                                        // resident ghosts heal too.
+                                        // resident ghosts heal too. The
+                                        // hidden-window rule the morph
+                                        // chain stands on goes with it.
                                         CompositorEvent::ConfigReloaded => {
                                             match state.compositor.register_runtime_rules() {
                                                 Ok(()) => log::info!(
-                                                    "config reloaded — ghost chrome rule re-registered"
+                                                    "config reloaded — runtime rules re-registered (ghost chrome, hidden)"
                                                 ),
                                                 Err(e) => log::warn!(
                                                     "ghost chrome rule after config reload: {e}"
