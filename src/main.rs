@@ -15,6 +15,7 @@
 
 mod anim;
 mod api;
+mod bmw;
 mod debugrender;
 mod ghost;
 mod gpu;
@@ -158,8 +159,8 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
-        Some("portal") => {
-            let mut req = json!({"cmd": "close", "effect": "portal"});
+        Some(cmd @ ("portal" | "fire")) => {
+            let mut req = json!({"cmd": "close", "effect": cmd});
             if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
                 req["duration_ms"] = json!(ms);
             }

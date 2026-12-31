@@ -22,7 +22,11 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = "31.0.1"
 
 [build-dependencies]
-naga = { version = "31.0.1", features = ["wgsl-in"] }
+# wgsl-in: the shader gate (parses shaders/*.wgsl and the generated
+# library modules). glsl-in + wgsl-out: the Burn-My-Windows port — their
+# GLSL is compiled by naga at build time and written back as WGSL (see
+# build/bmw.rs). No hand translation.
+naga = { version = "31.0.1", features = ["wgsl-in", "glsl-in", "wgsl-out"] }
 
 [dev-dependencies]
 naga = "31.0.1"

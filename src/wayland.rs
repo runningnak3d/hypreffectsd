@@ -49,6 +49,7 @@ use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, GHOST_APP_ID};
 
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
+use crate::anim::effect::{self, EffectAnim, Subject};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
@@ -1227,39 +1228,46 @@ impl OverlayState {
             pending.rect.h as f32 * scale,
         ];
         let buffer = self.buffer_size();
-        let anim = match effect.as_deref() {
-            Some("lava") => TornadoAnim::lava(
+        let buffer_px = [buffer.0 as f32, buffer.1 as f32];
+        let anim: Box<dyn Animation> = match effect.as_deref() {
+            Some("lava") => Box::new(TornadoAnim::lava(
                 texture,
                 rect_px,
-                [buffer.0 as f32, buffer.1 as f32],
+                buffer_px,
                 TornadoParams::default(),
                 duration,
-            ),
-            Some("tidal") => TornadoAnim::tidal(
+            )),
+            Some("tidal") => Box::new(TornadoAnim::tidal(
                 texture,
                 rect_px,
-                [buffer.0 as f32, buffer.1 as f32],
+                buffer_px,
                 TornadoParams::default(),
                 duration,
-            ),
-            Some("portal") => TornadoAnim::portal(
+            )),
+            // Library effects: BMW's shaders, compiled at build time.
+            Some("portal") => Box::new(EffectAnim::portal(
+                texture,
+                Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
+                duration,
+                [effect::seed(), effect::seed()],
+            )),
+            Some("fire") => Box::new(EffectAnim::fire(
+                texture,
+                Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
+                duration,
+                effect::seed(),
+            )),
+            _ => Box::new(TornadoAnim::cloth(
                 texture,
                 rect_px,
-                [buffer.0 as f32, buffer.1 as f32],
+                buffer_px,
                 TornadoParams::default(),
                 duration,
-            ),
-            _ => TornadoAnim::cloth(
-                texture,
-                rect_px,
-                [buffer.0 as f32, buffer.1 as f32],
-                TornadoParams::default(),
-                duration,
-            ),
+            )),
         };
         // 1. Cloth at rest on the overlay (begin_anim answers the
         //    client itself on failure; the window is untouched).
-        match self.begin_anim(Box::new(anim), pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
+        match self.begin_anim(anim, pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
@@ -1881,7 +1889,11 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Close { duration_ms, effect } => {
-            let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
+            let default_ms = effect
+                .as_deref()
+                .and_then(effect::default_duration_ms)
+                .unwrap_or(api::DEFAULT_CLOSE_DURATION_MS);
+            let duration = Duration::from_millis(duration_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
             // The action names what it needs from the compositor; a
             // compositor without it is refused, not faked.
             if !state.compositor.capabilities().close_by_address {

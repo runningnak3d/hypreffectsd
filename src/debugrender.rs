@@ -19,7 +19,10 @@ use std::time::Duration;
 
 use wgpu::util::DeviceExt;
 
+use crate::anim::effect::{EffectAnim, Subject};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
+use crate::anim::Animation;
+use crate::gpu::UNIFORM_SLOT;
 use crate::gpu::{
     build_storm_mesh, LAVA_SHADER, PORTAL_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
     TORNADO_SHADER,
@@ -33,13 +36,20 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         eprintln!("debugrender: progress must be 0..1");
         return 2;
     }
-    let shader_source = match style {
-        "lava" | "lava-only" => LAVA_SHADER,
-        "tidal" => TIDAL_SHADER,
-        "portal" => PORTAL_SHADER,
-        "genie" | "cloth" => TORNADO_SHADER,
-        other => {
-            eprintln!("debugrender: unknown style {other:?} (lava|lava-only|tidal|portal|genie)");
+    // Library effects (the Burn-My-Windows port) have their own path
+    // below: the real EffectAnim fills the block, the module comes from
+    // the build-time table. Seed 0 — BMW's own test mode.
+    let library = crate::bmw::id_of(style);
+    let shader_source = match (style, library) {
+        (_, Some(_)) => TORNADO_SHADER, // unused; the effect brings its module
+        ("lava" | "lava-only", None) => LAVA_SHADER,
+        ("tidal", None) => TIDAL_SHADER,
+        ("portal-old", None) => PORTAL_SHADER,
+        ("genie" | "cloth", None) => TORNADO_SHADER,
+        (other, None) => {
+            eprintln!(
+                "debugrender: unknown style {other:?} (lava|lava-only|tidal|portal|fire|portal-old|genie)"
+            );
             return 2;
         }
     };
@@ -84,9 +94,9 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<StormUniforms>() as u64
-                    ),
+                    // The whole ring slot, as the live layout: a library
+                    // effect's block is larger than the storm's.
+                    min_binding_size: wgpu::BufferSize::new(UNIFORM_SLOT as u64),
                 },
                 count: None,
             },
@@ -181,13 +191,33 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     let anim = match style {
         "lava" | "lava-only" => TornadoAnim::lava(capture.clone(), rect_px, buffer_px, new(), dur),
         "tidal" => TornadoAnim::tidal(capture.clone(), rect_px, buffer_px, new(), dur),
-        "portal" => TornadoAnim::portal(capture.clone(), rect_px, buffer_px, new(), dur),
+        "portal-old" => TornadoAnim::portal(capture.clone(), rect_px, buffer_px, new(), dur),
         _ => TornadoAnim::genie(capture.clone(), rect_px, buffer_px, new(), dur),
     };
     let uniforms: StormUniforms = anim.uniforms(t, progress);
+    // A whole ring slot, zero-padded: the layout binds UNIFORM_SLOT for
+    // every style, so a library effect's larger block validates too.
+    let mut slot_bytes = [0u8; UNIFORM_SLOT];
+    if let Some(effect) = library {
+        let subject = Subject { rect: rect_px, buffer: buffer_px, fullscreen: false };
+        let mut effect_anim: Box<dyn Animation> = match effect {
+            e if e == crate::bmw::FIRE => Box::new(EffectAnim::fire(capture.clone(), subject, dur, 0.0)),
+            e if e == crate::bmw::PORTAL => Box::new(EffectAnim::portal(capture.clone(), subject, dur, [0.0, 0.0])),
+            _ => Box::new(EffectAnim::fire(capture.clone(), subject, dur, 0.0)),
+        };
+        let mut ops = Vec::new();
+        if effect_anim.frame(&mut ops, Duration::from_secs_f32(t)) {
+            if let Some(crate::gpu::DrawOp::Effect { uniforms, .. }) = ops.first() {
+                slot_bytes[..UNIFORM_SLOT].copy_from_slice(bytemuck::bytes_of(*uniforms));
+            }
+        }
+    } else {
+        slot_bytes[..std::mem::size_of::<StormUniforms>()]
+            .copy_from_slice(bytemuck::bytes_of(&uniforms));
+    }
     let uniforms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: bytemuck::bytes_of(&uniforms),
+        contents: &slot_bytes,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let cloth_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -210,7 +240,7 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniforms_buf,
                     offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<StormUniforms>() as u64),
+                    size: wgpu::BufferSize::new(UNIFORM_SLOT as u64),
                 }),
             },
             wgpu::BindGroupEntry {
@@ -242,34 +272,47 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("hypreffectsd-debugrender-pipe"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(STORM_VBL)],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                // Bgra8Unorm, the live overlay's surface format — and the
-                // byte order the PPM writer below assumes when it emits
-                // R,G,B. See the note on the capture texture.
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
+    let make_pipe = |module: &wgpu::ShaderModule, label: &str| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(STORM_VBL)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    // Bgra8Unorm, the live overlay's surface format — and
+                    // the byte order the PPM writer below assumes when it
+                    // emits R,G,B. See the note on the capture texture.
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipeline = make_pipe(&shader, "hypreffectsd-debugrender-pipe");
+    // A library effect brings its own module from the build-time table.
+    let mut library_pipe = None;
+    if let Some(effect) = library {
+        let (name, source, _) = crate::bmw::effect(effect).expect("ported effect");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(std::format!("hypreffectsd-debugrender-bmw-{name}").leak()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        library_pipe = Some(make_pipe(&module, std::format!("hypreffectsd-debugrender-bmw-{name}-pipe").leak()));
+    }
 
     // ---- offscreen target + draw --------------------------------------
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -320,33 +363,39 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         pass.set_vertex_buffer(0, vertex_buf.slice(..));
         pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
         pass.set_bind_group(0, &bind_group, &[0]);
-        pass.set_pipeline(&pipeline);
-
-        match style {
-            // mirror gpu.rs painter's order per style
-            "lava" => {
-                for name in ["lsh", "pool", "fl", "ldr"] {
-                    let (a, b) = piece(name);
+        if let Some(pipe) = &library_pipe {
+            // A library effect: the window grid through its pipeline.
+            let (a, b) = piece("tsh");
+            pass.set_pipeline(pipe);
+            pass.draw_indexed(a..b, 0, 0..1);
+        } else {
+            pass.set_pipeline(&pipeline);
+            match style {
+                // mirror gpu.rs painter's order per style
+                "lava" => {
+                    for name in ["lsh", "pool", "fl", "ldr"] {
+                        let (a, b) = piece(name);
+                        pass.draw_indexed(a..b, 0, 0..1);
+                    }
+                }
+                "lava-only" => {
+                    let (a, b) = piece("pool");
                     pass.draw_indexed(a..b, 0, 0..1);
                 }
-            }
-            "lava-only" => {
-                let (a, b) = piece("pool");
-                pass.draw_indexed(a..b, 0, 0..1);
-            }
-            "tidal" => {
-                for name in ["tsh", "tsp"] {
-                    let (a, b) = piece(name);
+                "tidal" => {
+                    for name in ["tsh", "tsp"] {
+                        let (a, b) = piece(name);
+                        pass.draw_indexed(a..b, 0, 0..1);
+                    }
+                }
+                "portal-old" => {
+                    let (a, b) = piece("tsh");
                     pass.draw_indexed(a..b, 0, 0..1);
                 }
-            }
-            "portal" => {
-                let (a, b) = piece("tsh");
-                pass.draw_indexed(a..b, 0, 0..1);
-            }
-            _ => {
-                let (a, b) = piece("g");
-                pass.draw_indexed(a..b, 0, 0..1);
+                _ => {
+                    let (a, b) = piece("g");
+                    pass.draw_indexed(a..b, 0, 0..1);
+                }
             }
         }
     }

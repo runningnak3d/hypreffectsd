@@ -8,7 +8,15 @@
 //! daemon would only die (or render nothing) when the pipeline is
 //! created at runtime.
 
+#[path = "build/bmw.rs"]
+mod bmw;
+
 fn main() {
+    // The Burn-My-Windows port: OUT_DIR/bmw.rs + one WGSL module per
+    // effect, compiled from the vendored GLSL (see build/bmw.rs).
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    bmw::build(&out_dir);
+
     println!("cargo:rerun-if-changed=shaders");
 
     let dir = std::path::Path::new("shaders");

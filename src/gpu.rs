@@ -31,8 +31,12 @@ pub const PORTAL_SHADER: &str = include_str!("../shaders/portal.wgsl");
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 pub(crate) const MAX_DRAWS: usize = 8;
-/// min_uniform_buffer_offset_alignment safe stride.
-pub(crate) const UNIFORM_SLOT: usize = 256;
+/// One uniform ring slot, in bytes: a multiple of
+/// min_uniform_buffer_offset_alignment (256) that fits the largest
+/// uniform block any pipeline binds — the storm's six vec4s, and the
+/// library effects' std140 block (one vec4 per uniform, see
+/// `EffectUniforms`).
+pub(crate) const UNIFORM_SLOT: usize = 512;
 
 /// Which window-replacement mesh the storm draws.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,6 +80,51 @@ pub enum DrawOp<'a> {
         style: StormStyle,
         cloth: &'a [[f32; 4]],
     },
+    /// A library effect: the window grid drawn through that effect's
+    /// pipeline (fragment work only; the vertex stage maps the grid to
+    /// the rect), with the std140 uniform block filled in by the effect's
+    /// Rust side from the slot table build.rs generates beside the shader.
+    Effect {
+        texture: &'a wgpu::Texture,
+        uniforms: &'a EffectUniforms,
+        effect: EffectId,
+    },
+}
+
+/// Which library effect a `DrawOp::Effect` draws — an index into
+/// `crate::bmw::EFFECTS`, the table build.rs generates from the
+/// vendored Burn-My-Windows shaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectId(pub u8);
+
+/// The uniform block of a library effect, as raw f32s. Members sit at
+/// the byte offsets build.rs read off the compiled module — naga's
+/// block layout is tight (f32 at 4, vec2 at 8, vec4 at 16), not
+/// OpenGL's std140. The host's own uniforms lead every block at fixed
+/// offsets: the window rect `[x, y, w, h]` in buffer pixels at 0 and
+/// `[overlay W, H, time_s, progress]` at 16, which the vertex stage
+/// reads to place the grid; the library's follow at 32, one constant per
+/// uniform in `crate::bmw`. Fills one `UNIFORM_SLOT`.
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct EffectUniforms(pub [f32; UNIFORM_SLOT / 4]);
+
+impl EffectUniforms {
+    pub const fn new() -> Self {
+        Self([0.0; UNIFORM_SLOT / 4])
+    }
+    pub fn set1(&mut self, offset: usize, x: f32) {
+        self.0[offset / 4] = x;
+    }
+    pub fn set2(&mut self, offset: usize, v: [f32; 2]) {
+        self.0[offset / 4..offset / 4 + 2].copy_from_slice(&v);
+    }
+    pub fn set3(&mut self, offset: usize, v: [f32; 3]) {
+        self.0[offset / 4..offset / 4 + 3].copy_from_slice(&v);
+    }
+    pub fn set4(&mut self, offset: usize, v: [f32; 4]) {
+        self.0[offset / 4..offset / 4 + 4].copy_from_slice(&v);
+    }
 }
 
 /// GPU-pushed uniforms for the ghost pipeline.
@@ -135,6 +184,9 @@ pub struct Gpu {
     /// Lazily-built storm assets (shared across tornado animations —
     /// the parametric mesh never changes, animation lives in uniforms).
     tornado: Option<TornadoAssets>,
+    /// Library-effect pipelines, built on first use on the storm layout
+    /// and kept for the session.
+    effect_pipes: std::collections::HashMap<EffectId, wgpu::RenderPipeline>,
 }
 
 /// A captured window texture, ready for animation modules to reference.
@@ -224,10 +276,10 @@ pub unsafe fn create_gpu(
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    // Largest consumer wins: the storm struct (5 vec4 =
-                    // 80 B) — the ghost's 32 B binds a bigger range.
+                    // The whole slot: every pipeline binds the full ring
+                    // stride and uses what its own struct needs of it.
                     min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<StormUniforms>() as u64,
+                        UNIFORM_SLOT as u64,
                     ),
                 },
                 count: None,
@@ -322,7 +374,7 @@ pub unsafe fn create_gpu(
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
                     min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<StormUniforms>() as u64,
+                        UNIFORM_SLOT as u64,
                     ),
                 },
                 count: None,
@@ -385,6 +437,7 @@ pub unsafe fn create_gpu(
         cloth_buf,
         dummy_tex,
         tornado: None,
+        effect_pipes: std::collections::HashMap::new(),
     })
 }
 
@@ -453,6 +506,9 @@ pub struct TornadoAssets {
     pipe_back: wgpu::RenderPipeline,
     /// cull back → the near side.
     pipe_front: wgpu::RenderPipeline,
+    /// The storm pipeline layout: library effects build their pipelines
+    /// on it too (same bind group: uniforms, texture, sampler, cloth).
+    pipe_layout: wgpu::PipelineLayout,
 }
 
 /// Deterministic LCG — no rand dependency needed for debris scatter.
@@ -978,9 +1034,55 @@ impl Gpu {
                 pipe_none,
                 pipe_back,
                 pipe_front,
+                pipe_layout: layout,
             });
         }
         self.tornado.as_ref().expect("tornado assets built")
+    }
+
+    /// The pipeline for a library effect, built on first use. Same
+    /// bind group and vertex layout as the storm; the module carries
+    /// `vs` (the host's grid mapping) and `fs` (the ported shader).
+    fn effect_pipeline(&mut self, effect: EffectId) -> wgpu::RenderPipeline {
+        if let Some(p) = self.effect_pipes.get(&effect) {
+            return p.clone();
+        }
+        self.tornado_assets();
+        let layout = self.tornado.as_ref().expect("tornado assets built").pipe_layout.clone();
+        let (name, source, size) = crate::bmw::effect(effect)
+            .unwrap_or_else(|| panic!("unknown library effect {:?}", effect.0));
+        log::info!("library effect {name}: pipeline on the storm layout, {size} B uniform block");
+        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(std::format!("hypreffectsd-bmw-{name}-shader").leak()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(std::format!("hypreffectsd-bmw-{name}-pipe").leak()),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(STORM_VBL)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.effect_pipes.insert(effect, pipe.clone());
+        pipe
     }
 }
 
@@ -1036,7 +1138,7 @@ impl Gpu {
             .iter()
             .find_map(|op| match op {
                 DrawOp::Clear(c) => Some(premultiply(*c)),
-                DrawOp::Texture { .. } | DrawOp::Tornado { .. } => None,
+                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } => None,
             })            .map(|c| wgpu::Color {
                 r: c[0] as f64,
                 g: c[1] as f64,
@@ -1094,8 +1196,8 @@ impl Gpu {
                                                 buffer: &self.uniforms,
                                                 offset: 0,
                                                 size: wgpu::BufferSize::new(
-                                                    std::mem::size_of::<StormUniforms>() as u64,
-                                                ), // ≥ StormUniforms; slot offset positions it
+                                                    UNIFORM_SLOT as u64,
+                                                ), // the whole slot; the dynamic offset positions it
                                             },
                                         ),
                                     },
@@ -1149,7 +1251,7 @@ impl Gpu {
                                                 buffer: &self.uniforms,
                                                 offset: 0,
                                                 size: wgpu::BufferSize::new(
-                                                    std::mem::size_of::<StormUniforms>() as u64,
+                                                    UNIFORM_SLOT as u64,
                                                 ),
                                             },
                                         ),
@@ -1306,6 +1408,70 @@ impl Gpu {
                                 0, 0..1,
                             );
                         }
+                        slot += 1;
+                    }
+                    DrawOp::Effect { texture, uniforms, effect } => {
+                        let pipe = self.effect_pipeline(*effect);
+                        self.tornado_assets();
+                        let assets = self.tornado.as_ref().expect("tornado assets built");
+                        let effect_slot = slot % MAX_DRAWS;
+                        self.queue.write_buffer(
+                            &self.uniforms,
+                            (effect_slot * UNIFORM_SLOT) as u64,
+                            bytemuck::bytes_of(*uniforms),
+                        );
+                        let bind_group = self.device.create_bind_group(
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("hypreffectsd-effect-bind"),
+                                layout: &self.tornado_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &self.uniforms,
+                                                offset: 0,
+                                                size: wgpu::BufferSize::new(UNIFORM_SLOT as u64),
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &texture.create_view(
+                                                &wgpu::TextureViewDescriptor::default(),
+                                            ),
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &self.cloth_buf,
+                                                offset: 0,
+                                                size: None,
+                                            },
+                                        ),
+                                    },
+                                ],
+                            },
+                        );
+                        let dyn_off = [(effect_slot * UNIFORM_SLOT) as u32];
+                        pass.set_vertex_buffer(0, assets.vertex.slice(..));
+                        pass.set_index_buffer(assets.index.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_bind_group(0, &bind_group, &dyn_off);
+                        pass.set_pipeline(&pipe);
+                        // The window grid — the tidal sheet's 48×24 grid,
+                        // which carries plain 0..1 uv and nothing else.
+                        pass.draw_indexed(
+                            assets.tidalsheet.first_index
+                                ..assets.tidalsheet.first_index + assets.tidalsheet.count,
+                            0, 0..1,
+                        );
                         slot += 1;
                     }
                 }

@@ -31,6 +31,10 @@ use serde_json::json;
 
 /// Default flash duration (matches the spec's example animation length).
 pub const DEFAULT_DURATION_MS: u64 = 600;
+/// The genie close is a showpiece — ~2 s so the corkscrew reads. Work
+/// mode can pass an explicit duration per command (ms). Library effects
+/// default to their upstream schema's animation time instead.
+pub const DEFAULT_CLOSE_DURATION_MS: u64 = 2000;
 
 /// Hard cap so a bad client can't pin the overlay forever.
 pub const MAX_DURATION_MS: u64 = 60_000;
@@ -155,12 +159,14 @@ pub enum Request {
     /// hidden silo, play the tornado over the ghost, kill it at the end.
     /// This is the SUPER+Q flow.
     Close {
-        /// The genie morph needs room to read — the keybind default is
-        /// longer than flash/stash.
-        #[serde(default = "default_close_duration_ms")]
-        duration_ms: u64,
-        /// Which close effect: "genie" (tornado corkscrew, default) or
-        /// "lava" (pool + melt + flames).
+        /// None = the effect's own default (the genie morph needs room
+        /// to read; library effects carry the animation time their
+        /// upstream schema defaults to).
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        /// Which close effect: "genie" (tornado corkscrew, default),
+        /// "lava", "tidal", or a library effect by name ("fire",
+        /// "portal").
         #[serde(default)]
         effect: Option<String>,
     },
@@ -188,12 +194,6 @@ pub enum Request {
 
 fn default_duration_ms() -> u64 {
     DEFAULT_DURATION_MS
-}
-
-/// The genie close is a showpiece — ~2s so the corkscrew reads. Work
-/// mode can pass an explicit duration per command (ms).
-fn default_close_duration_ms() -> u64 {
-    2000
 }
 
 fn default_puddle_duration_ms() -> u64 {
