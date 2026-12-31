@@ -90,6 +90,11 @@ pub struct Capabilities {
     pub directional_focus: bool,
     /// A view-change / window-map / reload event stream.
     pub events: bool,
+    /// Hide a window in place and give it back exactly as it was — the
+    /// primitive every morph action stands on.
+    pub hide_window: bool,
+    /// float/unfloat and tile swaps by address.
+    pub morph_actions: bool,
 }
 
 pub trait Compositor {
@@ -118,9 +123,28 @@ pub trait Compositor {
     /// `up` / `down` / `left` / `right`.
     fn focus_direction(&self, dir: &str) -> Result<(), String>;
     fn move_window(&self, address: &str, workspace: &str) -> Result<(), String>;
-    /// Make sure the placeholder class is completely invisible under
-    /// this compositor — and stays so after it wipes runtime state.
-    fn keep_placeholder_invisible(&self) -> Result<(), String>;
+    /// Register every rule the daemon needs at runtime — the
+    /// placeholder's invisibility, the hidden-window rule — and keep
+    /// them registered after the compositor wipes runtime state.
+    fn register_runtime_rules(&self) -> Result<(), String>;
+
+    // -- morph actions ----------------------------------------------------
+    /// Hide `address` without touching its geometry. Reversible by
+    /// [`Compositor::reveal_window`] *by construction*: the window is
+    /// given a tag that a rule of ours matches, and losing the tag
+    /// gives it back exactly the properties its other rules say —
+    /// never a value the daemon guessed.
+    fn hide_window(&self, address: &str) -> Result<(), String>;
+    fn reveal_window(&self, address: &str) -> Result<(), String>;
+    /// Reveal every window this daemon ever hid. The failsafe: run at
+    /// startup, on shutdown, and whenever a hide outlives its action.
+    /// Returns how many it found.
+    fn reveal_all_hidden(&self) -> usize;
+    /// Toggle the window's floating state. Its geometry settles
+    /// afterwards; the caller polls for that.
+    fn toggle_float(&self, address: &str) -> Result<(), String>;
+    /// Swap the window with its neighbour in `direction`.
+    fn swap_window(&self, address: &str, direction: &str) -> Result<(), String>;
 
     // -- events -----------------------------------------------------------
     /// A non-blocking stream of `line`-delimited events, or `Err` if the
@@ -173,6 +197,12 @@ mod tests {
             ("anim/flash.rs", include_str!("../anim/flash.rs")),
             ("anim/ghost.rs", include_str!("../anim/ghost.rs")),
             ("anim/pool.rs", include_str!("../anim/pool.rs")),
+            ("anim/effect.rs", include_str!("../anim/effect.rs")),
+            ("anim/morph.rs", include_str!("../anim/morph.rs")),
+            ("anim/bmw_defaults.rs", include_str!("../anim/bmw_defaults.rs")),
+            ("anim/bmw_textures.rs", include_str!("../anim/bmw_textures.rs")),
+            ("bmw.rs", include_str!("../bmw.rs")),
+            ("config.rs", include_str!("../config.rs")),
         ];
         for (file, src) in engine {
             // main.rs is the composition root: it names the adapter once,
@@ -188,11 +218,12 @@ mod tests {
                 "{file} shells out to hyprctl instead of asking the compositor"
             );
         }
+        // main.rs is the composition root: the adapter's name appears
+        // only in its `adapter()` constructor, nowhere else.
         let root = include_str!("../main.rs");
-        assert_eq!(
-            root.matches("compositor::hypr").count(),
-            1,
-            "main.rs constructs the adapter exactly once"
-        );
+        let named: Vec<&str> = root.lines().filter(|l| l.contains("compositor::hypr")).collect();
+        assert_eq!(named.len(), 2, "main.rs names the adapter only in fn adapter()");
+        assert!(named.iter().all(|l| l.contains("Hyprland")), "and only as its type");
+        assert_eq!(root.matches("fn adapter()").count(), 1);
     }
 }

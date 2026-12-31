@@ -67,6 +67,8 @@ impl Default for ActionList {
 #[serde(default)]
 pub struct Config {
     pub close: ActionList,
+    pub float: ActionList,
+    pub swap: ActionList,
 }
 
 /// What an action decided to run.

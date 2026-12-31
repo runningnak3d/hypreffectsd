@@ -47,6 +47,17 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{Capabilities, Compositor, Event, OutputInfo, WindowInfo};
+
+/// The tag every window the daemon hides carries while it is hidden.
+/// A rule registered at runtime matches it and sets `opacity = 0`; the
+/// tag dispatcher takes `+name` to add and `-name` to remove (Omarchy's
+/// own workspace-modes.lua uses the same form), and a tag change makes
+/// the rule engine recompute the window's properties from scratch — so
+/// removing the tag gives the window back exactly what its other rules
+/// say, transparency included. (`hl.dsp.window.set_prop` would have
+/// been the other way; its override sits above every rule, nothing can
+/// read the value it replaced, and nothing unsets it.)
+pub const HIDDEN_TAG: &str = "hypreffectsd-hidden";
 use crate::api::Rect;
 use crate::ghost::GHOST_APP_ID;
 
@@ -67,6 +78,8 @@ impl Compositor for Hyprland {
             park_window: true,
             directional_focus: true,
             events: true,
+            hide_window: true,
+            morph_actions: true,
         }
     }
 
@@ -122,8 +135,62 @@ impl Compositor for Hyprland {
         move_window(address, workspace)
     }
 
-    fn keep_placeholder_invisible(&self) -> Result<(), String> {
-        set_ghost_chrome_rule()
+    fn register_runtime_rules(&self) -> Result<(), String> {
+        set_ghost_chrome_rule()?;
+        set_hidden_rule()
+    }
+
+    fn hide_window(&self, address: &str) -> Result<(), String> {
+        eval(&format!(
+            "{}hl.dispatch(hl.dsp.window.tag({{ tag = '+{HIDDEN_TAG}', window = w }}))",
+            window_guard(address)?
+        ))
+    }
+
+    fn reveal_window(&self, address: &str) -> Result<(), String> {
+        eval(&format!(
+            "{}hl.dispatch(hl.dsp.window.tag({{ tag = '-{HIDDEN_TAG}', window = w }}))",
+            window_guard(address)?
+        ))
+    }
+
+    fn reveal_all_hidden(&self) -> usize {
+        // Count first, with a plain query: eval swallows return values.
+        let count = hyprctl(&["clients", "-j"])
+            .ok()
+            .and_then(|out| serde_json::from_slice::<Value>(&out).ok())
+            .and_then(|v| v.as_array().map(|list| {
+                list.iter()
+                    .filter(|w| {
+                        w.get("tags")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(HIDDEN_TAG)))
+                    })
+                    .count()
+            }))
+            .unwrap_or(0);
+        let _ = eval(&format!(
+            "for _, w in ipairs(hl.get_windows({{ tag = '{HIDDEN_TAG}' }})) do \
+                 hl.dispatch(hl.dsp.window.tag({{ tag = '-{HIDDEN_TAG}', window = w }})) end"
+        ));
+        count
+    }
+
+    fn toggle_float(&self, address: &str) -> Result<(), String> {
+        eval(&format!(
+            "{}hl.dispatch(hl.dsp.window.float({{ action = 'toggle', window = w }}))",
+            window_guard(address)?
+        ))
+    }
+
+    fn swap_window(&self, address: &str, direction: &str) -> Result<(), String> {
+        if !matches!(direction, "left" | "right" | "up" | "down") {
+            return Err(format!("swap direction {direction:?} is not left/right/up/down"));
+        }
+        eval(&format!(
+            "{}hl.dispatch(hl.dsp.window.swap({{ direction = '{direction}', window = w }}))",
+            window_guard(address)?
+        ))
     }
 
     fn event_stream(&self) -> Result<UnixStream, String> {
@@ -169,6 +236,21 @@ fn hyprctl(args: &[&str]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(out.stdout)
+}
+
+/// Lua that binds the window with `address` to `w`, and fails loudly if
+/// there is no such window — because a nil window makes every
+/// dispatcher act on the FOCUSED one, and "hide whatever is focused"
+/// is not an error this daemon can afford to make.
+fn window_guard(address: &str) -> Result<String, String> {
+    let hex = address.strip_prefix("0x").unwrap_or_default();
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{address:?} is not a window address"));
+    }
+    Ok(format!(
+        "local w = hl.get_window('{address}'); \
+         if not w or w.address ~= '{address}' then error('no such window {address}') end; "
+    ))
 }
 
 fn eval(lua: &str) -> Result<(), String> {
@@ -310,6 +392,19 @@ fn focus_direction(dir: &str) -> Result<(), String> {
     ))
 }
 
+/// Register the hidden-window rule: windows carrying [`HIDDEN_TAG`]
+/// are transparent. Registered at runtime like the ghost's chrome rule
+/// and re-registered with it after every config reload. It is applied
+/// after the user's own rules (runtime rules come last), so it wins
+/// over a transparency rule while the tag is there — and when the tag
+/// goes, the engine recomputes the window from its rules alone.
+fn set_hidden_rule() -> Result<(), String> {
+    eval(&format!(
+        "hl.window_rule({{ name = 'hypreffectsd-hidden', match = {{ tag = '{HIDDEN_TAG}' }}, \
+         opacity = '0', enabled = true }})"
+    ))
+}
+
 /// Register the chrome-kill window rule for the ghost placeholder
 /// class: no blur, no shadow, no border, no rounding — the resident
 /// ghost must be completely invisible.
@@ -336,8 +431,7 @@ fn newest_window_by_class(class: &str) -> Option<WindowInfo> {
     v.as_array()?
         .iter()
         .filter_map(parse_window)
-        .filter(|w| w.class == class)
-        .next_back()
+        .rfind(|w| w.class == class)
 }
 
 /// The focused monitor, straight from `hyprctl monitors -j`.
@@ -390,5 +484,28 @@ mod tests {
         assert_eq!(h.decode_event("movewindow>>0x1,2"), None);
         assert_eq!(h.decode_event("openwindow>>0x1"), None);
         assert_eq!(h.decode_event(""), None);
+    }
+}
+
+#[cfg(test)]
+mod live_probes {
+    use super::*;
+
+    /// The guard that matters most: a dispatcher given a nil window acts
+    /// on the FOCUSED one. An address that names no window must be an
+    /// error, never "hide whatever is focused". Runs against the live
+    /// compositor; touches nothing.
+    #[test]
+    fn an_unknown_address_is_an_error_not_the_focused_window() {
+        let h = Hyprland;
+        assert!(h.hide_window("0xdeadbeef").is_err());
+        assert!(h.reveal_window("0xdeadbeef").is_err());
+        assert!(h.toggle_float("0xdeadbeef").is_err());
+        assert!(h.hide_window("not an address").is_err());
+        assert!(h.hide_window("0x'; error('injected') --").is_err());
+        // Nothing carries the tag: the sweep finds nothing and does nothing.
+        assert_eq!(h.reveal_all_hidden(), 0);
+        // The rule the morph stands on registers cleanly.
+        assert!(set_hidden_rule().is_ok());
     }
 }

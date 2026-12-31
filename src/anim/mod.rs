@@ -18,6 +18,7 @@ pub mod effect;
 pub mod flash;
 pub mod pool;
 pub mod ghost;
+pub mod morph;
 pub mod tornado;
 pub mod bmw_textures;
 

@@ -77,7 +77,7 @@ pub const GHOST_ANIM: &str = "ghost";
 pub const TORNADO_ANIM: &str = "tornado";
 
 /// A rectangle in overlay-output coordinates (logical pixels).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -159,6 +159,17 @@ pub enum Request {
     Preview {
         effect: String,
         /// None = the effect's own default.
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    /// Morph: float/unfloat the focused window under a glide.
+    Float {
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    /// Morph: swap the focused window with its neighbour in a direction.
+    Swap {
+        direction: String,
         #[serde(default)]
         duration_ms: Option<u64>,
     },

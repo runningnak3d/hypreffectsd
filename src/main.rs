@@ -21,6 +21,13 @@ mod ghost;
 mod gpu;
 mod compositor;
 mod config;
+
+use compositor::Compositor as _;
+
+/// The composition root names the compositor adapter exactly once.
+fn adapter() -> compositor::hypr::Hyprland {
+    compositor::hypr::Hyprland
+}
 mod wayland;
 
 use std::path::PathBuf;
@@ -219,6 +226,28 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
+        Some(cmd @ ("float" | "swap")) => {
+            let mut req = json!({"cmd": cmd});
+            if cmd == "swap" {
+                let Some(dir) = args.get(2) else {
+                    eprintln!("usage: hypreffectsd swap <left|right|up|down> [ms]");
+                    return ExitCode::FAILURE;
+                };
+                req["direction"] = json!(dir);
+            }
+            let ms_at = if cmd == "swap" { 3 } else { 2 };
+            if let Some(ms) = args.get(ms_at).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
+        Some("reveal-all") => {
+            // Needs no daemon: this is the failsafe a dead daemon's
+            // unit runs.
+            let n = adapter().reveal_all_hidden();
+            println!("revealed {n} hidden window(s)");
+            ExitCode::SUCCESS
+        }
         Some("stash") => {
             let mut req = json!({"cmd": "stash"});
             if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
@@ -303,7 +332,7 @@ fn daemon() -> ExitCode {
         };
         // The composition root: the one place outside the adapter that
         // names it. Everything below talks to the Compositor trait.
-        match wayland::run_session(session_listener, Box::new(compositor::hypr::Hyprland)) {
+        match wayland::run_session(session_listener, Box::new(adapter())) {
             Ok(wayland::LoopExit::Shutdown) => break,
             Ok(reason) => {
                 log::warn!("wayland session ended ({reason:?}); reconnecting in 1 s");

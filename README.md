@@ -247,6 +247,34 @@ no keybind — SUPER+Q does not need five of them. `hypreffectsd preview
 <effect> [ms]` plays any close effect over the focused window
 **without closing it** — for judging before binding.
 
+## Morph actions: float, swap
+
+The first actions beyond close: `float` toggles the focused window's
+floating state, `swap <dir>` swaps it with a neighbour — and the
+window's capture glides from where the window was to where the
+compositor put it (`anim/morph.rs`, the `WinWin` shape: one window,
+from → to). The real window is hidden under the glide and revealed
+under its last frame.
+
+Hiding is **a tag plus a rule, by construction reversible**. The window
+is tagged `hypreffectsd-hidden` (`hl.dsp.window.tag`, the same
+`+name` / `-name` form Omarchy's own workspace modes use); a rule the
+daemon registers at runtime matches the tag and sets `opacity = 0`.
+A tag change makes the rule engine recompute the window's properties
+from its rules, so removing the tag gives the window back exactly what
+its other rules say — a terminal's `opacity 0.985 0.96` included. The
+other road, `hl.dsp.window.set_prop`, was walked first and turned
+down: its override sits above every rule, nothing can read the value it
+replaced, and nothing unsets it.
+
+Failsafes, in layers: an address that names no window is an error, never
+a dispatch onto the focused one (a nil window is what every dispatcher
+would act on); every hidden window sits on a ledger with a watchdog
+that reveals anything that outlives its action; the daemon reveals all
+on start; and the systemd unit's `ExecStopPost` runs
+`hypreffectsd reveal-all` — which needs no daemon — on every stop,
+failure and kill.
+
 ## Effect lists
 
 A bare `close` picks its effect from a list in
@@ -290,6 +318,9 @@ hypreffectsd portal                # BMW's Portal: 1250ms by default
 hypreffectsd portal 4000           # a long hold — easier to judge
 hypreffectsd fire                  # BMW's Fire: 1500ms by default
 hypreffectsd preview fire          # Fire over the focused window; nothing is closed
+hypreffectsd float [ms]            # float/unfloat the focused window under a glide
+hypreffectsd swap <dir> [ms]       # swap it with its neighbour (left/right/up/down)
+hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
                                    # PPM output — no daemon, no windows)
@@ -496,8 +527,11 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       behind the window (Aperture Panels, Morph, Wormhole; `skip.txt`)
 - [x] per-action effect lists with `random` / `cycle` / `first`
       (`config.toml`, read per request; `config init` writes one)
-- [ ] hide-morph-reveal choreography: float/unfloat and tile moves as
-      `WinWin` effects, cloth re-authored natively
+- [x] hide-morph-reveal: `float` and `swap` glide a window from rect A
+      to rect B while the real one hides under a tag — with a ledger,
+      a watchdog, a startup sweep and an ExecStopPost failsafe
+- [ ] more morph effects (`[float] effects = [...]` is read; `glide`
+      is the only one), cloth re-authored natively
 - [ ] workspace transitions (freeze → switch → capture → animate)
 - [ ] open — new windows materialize, behind a flag and a failsafe
 - [ ] lava polish — Brian's list; the melt is the real shader's since

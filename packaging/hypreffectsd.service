@@ -13,6 +13,11 @@ ExecStart=%h/Work/hypreffectsd/target/release/hypreffectsd daemon
 Environment=RUST_LOG=info
 Restart=on-failure
 RestartSec=1
+# A morph hides real windows (by a tag this daemon's rule matches). If
+# the daemon dies mid-morph, or is stopped, nothing else would remove
+# the tag — so the unit does, with the daemon's own failsafe command,
+# which needs no daemon. Runs on clean stop, failure and kill alike.
+ExecStopPost=%h/Work/hypreffectsd/target/release/hypreffectsd reveal-all
 
 [Install]
 WantedBy=graphical-session.target
