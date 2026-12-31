@@ -153,6 +153,15 @@ pub enum Request {
         #[serde(default = "default_puddle_duration_ms")]
         duration_ms: u64,
     },
+    /// Play a close effect over the focused window WITHOUT closing it:
+    /// the same capture, the same effect, and the window untouched
+    /// underneath. For judging an effect before binding it.
+    Preview {
+        effect: String,
+        /// None = the effect's own default.
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
     /// Cancel any running animation.
     Stop,
     /// Storm-close: capture the focused window, teleport it to the

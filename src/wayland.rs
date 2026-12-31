@@ -49,7 +49,7 @@ use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, GHOST_APP_ID};
 
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
-use crate::anim::effect::{self, EffectAnim, Subject};
+use crate::anim::effect;
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
 use crate::api::{self, Rect};
@@ -183,6 +183,8 @@ enum AfterCapture {
     },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
+    /// Play a close effect over the window and leave it alone.
+    Preview { effect: String, duration: Duration },
 }
 
 /// What to do when the running animation completes.
@@ -1071,6 +1073,11 @@ impl OverlayState {
                     log::warn!("stash chain failed: {e}");
                 }
             }
+            Some(AfterCapture::Preview { effect, duration }) => {
+                if let Err(e) = self.execute_preview(&pending, &effect, duration) {
+                    log::warn!("preview rejected: {e}");
+                }
+            }
             None => {
                 api::respond(&pending.notify,
                     &api::captured_response(pending.tex_id, [width, height], &pending.rect));
@@ -1229,42 +1236,7 @@ impl OverlayState {
         ];
         let buffer = self.buffer_size();
         let buffer_px = [buffer.0 as f32, buffer.1 as f32];
-        let anim: Box<dyn Animation> = match effect.as_deref() {
-            Some("lava") => Box::new(TornadoAnim::lava(
-                texture,
-                rect_px,
-                buffer_px,
-                TornadoParams::default(),
-                duration,
-            )),
-            Some("tidal") => Box::new(TornadoAnim::tidal(
-                texture,
-                rect_px,
-                buffer_px,
-                TornadoParams::default(),
-                duration,
-            )),
-            // Library effects: BMW's shaders, compiled at build time.
-            Some("portal") => Box::new(EffectAnim::portal(
-                texture,
-                Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
-                duration,
-                [effect::seed(), effect::seed()],
-            )),
-            Some("fire") => Box::new(EffectAnim::fire(
-                texture,
-                Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
-                duration,
-                effect::seed(),
-            )),
-            _ => Box::new(TornadoAnim::cloth(
-                texture,
-                rect_px,
-                buffer_px,
-                TornadoParams::default(),
-                duration,
-            )),
-        };
+        let anim = crate::anim::close_effect(texture, rect_px, buffer_px, duration, effect.as_deref());
         // 1. Cloth at rest on the overlay (begin_anim answers the
         //    client itself on failure; the window is untouched).
         match self.begin_anim(anim, pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
@@ -1305,6 +1277,49 @@ impl OverlayState {
             focus_wait: (phase == ChainPhase::AwaitFocus).then(Instant::now),
         });
         self.after_anim = Some(AnimAfter::Drop { address: address.clone(), tex_id: pending.tex_id });
+        Ok(())
+    }
+
+    /// Preview: a close effect over the window, nothing closed. The
+    /// real window stays where it is under the effect and is revealed
+    /// again when the overlay clears — so this needs no placeholder, no
+    /// chain and no compositor action at all.
+    fn execute_preview(
+        &mut self,
+        pending: &PendingCapture,
+        effect: &str,
+        duration: Duration,
+    ) -> Result<(), String> {
+        let texture = match self.textures.get(&pending.tex_id) {
+            Some(e) => e.tex.texture.clone(),
+            None => {
+                let e = "capture tex missing";
+                api::respond(&pending.notify, &api::err_response(e));
+                return Err(e.into());
+            }
+        };
+        let scale = self.scale as f32;
+        let rect_px = [
+            pending.rect.x as f32 * scale,
+            pending.rect.y as f32 * scale,
+            pending.rect.w as f32 * scale,
+            pending.rect.h as f32 * scale,
+        ];
+        let buffer = self.buffer_size();
+        let anim = crate::anim::close_effect(
+            texture,
+            rect_px,
+            [buffer.0 as f32, buffer.1 as f32],
+            duration,
+            Some(effect),
+        );
+        let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+        self.begin_anim(anim, notify)?;
+        // Scoped to the workspace the view is on, like a storm.
+        self.storm_ws = self.compositor.view_workspace().ok();
+        self.storm_ws_emptied = false;
+        // Only the capture texture needs dropping at the end.
+        self.after_anim = Some(AnimAfter::Drop { address: String::new(), tex_id: pending.tex_id });
         Ok(())
     }
 
@@ -1935,6 +1950,37 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 Err(e) => log::warn!("close rejected: {e}"),
             }
         }
+        api::Request::Preview { effect, duration_ms } => {
+            if !crate::anim::CLOSE_EFFECTS.contains(&effect.as_str()) {
+                api::respond(
+                    &stream,
+                    &api::err_response(&format!(
+                        "unknown effect {effect:?} ({})",
+                        crate::anim::CLOSE_EFFECTS.join(", ")
+                    )),
+                );
+                return;
+            }
+            let default_ms = effect::default_duration_ms(&effect).unwrap_or(api::DEFAULT_CLOSE_DURATION_MS);
+            let duration = Duration::from_millis(duration_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
+            let win = match state.compositor.focused_window() {
+                Ok(w) => w,
+                Err(e) => {
+                    api::respond(&stream, &api::err_response(&e));
+                    return;
+                }
+            };
+            if win.class == crate::ghost::GHOST_APP_ID {
+                api::respond(&stream, &api::ok_response("nothing-to-preview"));
+                return;
+            }
+            log::info!("preview: {effect} over {} ({})", win.address, win.class);
+            if let Err(e) = state.begin_capture(Some(win.rect), stream) {
+                log::warn!("preview rejected: {e}");
+            } else {
+                state.after_capture = Some(AfterCapture::Preview { effect, duration });
+            }
+        }
         api::Request::Stash { duration_ms } => {
             let duration = Duration::from_millis(duration_ms.min(api::MAX_DURATION_MS));
             if !state.compositor.capabilities().park_window {
@@ -2008,6 +2054,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "version": env!("CARGO_PKG_VERSION"),
                 "compositor": state.compositor.name(),
                 "capabilities": state.compositor.capabilities(),
+                "effects": crate::anim::CLOSE_EFFECTS,
                 "output": state.output_name,
                 "overlay": state.gpu.is_some(),
                 "buffer_size": [w, h],

@@ -159,6 +159,18 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
+        Some("preview") => {
+            let usage = "usage: hypreffectsd preview <effect> [ms]  — play a close effect over the focused window without closing it";
+            let Some(effect) = args.get(1) else {
+                eprintln!("{usage}");
+                return ExitCode::FAILURE;
+            };
+            let mut req = json!({"cmd": "preview", "effect": effect});
+            if let Some(ms) = args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                req["duration_ms"] = json!(ms);
+            }
+            ExitCode::from(api::run_client(&req) as u8)
+        }
         Some(cmd @ ("portal" | "fire")) => {
             let mut req = json!({"cmd": "close", "effect": cmd});
             if let Some(ms) = args.get(1).and_then(|s| s.parse::<u64>().ok()) {
