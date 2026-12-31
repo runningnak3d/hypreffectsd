@@ -94,6 +94,9 @@ const CHAIN_RESEND: Duration = Duration::from_millis(400);
 /// cancelled. An emulator stopping a game takes seconds.
 const CHAIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+/// How often the loop wakes while a chain is pending; the chains
+/// rate-limit their compositor queries themselves.
+const CHAIN_WAKE: Duration = Duration::from_millis(16);
 /// Morph-chain pacing: one compositor query per tick, at most this often.
 const MORPH_TICK: Duration = Duration::from_millis(30);
 /// The window's rect must hold still this many polls to count as settled.
@@ -1514,6 +1517,7 @@ impl OverlayState {
     /// The glide: the capture from rect A to rect B over the duration,
     /// revealing at its end.
     fn start_glide(&mut self, address: String, from: [f32; 4], rect_b: Rect, duration: Duration, tex_id: u64) {
+        let chain_age = self.morph.as_ref().map(|c| c.started.elapsed());
         let scale = self.scale as f32;
         let to = [
             rect_b.x as f32 * scale,
@@ -1526,7 +1530,8 @@ impl OverlayState {
             return;
         };
         let Some(notify) = self.notify.take() else {
-            self.cancel_morph("no client waiting".into());
+            log::warn!("morph: the sheet ended before the glide could start (chain ran {:#?} in)", chain_age);
+            self.cancel_morph("the sheet ended before the glide could start".into());
             return;
         };
         log::info!(
@@ -1905,6 +1910,14 @@ pub fn run_session(
             .map(|d| d.saturating_duration_since(Instant::now()));
         if animated_active {
             timeout = Some(timeout.unwrap_or(Duration::ZERO).min(Duration::from_millis(16)));
+        }
+        // A chain in flight ticks on its own cadence. The close chain
+        // rode on the cloth's 16 ms frames without being told to; the
+        // morph chain's sheet is still, and on its first live run the
+        // loop slept until something else woke it — five seconds
+        // between hide and dispatch. A pending chain is a deadline.
+        if state.morph.is_some() || state.close_chain.is_some() {
+            timeout = Some(timeout.unwrap_or(Duration::ZERO).min(CHAIN_WAKE));
         }
         events.clear();
         poller

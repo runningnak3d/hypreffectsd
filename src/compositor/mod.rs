@@ -143,7 +143,9 @@ pub trait Compositor {
     /// Toggle the window's floating state. Its geometry settles
     /// afterwards; the caller polls for that.
     fn toggle_float(&self, address: &str) -> Result<(), String>;
-    /// Swap the window with its neighbour in `direction`.
+    /// Swap the window with the nearest window in `direction` — chosen
+    /// by position, so it means the same thing for floating windows as
+    /// for tiled ones.
     fn swap_window(&self, address: &str, direction: &str) -> Result<(), String>;
 
     // -- events -----------------------------------------------------------
@@ -153,6 +155,43 @@ pub trait Compositor {
     /// One line from the stream, as an [`Event`]. `None` for anything
     /// the daemon does not care about.
     fn decode_event(&self, line: &str) -> Option<Event>;
+}
+
+/// The window nearest to `target` in `direction`, among `others`:
+/// its centre must be on that side of the target's, and mostly so — a
+/// window to the right and a little below beats one far below. For a
+/// tiled layout this is the tiling neighbour.
+pub fn neighbour<'a>(
+    target: &WindowInfo,
+    others: impl IntoIterator<Item = &'a WindowInfo>,
+    direction: &str,
+) -> Option<&'a WindowInfo> {
+    let (dx, dy) = match direction {
+        "left" => (-1.0, 0.0),
+        "right" => (1.0, 0.0),
+        "up" => (0.0, -1.0),
+        "down" => (0.0, 1.0),
+        _ => return None,
+    };
+    let centre = |r: &Rect| (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
+    let (tx, ty) = centre(&target.rect);
+    let mut best: Option<(&WindowInfo, f64)> = None;
+    for w in others {
+        if w.workspace != target.workspace || w.address == target.address {
+            continue;
+        }
+        let (wx, wy) = centre(&w.rect);
+        let along = (wx - tx) * dx + (wy - ty) * dy;
+        if along <= 0.0 {
+            continue;
+        }
+        let across = (wx - tx).abs() * dy.abs() + (wy - ty).abs() * dx.abs();
+        let score = along + 2.0 * across;
+        if best.is_none_or(|(_, s)| score < s) {
+            best = Some((w, score));
+        }
+    }
+    best.map(|(w, _)| w)
 }
 
 /// Poll until `address` is where a flow needs it: `want = None` waits
@@ -225,5 +264,56 @@ mod tests {
         assert_eq!(named.len(), 2, "main.rs names the adapter only in fn adapter()");
         assert!(named.iter().all(|l| l.contains("Hyprland")), "and only as its type");
         assert_eq!(root.matches("fn adapter()").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod neighbour_tests {
+    use super::*;
+
+    fn w(address: &str, x: i32, y: i32, wd: u32, ht: u32) -> WindowInfo {
+        WindowInfo {
+            address: address.into(),
+            workspace: "4".into(),
+            floating: true,
+            rect: Rect { x, y, w: wd, h: ht },
+            class: "kitty".into(),
+        }
+    }
+
+    /// Brian's first live `swap right`: two floating kitties side by
+    /// side, the compositor's own direction swap knew no neighbour.
+    #[test]
+    fn right_is_the_window_to_the_right_however_the_windows_float() {
+        let a = w("0xa", 154, 50, 941, 1116);
+        let b = w("0xb", 899, 48, 950, 1120);
+        assert_eq!(neighbour(&a, [&b], "right").map(|w| w.address.as_str()), Some("0xb"));
+        assert_eq!(neighbour(&b, [&a], "left").map(|w| w.address.as_str()), Some("0xa"));
+        assert!(neighbour(&a, [&b], "left").is_none());
+        assert!(neighbour(&b, [&a], "up").is_none());
+    }
+
+    /// Mostly-right beats right-and-far-below.
+    #[test]
+    fn the_nearest_in_that_direction_wins() {
+        let a = w("0xa", 0, 0, 400, 400);
+        let below = w("0xbelow", 500, 3000, 400, 400);
+        let beside = w("0xbeside", 600, 60, 400, 400);
+        let all = [&below, &beside];
+        assert_eq!(neighbour(&a, all, "right").map(|w| w.address.as_str()), Some("0xbeside"));
+        // Below is not "right" at all once it is far enough off-axis? It
+        // still is to the right — just a worse match; the nearest wins.
+        assert_eq!(neighbour(&a, [&below], "right").map(|w| w.address.as_str()), Some("0xbelow"));
+    }
+
+    /// Windows on another workspace do not count.
+    #[test]
+    fn another_workspace_is_not_a_neighbour() {
+        let mut a = w("0xa", 0, 0, 400, 400);
+        let mut b = w("0xb", 500, 0, 400, 400);
+        b.workspace = "9".into();
+        assert!(neighbour(&a, [&b], "right").is_none());
+        a.workspace = "9".into();
+        assert!(neighbour(&a, [&b], "right").is_some());
     }
 }

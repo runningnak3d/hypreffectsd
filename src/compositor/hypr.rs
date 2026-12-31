@@ -46,7 +46,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{Capabilities, Compositor, Event, OutputInfo, WindowInfo};
+use super::{neighbour, Capabilities, Compositor, Event, OutputInfo, WindowInfo};
 
 /// The tag every window the daemon hides carries while it is hidden.
 /// A rule registered at runtime matches it and sets `opacity = 0`; the
@@ -183,13 +183,26 @@ impl Compositor for Hyprland {
         ))
     }
 
+    /// The compositor's own `direction` swap only knows tiled
+    /// neighbours — two floating windows got "No window to swap with in
+    /// that direction". So the neighbour is picked here, by position,
+    /// and the dispatcher is given it explicitly.
     fn swap_window(&self, address: &str, direction: &str) -> Result<(), String> {
         if !matches!(direction, "left" | "right" | "up" | "down") {
             return Err(format!("swap direction {direction:?} is not left/right/up/down"));
         }
+        let target = window_by_address(address)?;
+        let all = all_windows()?;
+        let other = neighbour(&target, &all, direction)
+            .ok_or_else(|| format!("no window to the {direction} to swap with"))?;
         eval_checked(&format!(
-            "{}hl.dispatch(hl.dsp.window.swap({{ direction = '{direction}', window = w }}))",
-            window_guard(address)?
+            "{}local o = hl.get_window('address:{}'); \
+             if not o or o.address ~= '{}' then error('no such window {}') end; \
+             hl.dispatch(hl.dsp.window.swap({{ with = o, window = w }}))",
+            window_guard(address)?,
+            other.address,
+            other.address,
+            other.address
         ))
     }
 
@@ -269,16 +282,24 @@ fn eval_checked(lua: &str) -> Result<(), String> {
         .args(["eval", lua])
         .output()
         .map_err(|e| format!("hyprctl spawn failed: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // "info: =[C]:-1: No window to swap…" → "no window to swap…"
+    for prefix in ["info: =[C]:-1: ", "error: =[C]:-1: ", "warning: =[C]:-1: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let mut c = rest.chars();
+            text = match c.next() {
+                Some(f) => f.to_lowercase().to_string() + c.as_str(),
+                None => String::new(),
+            };
+            break;
+        }
+    }
     if out.status.success() && text != "ok" && !text.is_empty() {
         return Err(text);
     }
     if !out.status.success() {
-        return Err(format!(
-            "{}{}",
-            text,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if text.is_empty() { stderr } else { text });
     }
     Ok(())
 }
@@ -304,6 +325,14 @@ fn parse_window(v: &Value) -> Option<WindowInfo> {
         rect: Rect { x, y, w, h },
         class: v.get("class").and_then(|c| c.as_str()).unwrap_or("").to_string(),
     })
+}
+
+/// Every mapped window.
+fn all_windows() -> Result<Vec<WindowInfo>, String> {
+    let out = hyprctl(&["clients", "-j"])?;
+    let v: Value = serde_json::from_slice(&out)
+        .map_err(|e| format!("hyprctl clients unparsable: {e}"))?;
+    Ok(v.as_array().map(|l| l.iter().filter_map(parse_window).collect()).unwrap_or_default())
 }
 
 /// The focused mapped window.

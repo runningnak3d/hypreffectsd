@@ -229,13 +229,13 @@ fn main() -> ExitCode {
         Some(cmd @ ("float" | "swap")) => {
             let mut req = json!({"cmd": cmd});
             if cmd == "swap" {
-                let Some(dir) = args.get(2) else {
+                let Some(dir) = args.get(1) else {
                     eprintln!("usage: hypreffectsd swap <left|right|up|down> [ms]");
                     return ExitCode::FAILURE;
                 };
                 req["direction"] = json!(dir);
             }
-            let ms_at = if cmd == "swap" { 3 } else { 2 };
+            let ms_at = if cmd == "swap" { 2 } else { 1 };
             if let Some(ms) = args.get(ms_at).and_then(|s| s.parse::<u64>().ok()) {
                 req["duration_ms"] = json!(ms);
             }
