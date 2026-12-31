@@ -20,9 +20,21 @@
 //!
 //! Note: `hl.dsp` exposes only a curated set (no plain dispatch names);
 //! `hyprctl eval` prints `ok` on success and swallows return values.
-//! Other address-targeted bridge calls (`window.set_prop`,
-//! `window.fullscreen_state`, `exec_cmd`) are INERT on this build —
-//! `ok` with no effect. Do not build on them.
+//!
+//! Per-window properties (verified 2026-12-31 against 0.57.2's
+//! `ConfigActions.cpp` and by probe): `hyprctl setprop` is listed in the
+//! CLI's help but the compositor's socket answers "unknown request" —
+//! the request is gone. The live path is the dispatcher:
+//! `hl.dispatch(hl.dsp.window.set_prop({ prop = 'opacity', value = '0',
+//! window = hl.get_window('0x…') }))` — `window` omitted means the
+//! focused window; `window` as a *string* is silently ignored (that was
+//! the "inert" recorded here before), and the prop is `opacity`, not
+//! `alpha`. Props: opacity, opacity_inactive, opacity_fullscreen,
+//! opacity_override, no_anim, no_blur, no_dim, no_focus, no_shadow,
+//! no_wobble, border_size, rounding, … (`Config::Actions::setProp`).
+//! Values are parsed with std::stof / parsePropTrivial, where `unset`
+//! restores the rule value. Still unverified: that `opacity = 0` hides
+//! a window in practice and what it does to input and focus.
 //!
 //! Everything above the seam ([`Compositor`]) is this file's business
 //! and nobody else's. Socket2 lines are decoded here into
