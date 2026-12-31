@@ -141,14 +141,14 @@ impl Compositor for Hyprland {
     }
 
     fn hide_window(&self, address: &str) -> Result<(), String> {
-        eval(&format!(
+        eval_checked(&format!(
             "{}hl.dispatch(hl.dsp.window.tag({{ tag = '+{HIDDEN_TAG}', window = w }}))",
             window_guard(address)?
         ))
     }
 
     fn reveal_window(&self, address: &str) -> Result<(), String> {
-        eval(&format!(
+        eval_checked(&format!(
             "{}hl.dispatch(hl.dsp.window.tag({{ tag = '-{HIDDEN_TAG}', window = w }}))",
             window_guard(address)?
         ))
@@ -169,7 +169,7 @@ impl Compositor for Hyprland {
                     .count()
             }))
             .unwrap_or(0);
-        let _ = eval(&format!(
+        let _ = eval_checked(&format!(
             "for _, w in ipairs(hl.get_windows({{ tag = '{HIDDEN_TAG}' }})) do \
                  hl.dispatch(hl.dsp.window.tag({{ tag = '-{HIDDEN_TAG}', window = w }})) end"
         ));
@@ -177,7 +177,7 @@ impl Compositor for Hyprland {
     }
 
     fn toggle_float(&self, address: &str) -> Result<(), String> {
-        eval(&format!(
+        eval_checked(&format!(
             "{}hl.dispatch(hl.dsp.window.float({{ action = 'toggle', window = w }}))",
             window_guard(address)?
         ))
@@ -187,7 +187,7 @@ impl Compositor for Hyprland {
         if !matches!(direction, "left" | "right" | "up" | "down") {
             return Err(format!("swap direction {direction:?} is not left/right/up/down"));
         }
-        eval(&format!(
+        eval_checked(&format!(
             "{}hl.dispatch(hl.dsp.window.swap({{ direction = '{direction}', window = w }}))",
             window_guard(address)?
         ))
@@ -247,14 +247,40 @@ fn window_guard(address: &str) -> Result<String, String> {
     if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("{address:?} is not a window address"));
     }
+    // `hl.get_window` takes a selector string, `address:0x…` — the
+    // form Omarchy's own config uses (`window = "address:" ..
+    // window.address`). A bare `0x…` returns nil for every window, and
+    // the first live run of the morph chain found that out the safe way:
+    // the guard said "no such window" and nothing was hidden.
     Ok(format!(
-        "local w = hl.get_window('{address}'); \
+        "local w = hl.get_window('address:{address}'); \
          if not w or w.address ~= '{address}' then error('no such window {address}') end; "
     ))
 }
 
 fn eval(lua: &str) -> Result<(), String> {
     hyprctl(&["eval", lua]).map(|_| ())
+}
+
+/// `hyprctl eval` prints Lua errors on *stdout* and exits non-zero;
+/// the generic helper only surfaces stderr, which is empty.
+fn eval_checked(lua: &str) -> Result<(), String> {
+    let out = Command::new("hyprctl")
+        .args(["eval", lua])
+        .output()
+        .map_err(|e| format!("hyprctl spawn failed: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && text != "ok" && !text.is_empty() {
+        return Err(text);
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "{}{}",
+            text,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_window(v: &Value) -> Option<WindowInfo> {
@@ -399,7 +425,7 @@ fn focus_direction(dir: &str) -> Result<(), String> {
 /// over a transparency rule while the tag is there — and when the tag
 /// goes, the engine recomputes the window from its rules alone.
 fn set_hidden_rule() -> Result<(), String> {
-    eval(&format!(
+    eval_checked(&format!(
         "hl.window_rule({{ name = 'hypreffectsd-hidden', match = {{ tag = '{HIDDEN_TAG}' }}, \
          opacity = '0', enabled = true }})"
     ))
@@ -507,5 +533,22 @@ mod live_probes {
         assert_eq!(h.reveal_all_hidden(), 0);
         // The rule the morph stands on registers cleanly.
         assert!(set_hidden_rule().is_ok());
+    }
+
+    /// `hl.get_window` takes `address:0x…`, not `0x…`. Against the live
+    /// compositor: the guard's lookup must resolve a window that exists
+    /// (the focused one) and still refuse one that does not.
+    #[test]
+    fn the_guard_resolves_a_real_address() {
+        let Ok(active) = focused_window() else { return };
+        let h = Hyprland;
+        // A real address through the guard's lookup: no "no such window".
+        let lookup = eval_checked(&format!(
+            "local w = hl.get_window('address:{}'); if not w or w.address ~= '{}' then error('no such window') end",
+            active.address, active.address
+        ));
+        assert!(lookup.is_ok(), "the guard's lookup does not resolve the focused window: {lookup:?}");
+        assert!(h.hide_window("0xdeadbeef").is_err());
+        let _ = h;
     }
 }
