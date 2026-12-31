@@ -15,9 +15,11 @@
 //! PPM output: trivially written here, convert with ImageMagick.
 
 use std::path::Path;
+use std::time::Duration;
 
 use wgpu::util::DeviceExt;
 
+use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::gpu::{
     build_storm_mesh, LAVA_SHADER, PORTAL_SHADER, STORM_VBL, StormUniforms, TIDAL_SHADER,
     TORNADO_SHADER,
@@ -151,7 +153,12 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            // Bgra8Unorm, as the live upload: the procedural pixels below
+            // are written B-first (the wl_shm Argb8888/Xrgb8888 byte
+            // order), so this keeps window content true to what they
+            // describe. (The target below is Bgra8Unorm for the PPM
+            // writer's sake — that one is what kept shader colours true.)
+            format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             texture_binding_view_dimension: None,
             view_formats: &[],
@@ -162,14 +169,22 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     let capture_view = capture.create_view(&wgpu::TextureViewDescriptor::default());
 
     // ---- uniforms + cloth + bind group --------------------------------
-    let uniforms = StormUniforms {
-        rect: [12.0, 42.0, 1896.0, 1116.0],
-        out_time: [W as f32, H as f32, t, progress],
-        geom: [0.0; 4],
-        params: [0.8, 1.0, 0.5, 1.0],
-        params2: [1.0, 1.0, 0.0, 0.0],
-        extra: if style == "portal" { [duration, 0.0, 0.0, 0.0] } else { [0.0; 4] },
+    // The same construction and the same uniform computation the live
+    // overlay uses for this style (TornadoAnim::uniforms), so a frame
+    // here carries the live geometry and dials — geom included. The rig
+    // used to pass geom = 0 and placeholder dials, which put the lava
+    // pool at the origin and made every lava frame meaningless.
+    let rect_px = [12.0, 42.0, 1896.0, 1116.0];
+    let buffer_px = [W as f32, H as f32];
+    let dur = Duration::from_secs_f32(duration.max(0.001));
+    let new = || TornadoParams::default();
+    let anim = match style {
+        "lava" | "lava-only" => TornadoAnim::lava(capture.clone(), rect_px, buffer_px, new(), dur),
+        "tidal" => TornadoAnim::tidal(capture.clone(), rect_px, buffer_px, new(), dur),
+        "portal" => TornadoAnim::portal(capture.clone(), rect_px, buffer_px, new(), dur),
+        _ => TornadoAnim::genie(capture.clone(), rect_px, buffer_px, new(), dur),
     };
+    let uniforms: StormUniforms = anim.uniforms(t, progress);
     let uniforms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&uniforms),
@@ -241,7 +256,10 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
             entry_point: Some("fs"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                // Bgra8Unorm, the live overlay's surface format — and the
+                // byte order the PPM writer below assumes when it emits
+                // R,G,B. See the note on the capture texture.
+                format: wgpu::TextureFormat::Bgra8Unorm,
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -260,7 +278,12 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        // Bgra8Unorm: the live overlay's surface format, and the byte
+        // order the PPM writer assumes. With Rgba8Unorm here the writer
+        // swapped R and B in every frame the shader coloured itself —
+        // orange lava flames read blue. (Window content was correct only
+        // by a second, opposite swap in the capture texture.)
+        format: wgpu::TextureFormat::Bgra8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,

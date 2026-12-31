@@ -207,7 +207,11 @@ impl TornadoAnim {
     /// Storm geometry. Window-local by default; `centered` puts the
     /// storm on the screen center (close style) so the window gets
     /// sucked INTO the tornado.
-    fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
+    ///
+    /// Shared with the headless renderer, so its frames carry the same
+    /// geometry and dials the live overlay would — including `geom`,
+    /// which every sheet style positions its pool or wave with.
+    pub(crate) fn uniforms(&self, time_s: f32, progress: f32) -> StormUniforms {
         let (w, h) = (self.buffer[0], self.buffer[1]);
         let (axis_x, mouth_y, drain_y, r_mouth) = if self.style == crate::gpu::StormStyle::Lava {
             // Lava pool geometry: a SHALLOW puddle at the bottom of
