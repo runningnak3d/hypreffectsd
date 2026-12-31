@@ -69,6 +69,9 @@ pub enum Event {
     /// The compositor reloaded its configuration; anything registered
     /// only at runtime (the placeholder's chrome rule) is gone.
     ConfigReloaded,
+    /// A window changed between tiled and floating — on Hyprland, the
+    /// first thing that happens when a tiled window is grabbed.
+    FloatingChanged { address: String },
 }
 
 /// What a compositor can do for the effects. An action names the flags
@@ -104,6 +107,9 @@ pub trait Compositor {
     // -- queries ----------------------------------------------------------
     fn focused_window(&self) -> Result<WindowInfo, String>;
     fn window_by_address(&self, address: &str) -> Result<WindowInfo, String>;
+    /// The focused window, for callers that ask every frame (a drag
+    /// following the hand). Cheap by construction: no process spawned.
+    fn poll_focused_window(&self) -> Result<Option<WindowInfo>, String>;
     /// Where the window is mapped right now (`None` = not mapped).
     fn window_workspace(&self, address: &str) -> Option<String>;
     fn view_workspace(&self) -> Result<String, String>;

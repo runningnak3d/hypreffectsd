@@ -223,11 +223,13 @@ systemctl --user enable --now hypreffectsd
 ```
 
 Licensed **GPL-3.0-or-later** — see [LICENSE](LICENSE). The genie math
-descends from [hyprimate](https://github.com/hyprland-community/hyprimate);
+descends from [hyprimate](https://github.com/JustinBacher/hyprimate);
 the dissolve/wave techniques draw on
 [Burn-My-Windows](https://github.com/Schneegans/Burn-My-Windows)
-(both GPL-3.0-or-later), which keeps the whole effect pipeline
-license-compatible for porting their shader math.
+(GPL-3.0-or-later), which keeps the whole effect pipeline
+license-compatible for porting their shader math. The drag cloth is a
+port of hyprimate's cloth solver, which is **Apache-2.0**; its license
+and the provenance are in `resources/hyprimate/`.
 
 Bind keys in your Hyprland config (Omarchy Lua style):
 
@@ -264,6 +266,48 @@ target draws on top where the two cross. Two effects, picked the way a close's l
 edge, a wave running front to back through it, each point lifting
 toward the viewer mid-flight). `[float]` and `[swap]` tables in
 `config.toml`; with none, a random pick that never repeats.
+
+## Drag: the cloth
+
+SUPER+left button is Hyprland's own drag, untouched. The daemon
+*watches*: a focused floating window that moves with the pointer on it
+is being dragged — it is captured where it is, hidden under its sheet,
+and the sheet is told where the window is every frame until the window
+holds still for half a second, returns to flat, and the real window
+comes back under its last frame. No keybind, no config change: the
+compositor owns the grab and the release; the daemon only follows. A
+tiled window floats when grabbed, and that is an event
+(`changefloatingmode`), so the watch picks it up too.
+
+The cloth is **hyprimate's**, ported (`anim/dragcloth`,
+`resources/hyprimate/README.md` for what came from where): a 57×57
+sheet on a rod — the window's top edge follows exactly, the body is
+left `strength` of every move behind and pulled after it by springs,
+pushed into pleats by its own speed, sagging under gravity, roped to
+the rod so it cannot stretch past its reach. Solved at 120 Hz in eight
+XPBD substeps on the CPU, eight-wide on AVX2 — about 3.5 ms of a 60 Hz
+frame while a window is being dragged, nothing otherwise (the watch
+costs one 40 µs IPC round trip per beat: 16 ms while a floating window
+is focused, 50 ms otherwise).
+
+```toml
+[drag]              # what a drag runs — cloth is the only one
+effects = ["cloth"]
+
+[cloth]             # hyprimate's material, at its defaults
+strength = 0.65     # how much of every move the body is left behind
+flutter = 0.5       # billowing with speed
+shading = 0.7       # shadow in the folds (0 draws it unlit)
+variation = 0.5     # the pleats' phase wanders between drags
+shine = 0.0         # highlighting of folds turned to the light
+gravity = 1.0       # sag
+settle_ms = 500     # quiet this long and the sheet returns to flat
+```
+
+`hypreffectsd preview drag-cloth [ms]` plays the sheet over the
+focused window on a scripted path — out, around, and back to rest —
+without hiding or moving anything: the way to judge and tune the folds
+without a drag.
 
 Hiding is **a tag plus a rule, by construction reversible**. The window
 is tagged `hypreffectsd-hidden` (`hl.dsp.window.tag`, the same
@@ -331,6 +375,7 @@ hypreffectsd float [ms]            # float/unfloat the focused window under a gl
 hypreffectsd swap <dir> [ms]       # swap it with its neighbour (left/right/up/down)
 hypreffectsd preview morph-glide  # the morph effects over the focused window; nothing is moved
 hypreffectsd preview morph-cloth  # (rect B is a stand-in: a third in from the edge)
+hypreffectsd preview drag-cloth   # the drag cloth on a scripted path; nothing is dragged
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
@@ -551,6 +596,8 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       a watchdog, a startup sweep and an ExecStopPost failsafe
 - [x] a swap glides both windows — the neighbour is captured and
       hidden with the target, and travels to its place at the same time
+- [x] drag — the window is hyprimate's cloth while it is dragged; the
+      compositor's own drag, watched, no keybind
 - [x] two morph effects — `glide` and `cloth` — picked per action
       from `[float]` / `[swap]` lists (`hypreffectsd debugrender
       morph-cloth <p> …` for the cloth's look-dev)

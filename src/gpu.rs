@@ -29,6 +29,13 @@ pub(crate) const TORNADO_SHADER: &str = include_str!("../shaders/tornado.wgsl");
 pub const LAVA_SHADER: &str = include_str!("../shaders/lava.wgsl");
 pub const TIDAL_SHADER: &str = include_str!("../shaders/tidal.wgsl");
 pub const MORPH_SHADER: &str = include_str!("../shaders/morph.wgsl");
+const DRAGCLOTH_SHADER: &str = include_str!("../shaders/dragcloth.wgsl");
+
+/// The drag cloth's sheet: `anim::dragcloth::VERTICES` points, each
+/// with a normal, each twice (front and back).
+pub const DRAGCLOTH_VERTEX_FLOATS: usize = 5;
+pub const DRAGCLOTH_VERTICES: usize = 2 * crate::anim::dragcloth::VERTICES;
+pub const DRAGCLOTH_INDICES: usize = 3 * crate::anim::dragcloth::TRIANGLES;
 
 /// Draw slots per frame (uniform ring + dynamic offsets).
 pub(crate) const MAX_DRAWS: usize = 8;
@@ -90,6 +97,25 @@ pub enum DrawOp<'a> {
         uniforms: &'a EffectUniforms,
         effect: EffectId,
     },
+    /// The drag cloth (`anim::dragcloth`): the capture on a solved
+    /// sheet. `vertices` is x, y, nx, ny, nz per vertex; `indices` are
+    /// triangles back to front into it.
+    Cloth {
+        texture: &'a wgpu::Texture,
+        uniforms: ClothUniforms,
+        vertices: &'a [f32],
+        indices: &'a [u16],
+    },
+}
+
+/// Where the drag cloth's window is, and how it is lit.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct ClothUniforms {
+    /// The window: x, y, w, h in buffer pixels.
+    pub window: [f32; 4],
+    /// Overlay w, h; shadow strength (shading); highlight (shine).
+    pub buffer: [f32; 4],
 }
 
 /// Which library effect a `DrawOp::Effect` draws — an index into
@@ -190,6 +216,15 @@ pub struct Gpu {
     /// The images library effects sample besides the window (their font
     /// atlas, brush…), decoded on first use.
     effect_images: std::collections::HashMap<EffectId, wgpu::Texture>,
+    /// The drag cloth's pipeline and its two buffers, written every
+    /// frame, built on first use.
+    cloth: Option<ClothAssets>,
+}
+
+struct ClothAssets {
+    pipe: wgpu::RenderPipeline,
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
 }
 
 /// A captured window texture, ready for animation modules to reference.
@@ -476,7 +511,70 @@ pub unsafe fn create_gpu(
         tornado: None,
         effect_pipes: std::collections::HashMap::new(),
         effect_images: std::collections::HashMap::new(),
+        cloth: None,
     })
+}
+
+impl Gpu {
+    /// Build (once) the drag cloth's pipeline and buffers.
+    fn cloth_assets(&mut self) -> &ClothAssets {
+        if self.cloth.is_none() {
+            let vertex = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hypreffectsd-cloth-verts"),
+                size: (DRAGCLOTH_VERTICES * DRAGCLOTH_VERTEX_FLOATS * 4) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let index = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hypreffectsd-cloth-idx"),
+                size: (DRAGCLOTH_INDICES * 2) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("hypreffectsd-dragcloth-shader"),
+                source: wgpu::ShaderSource::Wgsl(DRAGCLOTH_SHADER.into()),
+            });
+            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("hypreffectsd-dragcloth-layout"),
+                bind_group_layouts: &[Some(&self.ghost_layout)],
+                immediate_size: 0,
+            });
+            let stride = (DRAGCLOTH_VERTEX_FLOATS * 4) as u64;
+            let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("hypreffectsd-dragcloth-pipe"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: stride,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3],
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                // Two-sided: the sheet's triangles flip when it folds.
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.cloth = Some(ClothAssets { pipe, vertex, index });
+        }
+        self.cloth.as_ref().expect("cloth assets built")
+    }
 }
 
 /// Per-vertex data for the storm: parametric, computed into world space
@@ -1201,7 +1299,7 @@ impl Gpu {
             .iter()
             .find_map(|op| match op {
                 DrawOp::Clear(c) => Some(premultiply(*c)),
-                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } => None,
+                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } | DrawOp::Cloth { .. } => None,
             })            .map(|c| wgpu::Color {
                 r: c[0] as f64,
                 g: c[1] as f64,
@@ -1282,6 +1380,61 @@ impl Gpu {
                         pass.set_pipeline(&self.ghost_pipeline);
                         pass.set_bind_group(0, &bind_group, &[(slot * UNIFORM_SLOT) as u32]);
                         pass.draw(0..3, 0..1);
+                        slot += 1;
+                    }
+                    DrawOp::Cloth { texture, uniforms, vertices, indices } => {
+                        if slot >= MAX_DRAWS {
+                            log::warn!("more than {MAX_DRAWS} draws in a frame; dropping the cloth");
+                            continue;
+                        }
+                        if vertices.len() != DRAGCLOTH_VERTICES * DRAGCLOTH_VERTEX_FLOATS {
+                            log::warn!(
+                                "cloth vertex buffer has {} floats, expected {}",
+                                vertices.len(),
+                                DRAGCLOTH_VERTICES * DRAGCLOTH_VERTEX_FLOATS
+                            );
+                            continue;
+                        }
+                        let (pipe, vertex, index) = {
+                            let assets = self.cloth_assets();
+                            (assets.pipe.clone(), assets.vertex.clone(), assets.index.clone())
+                        };
+                        self.queue.write_buffer(
+                            &self.uniforms,
+                            (slot * UNIFORM_SLOT) as u64,
+                            bytemuck::bytes_of(uniforms),
+                        );
+                        self.queue.write_buffer(&vertex, 0, bytemuck::cast_slice(vertices));
+                        self.queue.write_buffer(&index, 0, bytemuck::cast_slice(indices));
+                        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hypreffectsd-cloth-bind"),
+                            layout: &self.ghost_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &self.uniforms,
+                                        offset: 0,
+                                        size: wgpu::BufferSize::new(UNIFORM_SLOT as u64),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                            ],
+                        });
+                        pass.set_pipeline(&pipe);
+                        pass.set_bind_group(0, &bind_group, &[(slot * UNIFORM_SLOT) as u32]);
+                        pass.set_vertex_buffer(0, vertex.slice(..));
+                        pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint16);
+                        pass.draw_indexed(0..(indices.len() as u32), 0, 0..1);
                         slot += 1;
                     }
                     DrawOp::Tornado { texture, uniforms, style, cloth } => {

@@ -50,6 +50,8 @@ use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, GHOST_APP_ID};
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
 use crate::anim::effect;
+use crate::anim::drag::{DragAnim, Shared as SharedCloth};
+use crate::anim::dragcloth::{DragCloth, MovementParams, WinBox};
 use crate::anim::morph::{draw_order, MorphAnim, Part, SheetAnim};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
@@ -75,6 +77,54 @@ const MIN_PRESENT: Duration = Duration::from_millis(12);
 
 /// `HYPREFFECTSD_FRAME_TRACE=1`: one journal line per present.
 static FRAME_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// How often the drag watch asks the compositor where the focused
+/// window is — the latency with which a drag is noticed.
+const DRAG_POLL: Duration = Duration::from_millis(16);
+/// …and for a tiled window: grabbing one floats it, which is an event
+/// (`changefloatingmode`), so the slow poll only has to keep watch.
+const DRAG_POLL_TILED: Duration = Duration::from_millis(50);
+/// The window has to move under the pointer this many polls running to
+/// count as a drag: one jump is a keyboard move or an animation, not a
+/// hand.
+const DRAG_MOVING_POLLS: u8 = 2;
+
+/// The focused window's last place, to notice a drag.
+struct DragWatch {
+    address: String,
+    rect: Rect,
+    floating: bool,
+    /// Consecutive polls in which the window moved, pointer on it.
+    moving: u8,
+    poll: Duration,
+    last: Instant,
+}
+
+/// The drag chain. No key of its own: SUPER+left button is the
+/// compositor's own drag, and the daemon watches for it — a focused
+/// window that moves with the pointer on it — then captures the
+/// window, hides it under the sheet, and tells the sheet where the
+/// window is each frame until it holds still.
+enum Drag {
+    /// Watching the focused window. `None`: nothing watched yet, or
+    /// stood down while something else runs.
+    Watch(Option<DragWatch>),
+    /// Capturing the dragged window; the cloth follows when it lands.
+    Capturing,
+    /// The cloth follows the hidden window. `held` keeps the animation's
+    /// answer socket open — nobody reads it.
+    Following { address: String, tex_id: u64, cloth: SharedCloth, _held: UnixStream },
+}
+
+impl Drag {
+    fn name(&self) -> &'static str {
+        match self {
+            Drag::Watch(_) => "watch",
+            Drag::Capturing => "capturing",
+            Drag::Following { .. } => "following",
+        }
+    }
+}
 
 /// The idle color: fully transparent, zero GPU work.
 const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
@@ -207,6 +257,8 @@ enum AfterCapture {
     },
     /// Silo the window, storm it, keep it hidden (storm-minimize).
     Stash { address: String, workspace: String, duration: Duration },
+    /// The drag cloth takes the window's place (see `begin_drag`).
+    Drag { address: String, rect: Rect },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
     /// A morph action: hide the windows, let the compositor move them,
@@ -317,6 +369,8 @@ pub(crate) struct OverlayState {
     morph_last: [Option<usize>; 2],
     /// The running morph chain, if any (see `tick_morph_chain`).
     morph: Option<MorphChain>,
+    /// The drag watch / chain (see `Drag`).
+    drag: Drag,
     /// When the overlay last presented a frame; the loop never
     /// presents twice inside one frame interval (see `MIN_PRESENT`).
     last_present: Option<Instant>,
@@ -453,6 +507,7 @@ impl OverlayState {
             close_last: None,
             morph_last: [None; 2],
             morph: None,
+            drag: Drag::Watch(None),
             hidden: Vec::new(),
             last_present: None,
             registry_state: RegistryState::new(globals),
@@ -1241,6 +1296,13 @@ impl OverlayState {
                     log::warn!("morph rejected: {e}");
                 }
             }
+            Some(AfterCapture::Drag { address, rect }) => {
+                if let Err(e) = self.begin_drag(&pending, &address, rect) {
+                    log::info!("drag: {e}");
+                    self.textures.remove(&pending.tex_id);
+                    self.drag = Drag::Watch(None);
+                }
+            }
             None => {
                 api::respond(&pending.notify,
                     &api::captured_response(pending.tex_id, [width, height], &pending.rect));
@@ -1720,10 +1782,16 @@ impl OverlayState {
     /// The failsafe's failsafe: a window hidden longer than any action
     /// takes gets revealed, whatever the chain thinks it is doing.
     fn hidden_watchdog(&mut self) {
+        let dragged: Option<String> = match &self.drag {
+            Drag::Following { address, .. } => Some(address.clone()),
+            _ => None,
+        };
         let overdue: Vec<String> = self
             .hidden
             .iter()
-            .filter(|(_, since)| since.elapsed() > HIDE_GRACE + MORPH_SETTLE_MAX + Duration::from_secs(1))
+            .filter(|(a, since)| {
+                Some(a) != dragged.as_ref() && since.elapsed() > HIDE_GRACE + MORPH_SETTLE_MAX + Duration::from_secs(1)
+            })
             .map(|(a, _)| a.clone())
             .collect();
         for a in overdue {
@@ -1737,6 +1805,236 @@ impl OverlayState {
                 }
             }
             self.reveal_hidden(&a);
+        }
+    }
+
+    /// The drag watch: a focused window that moves with the pointer on
+    /// it is being dragged — capture it where it is now.
+    fn tick_drag_watch(&mut self) {
+        if !matches!(self.drag, Drag::Watch(_)) {
+            return;
+        }
+        // Stood down while anything else runs: a capture, a chain, an
+        // animation (our own included).
+        if self.anim.is_some() || self.pending.is_some() || self.morph.is_some() || self.close_chain.is_some() {
+            self.drag = Drag::Watch(None);
+            return;
+        }
+        let due = match &self.drag {
+            Drag::Watch(Some(w)) => w.last.elapsed() >= w.poll,
+            _ => true,
+        };
+        if !due {
+            return;
+        }
+        let win = match self.compositor.poll_focused_window() {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                self.drag = Drag::Watch(None);
+                return;
+            }
+            Err(e) => {
+                log::debug!("drag watch: {e}");
+                self.drag = Drag::Watch(None);
+                return;
+            }
+        };
+        let now = Instant::now();
+        if win.class == crate::ghost::GHOST_APP_ID || self.hidden.iter().any(|(a, _)| *a == win.address) {
+            self.drag = Drag::Watch(None);
+            return;
+        }
+        let poll = if win.floating { DRAG_POLL } else { DRAG_POLL_TILED };
+        // Checked at the top: this is a `Watch`.
+        let mut watch = None;
+        if let Drag::Watch(seen) = std::mem::replace(&mut self.drag, Drag::Watch(None)) {
+            watch = seen.filter(|w| w.address == win.address);
+        }
+        let Some(mut w) = watch else {
+            self.drag = Drag::Watch(Some(DragWatch {
+                address: win.address,
+                rect: win.rect,
+                floating: win.floating,
+                moving: 0,
+                poll,
+                last: now,
+            }));
+            return;
+        };
+        w.last = now;
+        w.floating = win.floating;
+        w.poll = poll;
+        // Position only: a resize is not a drag.
+        let moved = w.rect.x != win.rect.x || w.rect.y != win.rect.y;
+        w.rect = win.rect;
+        // Only a floating window moves under a hand — a tiled one
+        // floats first, and that is an event of its own.
+        if !moved || !win.floating {
+            w.moving = 0;
+            self.drag = Drag::Watch(Some(w));
+            return;
+        }
+        // The pointer has to be on the window: a drag is a hand on it.
+        let on = self.compositor.pointer().is_some_and(|[px, py]| {
+            px >= win.rect.x as f32 && px < (win.rect.x + win.rect.w as i32) as f32 && py >= win.rect.y as f32 && py < (win.rect.y + win.rect.h as i32) as f32
+        });
+        w.moving = if on { w.moving.saturating_add(1) } else { 0 };
+        if w.moving < DRAG_MOVING_POLLS {
+            self.drag = Drag::Watch(Some(w));
+            return;
+        }
+        // One overlay: a window dragged off this output is not ours.
+        if let Some(bounds) = self.output_rect && win.rect.intersect(&bounds).is_none() {
+            self.drag = Drag::Watch(Some(w));
+            return;
+        }
+        let (address, rect) = (win.address.clone(), win.rect);
+        log::info!("drag: {} moving under the pointer; capturing", win.class);
+        match UnixStream::pair() {
+            Ok((notify, _)) => {
+                let started = self.begin_capture(Some(rect), notify).is_ok() && self.pending.is_some();
+                if started {
+                    self.after_capture = Some(AfterCapture::Drag { address, rect });
+                    self.drag = Drag::Capturing;
+                } else {
+                    self.drag = Drag::Watch(None);
+                }
+            }
+            Err(e) => log::warn!("drag: no answer socket: {e}"),
+        }
+    }
+
+    /// The capture landed. The sheet takes the window's place, the
+    /// window hides, and from here the chain feeds the sheet the
+    /// window's place each frame. `held` keeps the animation's answer
+    /// socket open — nobody reads it.
+    fn begin_drag(&mut self, pending: &PendingCapture, address: &str, trigger: Rect) -> Result<(), String> {
+        let texture = self
+            .textures
+            .get(&pending.tex_id)
+            .map(|e| e.tex.texture.clone())
+            .ok_or("capture tex missing")?;
+        let win = self
+            .compositor
+            .poll_focused_window()
+            .ok()
+            .flatten()
+            .filter(|w| w.address == address)
+            .or_else(|| self.compositor.window_by_address(address).ok())
+            .ok_or("the window is gone")?;
+        // It stopped moving while the capture ran: a click, not a drag.
+        if win.rect.x == trigger.x && win.rect.y == trigger.y {
+            return Err("the window stopped; nothing to follow".into());
+        }
+        if self.anim.is_some() || self.morph.is_some() || self.close_chain.is_some() {
+            return Err("something else is running".into());
+        }
+        let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+            log::warn!("config: {e}; using the defaults");
+            crate::config::Config::default()
+        });
+        let list = crate::config::Config::effective_list(&cfg.drag, crate::anim::drag::DRAG_EFFECTS);
+        if !list.iter().any(|e| e == "cloth") {
+            return Err("the [drag] list has no cloth".into());
+        }
+        let c = cfg.cloth;
+        let params = MovementParams {
+            strength: c.strength,
+            flutter: c.flutter,
+            shading: c.shading,
+            variation: c.variation,
+            shine: c.shine,
+            gravity: c.gravity,
+        };
+        let box_ = WinBox { x: win.rect.x as f64, y: win.rect.y as f64, w: win.rect.w as f64, h: win.rect.h as f64 };
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() as u64) ^ d.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .unwrap_or(0);
+        let mut cloth = DragCloth::begin(params, seed, box_);
+        cloth.set_settle(Duration::from_millis(c.settle_ms));
+        let cloth: SharedCloth = std::rc::Rc::new(std::cell::RefCell::new(cloth));
+        let (bw, bh) = self.buffer_size();
+        let anim = Box::new(DragAnim::new(
+            texture,
+            cloth.clone(),
+            c.shading,
+            c.shine,
+            self.scale as f32,
+            [bw as f32, bh as f32],
+        ));
+        let (notify, held) = UnixStream::pair().map_err(|e| format!("answer socket: {e}"))?;
+        self.begin_anim(anim, notify)?;
+        self.storm_ws = Some(win.workspace.clone());
+        self.storm_ws_emptied = false;
+        // Hide the real window; the sheet stands in for it.
+        match self.compositor.hide_window(address) {
+            Ok(()) => self.hidden.push((address.to_string(), Instant::now())),
+            Err(e) => {
+                let _ = self.stop_anim();
+                return Err(format!("could not hide {address}: {e}"));
+            }
+        }
+        log::info!(
+            "drag: cloth on {address} ({}) at {:?}, settle {} ms",
+            win.class, win.rect, c.settle_ms
+        );
+        self.drag = Drag::Following { address: address.to_string(), tex_id: pending.tex_id, cloth, _held: held };
+        Ok(())
+    }
+
+    /// Following: the sheet is told where the window is; when the
+    /// window goes away, changes size, or the sheet is flat, the drag
+    /// ends and the window comes back.
+    fn tick_drag_follow(&mut self) {
+        let (address, cloth) = match &self.drag {
+            Drag::Following { address, cloth, .. } => (address.clone(), cloth.clone()),
+            _ => return,
+        };
+        // The chain owns the window while this runs: the ledger's clock
+        // restarts every tick, so the watchdog times from the end.
+        if let Some(entry) = self.hidden.iter_mut().find(|(a, _)| *a == address) {
+            entry.1 = Instant::now();
+        }
+        if self.anim.is_none() {
+            self.end_drag("the sheet ended");
+            return;
+        }
+        let win = match self.compositor.poll_focused_window() {
+            Ok(Some(w)) if w.address == address => w,
+            Ok(_) | Err(_) => match self.compositor.window_by_address(&address) {
+                Ok(w) => w,
+                Err(_) => {
+                    self.end_drag("the window is gone");
+                    return;
+                }
+            },
+        };
+        if let Some(bounds) = self.output_rect && win.rect.intersect(&bounds).is_none() {
+            self.end_drag("the window left this output");
+            return;
+        }
+        let mut cloth = cloth.borrow_mut();
+        let was = cloth.window();
+        if (win.rect.w as f64 - was.w).abs() > 0.5 || (win.rect.h as f64 - was.h).abs() > 0.5 {
+            drop(cloth);
+            self.end_drag("the window resized");
+            return;
+        }
+        cloth.update_movement(WinBox { x: win.rect.x as f64, y: win.rect.y as f64, w: was.w, h: was.h });
+        if cloth.finished() {
+            drop(cloth);
+            self.end_drag("the sheet is flat");
+        }
+    }
+
+    /// The drag ends: the window comes back under the sheet's last
+    /// frame, then the overlay clears.
+    fn end_drag(&mut self, why: &str) {
+        if let Drag::Following { address, tex_id, .. } = std::mem::replace(&mut self.drag, Drag::Watch(None)) {
+            log::info!("drag: {why}: {address}");
+            self.after_anim = Some(AnimAfter::Reveal { parts: vec![(address, tex_id)] });
+            drop(self.stop_anim());
         }
     }
 
@@ -1767,6 +2065,59 @@ impl OverlayState {
         ];
         let buffer = self.buffer_size();
         let buffer_px = [buffer.0 as f32, buffer.1 as f32];
+        if effect == "drag-cloth" {
+            // The drag cloth, scripted: the window stays where it is and
+            // the sheet follows a path around its resting place — out,
+            // around, and back to rest — so the folds can be judged
+            // without a drag. Nothing is hidden or moved.
+            let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+                log::warn!("config: {e}; using the defaults");
+                crate::config::Config::default()
+            });
+            let c = cfg.cloth;
+            let origin = WinBox {
+                x: pending.rect.x as f64,
+                y: pending.rect.y as f64,
+                w: pending.rect.w as f64,
+                h: pending.rect.h as f64,
+            };
+            let mut cloth = DragCloth::begin(
+                MovementParams {
+                    strength: c.strength,
+                    flutter: c.flutter,
+                    shading: c.shading,
+                    variation: c.variation,
+                    shine: c.shine,
+                    gravity: c.gravity,
+                },
+                1,
+                origin,
+            );
+            cloth.set_settle(Duration::from_secs(3600));
+            let cloth: SharedCloth = std::rc::Rc::new(std::cell::RefCell::new(cloth));
+            let seconds = duration.as_secs_f64().max(0.001);
+            let path: Box<dyn Fn(Duration) -> WinBox> = Box::new(move |t: Duration| {
+                let p = (t.as_secs_f64() / seconds).clamp(0.0, 1.0);
+                // Starts and ends at rest; the hand wanders in between.
+                let env = (std::f64::consts::PI * p).sin();
+                let tau = 2.0 * std::f64::consts::PI;
+                WinBox {
+                    x: origin.x + env * origin.w * 0.35 * (tau * 1.5 * p).sin(),
+                    y: origin.y + env * origin.h * 0.25 * (tau * 1.0 * p).sin(),
+                    w: origin.w,
+                    h: origin.h,
+                }
+            });
+            let anim = Box::new(
+                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px).scripted(path),
+            );
+            let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+            self.begin_anim(anim, notify)?;
+            self.storm_ws = self.compositor.view_workspace().ok();
+            self.storm_ws_emptied = false;
+            self.after_anim = Some(AnimAfter::Drop { address: String::new(), tex_id: pending.tex_id });
+            return Ok(());
+        }
         // A morph effect previewed: rect A is the window, rect B a
         // smaller rect down and to the right — the same DrawOp path the
         // chain uses, with nothing hidden and nothing dispatched.
@@ -2087,8 +2438,21 @@ pub fn run_session(
         // morph chain's sheet is still, and on its first live run the
         // loop slept until something else woke it — five seconds
         // between hide and dispatch. A pending chain is a deadline.
+        // A deadline absent is no deadline: `None` here means "wake for
+        // the beat", not "wake now". (The chains always have an anim's
+        // deadline under them; the watch has nothing — with the old
+        // `unwrap_or(ZERO)` it spun the loop at full speed.)
+        let beat = |timeout: Option<Duration>, wake: Duration| Some(match timeout {
+            Some(t) => t.min(wake),
+            None => wake,
+        });
         if state.morph.is_some() || state.close_chain.is_some() {
-            timeout = Some(timeout.unwrap_or(Duration::ZERO).min(CHAIN_WAKE));
+            timeout = beat(timeout, CHAIN_WAKE);
+        }
+        // The drag watch asks the compositor where the focused window
+        // is on its own beat (a floating window fast, a tiled one slow).
+        if let Drag::Watch(watch) = &state.drag {
+            timeout = beat(timeout, watch.as_ref().map_or(DRAG_POLL_TILED, |w| w.poll));
         }
         events.clear();
         poller
@@ -2169,6 +2533,17 @@ pub fn run_session(
                                         // resident ghosts heal too. The
                                         // hidden-window rule the morph
                                         // chain stands on goes with it.
+                                        CompositorEvent::FloatingChanged { address } => {
+                                            // A tiled window was grabbed: it is
+                                            // floating now, and about to move.
+                                            if let Drag::Watch(Some(w)) = &mut state.drag
+                                                && w.address == address
+                                            {
+                                                w.floating = true;
+                                                w.poll = DRAG_POLL;
+                                                w.last = Instant::now() - DRAG_POLL;
+                                            }
+                                        }
                                         CompositorEvent::ConfigReloaded => {
                                             match state.compositor.register_runtime_rules() {
                                                 Ok(()) => log::info!(
@@ -2206,6 +2581,9 @@ pub fn run_session(
         // Morph chain: hide-dispatch-settle-glide-reveal, and the
         // ledger's watchdog.
         state.tick_morph_chain();
+        // Drag watch / drag chain.
+        state.tick_drag_watch();
+        state.tick_drag_follow();
         state.hidden_watchdog();
 
         // Idle-restore retry: a failed stop_anim restore means the
@@ -2567,7 +2945,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Preview { effect, duration_ms } => {
-            let morph_names = ["morph-glide", "morph-cloth"];
+            let morph_names = ["morph-glide", "morph-cloth", "drag-cloth"];
             if !&crate::anim::close_effects().contains(&effect.as_str()) && !morph_names.contains(&effect.as_str()) {
                 api::respond(
                     &stream,
@@ -2578,7 +2956,11 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 );
                 return;
             }
-            let default_ms = effect::default_duration_ms(&effect).unwrap_or(api::DEFAULT_CLOSE_DURATION_MS);
+            let default_ms = match effect.as_str() {
+                // A scripted drag: out, around, and back to rest.
+                "drag-cloth" => 2500,
+                other => effect::default_duration_ms(other).unwrap_or(api::DEFAULT_CLOSE_DURATION_MS),
+            };
             let duration = Duration::from_millis(duration_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
             let win = match state.compositor.focused_window() {
                 Ok(w) => w,
@@ -2701,6 +3083,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "capabilities": state.compositor.capabilities(),
                 "effects": &crate::anim::close_effects(),
                 "hidden": state.hidden.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+                "drag": state.drag.name(),
                 "config": {
                     "path": crate::config::Config::path(),
                     "close": match crate::config::Config::load() {

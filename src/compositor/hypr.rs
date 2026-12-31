@@ -91,6 +91,14 @@ impl Compositor for Hyprland {
         window_by_address(address)
     }
 
+    /// `j/activewindow` over the command socket: about 40 µs a call,
+    /// a tenth of a percent of a core at 60 Hz on both sides.
+    fn poll_focused_window(&self) -> Result<Option<WindowInfo>, String> {
+        let out = ipc("j/activewindow")?;
+        let v: Value = serde_json::from_str(&out).map_err(|e| format!("activewindow unparsable: {e}"))?;
+        Ok(parse_window(&v))
+    }
+
     fn window_workspace(&self, address: &str) -> Option<String> {
         window_workspace(address)
     }
@@ -111,10 +119,9 @@ impl Compositor for Hyprland {
         focused_output()
     }
 
-    /// `hyprctl cursorpos` → `x, y`.
+    /// `cursorpos` over the command socket → `x, y`.
     fn pointer(&self) -> Option<[f32; 2]> {
-        let out = hyprctl(&["cursorpos"]).ok()?;
-        let text = String::from_utf8_lossy(&out);
+        let text = ipc("cursorpos").ok()?;
         let (x, y) = text.trim().split_once(',')?;
         Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
     }
@@ -233,8 +240,38 @@ impl Compositor for Hyprland {
         if line.strip_prefix("configreloaded>>").is_some() {
             return Some(Event::ConfigReloaded);
         }
+        // ADDR,STATE — the state is 1 when the window is now floating.
+        if let Some(rest) = line.strip_prefix("changefloatingmode>>") {
+            let (address, floating) = rest.split_once(',')?;
+            if floating.trim() == "1" {
+                return Some(Event::FloatingChanged { address: address.to_string() });
+            }
+        }
         None
     }
+}
+
+/// One request on Hyprland's command socket — what `hyprctl` does,
+/// without the process. `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`
+/// (0.57); the compositor answers and closes.
+fn ipc(request: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| "HYPRLAND_INSTANCE_SIGNATURE not set".to_string())?;
+        let runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR not set".to_string())?;
+        Ok(PathBuf::from(runtime).join("hypr").join(sig).join(".socket.sock"))
+    });
+    let path = path.as_ref().map_err(|e| e.clone())?;
+    let mut stream = UnixStream::connect(path).map_err(|e| format!("ipc {}: {e}", path.display()))?;
+    stream.write_all(request.as_bytes()).map_err(|e| format!("ipc write: {e}"))?;
+    let mut out = String::new();
+    stream.read_to_string(&mut out).map_err(|e| format!("ipc read: {e}"))?;
+    if let Some(err) = out.strip_prefix("error: ") {
+        return Err(err.trim().to_string());
+    }
+    Ok(out)
 }
 
 fn hyprctl(args: &[&str]) -> Result<Vec<u8>, String> {

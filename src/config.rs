@@ -69,6 +69,47 @@ pub struct Config {
     pub close: ActionList,
     pub float: ActionList,
     pub swap: ActionList,
+    /// Dragging a window (no key of its own: SUPER+left button, the
+    /// compositor's own drag, watched by the daemon).
+    pub drag: ActionList,
+    /// The cloth's material, at hyprimate's defaults.
+    pub cloth: ClothParams,
+}
+
+/// hyprimate's movement parameters for the drag cloth, with its
+/// defaults, plus how long the window holds still before the sheet
+/// returns to flat.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClothParams {
+    /// How much of every move the body is left behind (0..1.5).
+    pub strength: f64,
+    /// Speed-driven billowing (0..1).
+    pub flutter: f64,
+    /// Shadow strength on folds (0..1).
+    pub shading: f64,
+    /// How much the pleat phase wanders between drags (0..1).
+    pub variation: f64,
+    /// Highlighting of folds turned towards the light (0..1).
+    pub shine: f64,
+    /// Sag (0..3).
+    pub gravity: f64,
+    /// Quiet this long and the sheet returns to flat (hyprimate: 500).
+    pub settle_ms: u64,
+}
+
+impl Default for ClothParams {
+    fn default() -> Self {
+        ClothParams {
+            strength: 0.65,
+            flutter: 0.5,
+            shading: 0.7,
+            variation: 0.5,
+            shine: 0.0,
+            gravity: 1.0,
+            settle_ms: 500,
+        }
+    }
 }
 
 /// What an action decided to run.
@@ -136,7 +177,23 @@ impl Config {
             [swap]\n\
             # SUPER+SHIFT+arrows: the same, to the neighbour's place.\n\
             effects = [{morph}]\n\
-            pick = \"random\"\n"
+            pick = \"random\"\n\n\
+            [drag]\n\
+            # SUPER+left button: the window becomes cloth while it is dragged\n\
+            # (the compositor's own drag; the daemon watches and follows).\n\
+            effects = [\"cloth\"]\n\n\
+            [cloth]\n\
+            # hyprimate's material, at its defaults. strength: how much of\n\
+            # every move the body is left behind. flutter: billowing with\n\
+            # speed. shading: shadow in the folds (0 draws it unlit).\n\
+            strength = 0.65\n\
+            flutter = 0.5\n\
+            shading = 0.7\n\
+            variation = 0.5\n\
+            shine = 0.0\n\
+            gravity = 1.0\n\
+            # Quiet this long (ms) and the sheet returns to flat.\n\
+            settle_ms = 500\n"
         )
     }
 

@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `drag` — the cloth that follows a dragged window (`dragcloth`): the
+//! capture on a solved sheet, lit like hyprimate's. The chain in
+//! `wayland.rs` tells the sheet where the window is each frame and
+//! hides the real one; this module only draws.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use super::dragcloth::{project_into, DragCloth, Sheet, WinBox};
+use super::Animation;
+use crate::gpu::{ClothUniforms, DrawOp};
+
+/// Every drag effect, by the name the config and the socket use.
+pub const DRAG_EFFECTS: &[&str] = &["cloth"];
+
+/// A cloth shared between the animation (which draws it) and the chain
+/// (which feeds it the window's place).
+pub type Shared = Rc<RefCell<DragCloth>>;
+
+/// The drag cloth over one window.
+pub struct DragAnim {
+    texture: wgpu::Texture,
+    cloth: Shared,
+    shading: f32,
+    shine: f32,
+    /// Logical to buffer pixels.
+    scale: f32,
+    /// The overlay, in buffer pixels.
+    buffer: [f32; 2],
+    sheet: Sheet,
+    last: Option<Duration>,
+    /// `preview drag-cloth`: the window is not moving, so the sheet
+    /// follows a scripted path around its resting place instead.
+    script: Option<Box<dyn Fn(Duration) -> WinBox>>,
+}
+
+impl DragAnim {
+    pub fn new(
+        texture: wgpu::Texture,
+        cloth: Shared,
+        shading: f64,
+        shine: f64,
+        scale: f32,
+        buffer: [f32; 2],
+    ) -> Self {
+        DragAnim {
+            texture,
+            cloth,
+            shading: shading as f32,
+            shine: shine as f32,
+            scale,
+            buffer,
+            sheet: Sheet { vertices: Vec::new(), indices: Vec::new() },
+            last: None,
+            script: None,
+        }
+    }
+
+    /// Follow a scripted box (the window's place at `elapsed`) instead
+    /// of a real window.
+    pub fn scripted(mut self, path: Box<dyn Fn(Duration) -> WinBox>) -> Self {
+        self.script = Some(path);
+        self
+    }
+}
+
+impl Animation for DragAnim {
+    /// A backstop: the chain ends a drag when the sheet is flat or the
+    /// window goes away — this only bounds a runaway.
+    fn duration(&self) -> Duration {
+        Duration::from_secs(600)
+    }
+
+    fn animated(&self) -> bool {
+        true
+    }
+
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, elapsed: Duration) -> bool {
+        let dt = match self.last {
+            Some(t) => elapsed.saturating_sub(t),
+            None => Duration::ZERO,
+        };
+        self.last = Some(elapsed);
+        if let Some(path) = &self.script {
+            let box_ = path(elapsed);
+            self.cloth.borrow_mut().update_movement(box_);
+        }
+        if !elapsed.is_zero() && !self.cloth.borrow_mut().advance(dt.as_secs_f64()) {
+            return false;
+        }
+        let world = self.cloth.borrow().sample_vertices().0;
+        project_into(&world, &mut self.sheet);
+        let window = self.cloth.borrow().window();
+        let s = self.scale;
+        ops.push(DrawOp::Clear([0.0; 4]));
+        ops.push(DrawOp::Cloth {
+            texture: &self.texture,
+            uniforms: ClothUniforms {
+                window: [
+                    window.x as f32 * s,
+                    window.y as f32 * s,
+                    window.w as f32 * s,
+                    window.h as f32 * s,
+                ],
+                buffer: [self.buffer[0], self.buffer[1], self.shading, self.shine],
+            },
+            vertices: &self.sheet.vertices,
+            indices: &self.sheet.indices,
+        });
+        true
+    }
+}
