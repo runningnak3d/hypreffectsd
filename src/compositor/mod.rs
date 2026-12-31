@@ -108,6 +108,9 @@ pub trait Compositor {
     /// The newest mapped window of `class` (placeholder discovery).
     fn newest_window_by_class(&self, class: &str) -> Option<WindowInfo>;
     fn focused_output(&self) -> Option<OutputInfo>;
+    /// Where the pointer is, in the compositor's global logical
+    /// coordinates, if it will say.
+    fn pointer(&self) -> Option<[f32; 2]>;
 
     // -- actions ----------------------------------------------------------
     fn close_window(&self, address: &str) -> Result<(), String>;

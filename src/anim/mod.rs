@@ -42,22 +42,17 @@ pub fn close_effects() -> Vec<&'static str> {
 /// close the window.
 pub fn close_effect(
     texture: wgpu::Texture,
-    rect_px: [f32; 4],
-    buffer_px: [f32; 2],
+    subject: Subject,
     duration: Duration,
     effect: Option<&str>,
 ) -> Box<dyn Animation> {
+    let Subject { rect: rect_px, buffer: buffer_px, .. } = subject;
     let defaults = TornadoParams::default();
     // Library effects: BMW's shaders, compiled at build time, at BMW's
     // defaults.
     if let Some(name) = effect
         && bmw::id_of(name).is_some()
-        && let Some(a) = EffectAnim::port(
-            name,
-            texture.clone(),
-            Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
-            Some(duration),
-        )
+        && let Some(a) = EffectAnim::port(name, texture.clone(), subject, Some(duration))
     {
         return Box::new(a);
     }

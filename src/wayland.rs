@@ -1240,7 +1240,15 @@ impl OverlayState {
         ];
         let buffer = self.buffer_size();
         let buffer_px = [buffer.0 as f32, buffer.1 as f32];
-        let anim = crate::anim::close_effect(texture, rect_px, buffer_px, duration, effect.as_deref());
+        // Where the pointer is, for the effects that start there.
+        let pointer = self.compositor.pointer().map(|[x, y]| [x * scale, y * scale]);
+        let subject = crate::anim::effect::Subject {
+            rect: rect_px,
+            buffer: buffer_px,
+            fullscreen: false,
+            pointer,
+        };
+        let anim = crate::anim::close_effect(texture, subject, duration, effect.as_deref());
         // 1. Cloth at rest on the overlay (begin_anim answers the
         //    client itself on failure; the window is untouched).
         match self.begin_anim(anim, pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?) {
@@ -1310,13 +1318,15 @@ impl OverlayState {
             pending.rect.h as f32 * scale,
         ];
         let buffer = self.buffer_size();
-        let anim = crate::anim::close_effect(
-            texture,
-            rect_px,
-            [buffer.0 as f32, buffer.1 as f32],
-            duration,
-            Some(effect),
-        );
+        let buffer_px = [buffer.0 as f32, buffer.1 as f32];
+        let pointer = self.compositor.pointer().map(|[x, y]| [x * scale, y * scale]);
+        let subject = crate::anim::effect::Subject {
+            rect: rect_px,
+            buffer: buffer_px,
+            fullscreen: false,
+            pointer,
+        };
+        let anim = crate::anim::close_effect(texture, subject, duration, Some(effect));
         let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
         self.begin_anim(anim, notify)?;
         // Scoped to the workspace the view is on, like a storm.

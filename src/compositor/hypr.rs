@@ -86,6 +86,14 @@ impl Compositor for Hyprland {
         focused_output()
     }
 
+    /// `hyprctl cursorpos` → `x, y`.
+    fn pointer(&self) -> Option<[f32; 2]> {
+        let out = hyprctl(&["cursorpos"]).ok()?;
+        let text = String::from_utf8_lossy(&out);
+        let (x, y) = text.trim().split_once(',')?;
+        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+    }
+
     fn close_window(&self, address: &str) -> Result<(), String> {
         close_window(address)
     }

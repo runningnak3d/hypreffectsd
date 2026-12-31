@@ -82,6 +82,9 @@ pub struct Subject {
     /// Overlay buffer size.
     pub buffer: [f32; 2],
     pub fullscreen: bool,
+    /// The pointer in buffer pixels, for the effects that start where
+    /// it is (Incinerate, Pixel Wipe).
+    pub pointer: Option<[f32; 2]>,
 }
 
 /// A uniform's value, for setting by name.
@@ -222,14 +225,20 @@ fn random_for(slots: &[(&str, usize, u8)], name: &str) -> Option<Val> {
 }
 
 /// The values that depend on the window, the stage or the pointer.
-fn host_value(effect: &str, name: &str, _subject: Subject, _quad: [f32; 4], sy: f32) -> Option<Val> {
+fn host_value(effect: &str, name: &str, subject: Subject, quad: [f32; 4], sy: f32) -> Option<Val> {
     match (effect, name) {
         // Doom: the actor's vertical scale, which the shader mirrors.
         ("doom", "uActorScale") => Some(Val::F(sy)),
-        // Incinerate and Pixel Wipe start where the pointer is; the host
-        // has no pointer yet, so where BMW's test mode does: the centre
-        // of the quad, in its coordinates (y down, like iTexCoord).
-        (_, "uStartPos") => Some(Val::V2([0.5, 0.5])),
+        // Incinerate and Pixel Wipe start where the pointer is, in the
+        // quad's coordinates (y down, like iTexCoord); the centre when
+        // the compositor will not say.
+        (_, "uStartPos") => {
+            let p = subject.pointer?;
+            Some(Val::V2([
+                ((p[0] - quad[0]) / quad[2]).clamp(0.0, 1.0),
+                ((p[1] - quad[1]) / quad[3]).clamp(0.0, 1.0),
+            ]))
+        }
         _ => {
             log::warn!("library effect {effect}: no host value for {name}; leaving it zero");
             None

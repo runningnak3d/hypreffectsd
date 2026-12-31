@@ -207,7 +207,7 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     // every style, so a library effect's larger block validates too.
     let mut slot_bytes = [0u8; UNIFORM_SLOT];
     if let Some(effect) = library {
-        let subject = Subject { rect: rect_px, buffer: buffer_px, fullscreen: false };
+        let subject = Subject { rect: rect_px, buffer: buffer_px, fullscreen: false, pointer: None };
         let name = crate::bmw::effect(effect).expect("ported effect").0;
         let mut effect_anim: Box<dyn Animation> = Box::new(
             EffectAnim::port(name, capture.clone(), subject, Some(dur))
