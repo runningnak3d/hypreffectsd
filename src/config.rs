@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: 2026 Brian Rook
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Per-action effect lists — the user's half of the effect system.
+//!
+//! `~/.config/hypreffectsd/config.toml`. An action's `effects` is what it
+//! picks from and `pick` says how; an explicit effect on the socket
+//! (`hypreffectsd lava`, `{"Close": {"effect": "fire"}}`) always wins
+//! over the list. Read on every request: it is a few hundred bytes, and
+//! "always fresh" beats a reload command and a file watcher.
+//!
+//! ```toml
+//! [close]
+//! effects = ["genie", "lava", "tidal", "portal", "fire"]
+//! pick = "random"        # random | cycle | first
+//! duration_ms = 2000     # optional; the effect's own default otherwise
+//! ```
+//!
+//! A missing file is the default: every effect a close can run, picked
+//! at random without repeating the previous one. An effect the daemon
+//! does not have is dropped with a warning; an empty list after that is
+//! the default list. The table for an action the daemon cannot do yet
+//! (`open`, `float`, …) is read and kept, nothing more.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// How an action picks from its list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pick {
+    /// Uniform at random, never the previous pick twice when the list
+    /// has more than one entry.
+    #[default]
+    Random,
+    /// Round robin.
+    Cycle,
+    /// The first entry, every time.
+    First,
+}
+
+/// One action's list.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActionList {
+    /// Effect names as the socket API spells them. Empty = the default
+    /// list for the action.
+    #[serde(default)]
+    pub effects: Vec<String>,
+    #[serde(default)]
+    pub pick: Pick,
+    /// Applied when the request carries no duration of its own.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+impl Default for ActionList {
+    fn default() -> Self {
+        Self { effects: Vec::new(), pick: Pick::Random, duration_ms: None }
+    }
+}
+
+/// The whole file. Tables for actions the daemon cannot do yet are
+/// accepted so the file can be written ahead of the code.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    pub close: ActionList,
+}
+
+/// What an action decided to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub effect: String,
+    pub duration_ms: Option<u64>,
+    /// The index in the effective list, to remember for the next pick.
+    pub index: usize,
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+        base.join("hypreffectsd").join("config.toml")
+    }
+
+    /// The file, or the default when there is none. A file that does not
+    /// parse is an error the caller logs — never a silent default.
+    pub fn load() -> Result<Config, String> {
+        let path = Self::path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The file as `config init` writes it: every effect the daemon has,
+    /// with the comments that explain it.
+    pub fn template(available: &[&str]) -> String {
+        let list = available
+            .iter()
+            .map(|e| format!("\"{e}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "# hypreffectsd — effect lists per action.\n\
+            # Read on every request; edit freely. An explicit effect on the\n\
+            # command (`hypreffectsd lava`) always beats the list.\n\n\
+            [close]\n\
+            # What a bare `hypreffectsd close` (SUPER+Q) picks from.\n\
+            effects = [{list}]\n\n\
+            # random — never the same one twice in a row\n\
+            # cycle — round robin\n\
+            # first  — always the first in the list\n\
+            pick = \"random\"\n\n\
+            # Optional: a duration for every effect here, in ms. Leave it out\n\
+            # and each effect takes its own default (genie 2000, fire 1500,\n\
+            # portal 1250 …).\n\
+            # duration_ms = 2000\n"
+        )
+    }
+
+    /// The list an action actually picks from: its configured names
+    /// minus the ones this daemon cannot run, or everything it can when
+    /// nothing is configured (or nothing survives).
+    pub fn effective_list(action: &ActionList, available: &[&str]) -> Vec<String> {
+        if action.effects.is_empty() {
+            return available.iter().map(|s| s.to_string()).collect();
+        }
+        let kept: Vec<String> = action
+            .effects
+            .iter()
+            .filter(|n| {
+                let known = available.contains(&n.as_str());
+                if !known {
+                    log::warn!("config: unknown effect {n:?} in the list; skipping it ({})", available.join(", "));
+                }
+                known
+            })
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            log::warn!("config: the list has no effect this daemon can run; using all of them");
+            return available.iter().map(|s| s.to_string()).collect();
+        }
+        kept
+    }
+
+    /// Pick for `action` among `available` (the effects the daemon can
+    /// run for it), remembering `last` (the previous index into the
+    /// effective list).
+    pub fn choose(&self, action: &ActionList, available: &[&str], last: Option<usize>) -> Result<Choice, String> {
+        let effective = Self::effective_list(action, available);
+        let n = effective.len();
+        if n == 0 {
+            return Err("no effects available".into());
+        }
+        let index = match (action.pick, last) {
+            (Pick::First, _) => 0,
+            (Pick::Cycle, Some(l)) => (l + 1) % n,
+            (Pick::Cycle, None) => 0,
+            // Random, without the previous one when there is a choice.
+            (Pick::Random, Some(l)) if n > 1 => {
+                let r = draw() % (n - 1);
+                if r >= l % n { r + 1 } else { r }
+            }
+            (Pick::Random, _) => draw() % n,
+        };
+        Ok(Choice { effect: effective[index].clone(), duration_ms: action.duration_ms, index })
+    }
+}
+
+/// A per-call random number from the nanosecond clock — the same source
+/// the library effects seed from. Not a PRNG; a dice roll is all this is.
+fn draw() -> usize {
+    use std::time::UNIX_EPOCH;
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() as usize) ^ (d.as_secs() as usize * 2654435761))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: &[&str] = &["genie", "lava", "tidal", "portal", "fire"];
+
+    #[test]
+    fn a_missing_file_is_the_default() {
+        // The default list is empty, which means "everything", picked
+        // at random.
+        let c = Config::default();
+        let ch = c.choose(&c.close, ALL, None).unwrap();
+        assert!(ALL.contains(&ch.effect.as_str()));
+    }
+
+    #[test]
+    fn the_file_parses_and_unknown_names_are_dropped() {
+        let c: Config = toml::from_str(
+            r#"
+            [close]
+            effects = ["portal", "teleport", "fire"]
+            pick = "cycle"
+            duration_ms = 2500
+        "#,
+        )
+        .unwrap();
+        let a = chatty(&c);
+        assert_eq!(a.pick, Pick::Cycle);
+        let first = c.choose(&a, ALL, None).unwrap();
+        assert_eq!(first.effect, "portal");
+        assert_eq!(first.duration_ms, Some(2500));
+        let second = c.choose(&a, ALL, Some(first.index)).unwrap();
+        assert_eq!(second.effect, "fire");
+        let third = c.choose(&a, ALL, Some(second.index)).unwrap();
+        assert_eq!(third.effect, "portal");
+    }
+
+    #[test]
+    fn random_never_repeats_while_it_has_a_choice() {
+        let c: Config = toml::from_str(r#"[close]
+            effects = ["a", "b"]
+            pick = "random""#)
+        .unwrap();
+        let a = chatty(&c);
+        // Both names are "unknown" to ALL, so this exercises the
+        // fallback list; use a matching availability instead.
+        let ab = &["a", "b"];
+        for l in 0..2 {
+            for _ in 0..50 {
+                let ch = c.choose(&a, ab, Some(l)).unwrap();
+                assert_ne!(ch.index, l, "random repeated the previous pick");
+            }
+        }
+    }
+
+    #[test]
+    fn first_is_first() {
+        let c: Config = toml::from_str(r#"[close]
+            effects = ["fire", "genie"]
+            pick = "first""#)
+        .unwrap();
+        let a = chatty(&c);
+        assert_eq!(c.choose(&a, ALL, Some(1)).unwrap().effect, "fire");
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_not_a_default() {
+        assert!(toml::from_str::<Config>("[close]\neffects = [").is_err());
+    }
+
+    #[test]
+    fn the_template_parses() {
+        let t = Config::template(ALL);
+        let c: Config = toml::from_str(&t).unwrap();
+        assert_eq!(c.close.effects.len(), ALL.len());
+        assert_eq!(c.close.pick, Pick::Random);
+    }
+
+    fn chatty(c: &Config) -> ActionList {
+        c.close.clone()
+    }
+}

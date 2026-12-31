@@ -20,6 +20,7 @@ mod debugrender;
 mod ghost;
 mod gpu;
 mod compositor;
+mod config;
 mod wayland;
 
 use std::path::PathBuf;
@@ -159,6 +160,46 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
+        Some("config") => match args.get(1).map(String::as_str) {
+            Some("init") => {
+                let path = config::Config::path();
+                if path.exists() {
+                    println!("{} exists; left alone", path.display());
+                    return ExitCode::SUCCESS;
+                }
+                if let Some(dir) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(dir)
+                {
+                    eprintln!("hypreffectsd: cannot create {}: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+                match std::fs::write(&path, config::Config::template(crate::anim::CLOSE_EFFECTS)) {
+                    Ok(()) => println!("wrote {}", path.display()),
+                    Err(e) => {
+                        eprintln!("hypreffectsd: cannot write {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Some("print") => {
+                let path = config::Config::path();
+                match config::Config::load() {
+                    Ok(c) => {
+                        let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "# (no file — these are the defaults)
+".into());
+                        print!("{text}");
+                        println!("# effective close list: {:?}", config::Config::effective_list(&c.close, crate::anim::CLOSE_EFFECTS));
+                    }
+                    Err(e) => eprintln!("hypreffectsd: {e}"),
+                }
+                ExitCode::SUCCESS
+            }
+            _ => {
+                eprintln!("usage: hypreffectsd config init | print");
+                ExitCode::FAILURE
+            }
+        },
         Some("preview") => {
             let usage = "usage: hypreffectsd preview <effect> [ms]  — play a close effect over the focused window without closing it";
             let Some(effect) = args.get(1) else {

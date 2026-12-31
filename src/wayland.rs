@@ -280,6 +280,9 @@ pub(crate) struct OverlayState {
     /// The one place the engine may talk to the compositor from. Chosen
     /// by `main`; everything here goes through the trait.
     compositor: Box<dyn Compositor>,
+    /// The close list's previous pick, so `random` does not repeat it
+    /// and `cycle` knows where it is.
+    close_last: Option<usize>,
 }
 /// How the ghost-close chain stands. See `tick_close_chain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +355,7 @@ impl OverlayState {
         let view_ws = compositor.view_workspace().ok();
         Self {
             compositor,
+            close_last: None,
             registry_state: RegistryState::new(globals),
             output_state: OutputState::new(globals, qh),
             shm,
@@ -1904,11 +1908,37 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Close { duration_ms, effect } => {
+            // No effect named: the list decides (`config.toml`). An
+            // explicit effect always beats it. A file that does not
+            // parse is logged and the default used — a close must still
+            // close.
+            let (effect, list_ms) = match effect {
+                Some(e) => (Some(e), None),
+                None => {
+                    let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+                        log::warn!("config: {e}; using the defaults");
+                        crate::config::Config::default()
+                    });
+                    match cfg.choose(&cfg.close, crate::anim::CLOSE_EFFECTS, state.close_last) {
+                        Ok(ch) => {
+                            log::info!("close: the list picked {} ({:?})", ch.effect, cfg.close.pick);
+                            state.close_last = Some(ch.index);
+                            (Some(ch.effect), ch.duration_ms)
+                        }
+                        Err(e) => {
+                            log::warn!("close: {e}");
+                            (None, None)
+                        }
+                    }
+                }
+            };
             let default_ms = effect
                 .as_deref()
                 .and_then(effect::default_duration_ms)
                 .unwrap_or(api::DEFAULT_CLOSE_DURATION_MS);
-            let duration = Duration::from_millis(duration_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
+            let duration = Duration::from_millis(
+                duration_ms.or(list_ms).unwrap_or(default_ms).min(api::MAX_DURATION_MS),
+            );
             // The action names what it needs from the compositor; a
             // compositor without it is refused, not faked.
             if !state.compositor.capabilities().close_by_address {
@@ -2055,6 +2085,17 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "compositor": state.compositor.name(),
                 "capabilities": state.compositor.capabilities(),
                 "effects": crate::anim::CLOSE_EFFECTS,
+                "config": {
+                    "path": crate::config::Config::path(),
+                    "close": match crate::config::Config::load() {
+                        Ok(c) => json!({
+                            "effects": crate::config::Config::effective_list(&c.close, crate::anim::CLOSE_EFFECTS),
+                            "pick": c.close.pick,
+                            "duration_ms": c.close.duration_ms,
+                        }),
+                        Err(e) => json!({ "error": e }),
+                    },
+                },
                 "output": state.output_name,
                 "overlay": state.gpu.is_some(),
                 "buffer_size": [w, h],

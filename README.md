@@ -222,9 +222,29 @@ o.bind("SUPER + SHIFT + CTRL Q", "Effect portal close",
 ```
 
 `fire` is on the socket and the CLI (`hypreffectsd fire [ms]`) and has
-no keybind yet. `hypreffectsd preview <effect> [ms]` plays any close
-effect over the focused window **without closing it** — for judging
-before binding.
+no keybind — SUPER+Q does not need five of them. `hypreffectsd preview
+<effect> [ms]` plays any close effect over the focused window
+**without closing it** — for judging before binding.
+
+## Effect lists
+
+A bare `close` picks its effect from a list in
+`~/.config/hypreffectsd/config.toml` (`hypreffectsd config init`
+writes one):
+
+```toml
+[close]
+effects = ["genie", "lava", "tidal", "portal", "fire"]
+pick = "random"        # random | cycle | first
+# duration_ms = 2000   # optional; each effect's own default otherwise
+```
+
+`random` never repeats the previous pick while it has a choice;
+`cycle` is round robin; `first` is always the first. An explicit
+effect on the command (`hypreffectsd lava`) beats the list. The file
+is read on every request — edit it and the next close obeys — and a
+name this daemon does not have is dropped with a warning. With no
+file, a close is a random pick from everything above.
 
 Requires: a wlroots-style compositor with layer-shell +
 `zwlr_screencopy_v1` (Hyprland ✓), Vulkan, and — for the window
@@ -452,7 +472,8 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       onto an unverified window, slow closers get a grace period
 - [ ] the rest of the library — BMW's other 31 effects, each a
       `.frag` and a constructor
-- [ ] per-action effect lists with a `random` pick (a TOML config)
+- [x] per-action effect lists with `random` / `cycle` / `first`
+      (`config.toml`, read per request; `config init` writes one)
 - [ ] hide-morph-reveal choreography: float/unfloat and tile moves as
       `WinWin` effects, cloth re-authored natively
 - [ ] workspace transitions (freeze → switch → capture → animate)
