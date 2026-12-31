@@ -71,7 +71,6 @@ struct Compiled {
     name: &'static str,
     targets: usize,
     textures: Vec<Texture>,
-    wgsl: String,
 }
 
 pub fn build(out_dir: &Path) {
@@ -125,7 +124,7 @@ pub fn build(out_dir: &Path) {
             .unwrap_or_else(|e| panic!("smoke {name}: the runtime's parser rejects the emitted WGSL: {e}"));
         validator.validate(&re).unwrap_or_else(|e| panic!("smoke {name}: re-validation: {e}"));
         std::fs::write(out_dir.join(format!("smoke_{name}.wgsl")), &wgsl).expect("write smoke module");
-        modules.push(Compiled { name, targets, textures, wgsl });
+        modules.push(Compiled { name, targets, textures });
     }
 
     // The block: 24 vec4s, naga lays them out at 16-byte strides as
@@ -143,9 +142,6 @@ pub fn build(out_dir: &Path) {
     writeln!(rs, "];").unwrap();
     writeln!(rs, "/// Bytes of the uniform block: 22 model vec4s, the window rect, the domain rect.").unwrap();
     writeln!(rs, "pub const UNIFORM_BYTES: usize = 24 * 16;").unwrap();
-    writeln!(rs, "/// Where the host's two vec4s sit in the block.").unwrap();
-    writeln!(rs, "pub const HX_RECT: usize = 22 * 16;").unwrap();
-    writeln!(rs, "pub const HX_DOMAIN: usize = 23 * 16;").unwrap();
     std::fs::write(out_dir.join("smoke.rs"), rs).expect("write smoke.rs");
 }
 

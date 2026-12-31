@@ -267,6 +267,34 @@ edge, a wave running front to back through it, each point lifting
 toward the viewer mid-flight). `[float]` and `[swap]` tables in
 `config.toml`; with none, a random pick that never repeats.
 
+## Smoke: hyprimate's, as a close
+
+`smoke` in the `[close]` list (it is in the default one, and in
+`config init`). The window breaks down from its rim into a swirling
+mass at a seeded point, which contracts and thins away: 1600 ms, then
+0.6 s of residual. It is **hyprimate's smoke**, ported
+(`resources/hyprimate/smoke/`): a stable-fluids solver on the GPU —
+velocity, divergence, 22 Jacobi iterations of pressure, projection,
+advection and dye, each a pass compiled at build time from the
+package's own GLSL (`build/smoke.rs`, the way BMW's shaders are) over
+a grid of 320 cells on the long side of a domain the size of the
+window plus its wake — and the CPU model that drives it
+(`anim/smoke/model.rs`: the head, the unravel, the close's plan),
+stepping at 1/240 s. The composite draws the capture where the window
+is not yet smoke, so the close chain's kill under it is invisible, as
+with any other effect. Every close unravels from a different place.
+
+```toml
+[smoke]             # hyprimate's material, at its defaults
+turbulence = 0.65   # the close's own churning
+mass = 0.45         # how much the mass contracts
+density = 1.0       # 0.25..2
+variation = 0.5     # 0: every close unravels from the same place
+```
+
+`hypreffectsd preview smoke` plays it over the focused window,
+nothing closed.
+
 ## Drag: the cloth
 
 SUPER+left button is Hyprland's own drag, untouched. The daemon
@@ -387,6 +415,7 @@ hypreffectsd swap <dir> [ms]       # swap it with its neighbour (left/right/up/d
 hypreffectsd preview morph-glide  # the morph effects over the focused window; nothing is moved
 hypreffectsd preview morph-cloth  # (rect B is a stand-in: a third in from the edge)
 hypreffectsd preview drag-cloth   # the drag cloth on a scripted path; nothing is dragged
+hypreffectsd preview smoke        # hyprimate's smoke over the focused window; nothing is closed
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
@@ -609,6 +638,7 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       hidden with the target, and travels to its place at the same time
 - [x] drag — the window is hyprimate's cloth while it is dragged; the
       compositor's own drag, watched, no keybind
+- [x] smoke — hyprimate's fluid solver, as a close
 - [x] two morph effects — `glide` and `cloth` — picked per action
       from `[float]` / `[swap]` lists (`hypreffectsd debugrender
       morph-cloth <p> …` for the cloth's look-dev)

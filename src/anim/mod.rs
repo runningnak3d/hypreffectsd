@@ -21,6 +21,7 @@ pub mod flash;
 pub mod pool;
 pub mod ghost;
 pub mod morph;
+pub mod smoke;
 pub mod tornado;
 pub mod bmw_textures;
 
@@ -35,7 +36,7 @@ use tornado::{TornadoAnim, TornadoParams};
 /// API uses for it: the host's own three, then every ported library
 /// effect. `genie` is the default close.
 pub fn close_effects() -> Vec<&'static str> {
-    let mut all = vec!["genie", "lava", "tidal"];
+    let mut all = vec!["genie", "lava", "tidal", "smoke"];
     all.extend(effect::library_effects());
     all
 }
@@ -49,8 +50,22 @@ pub fn close_effect(
     duration: Duration,
     effect: Option<&str>,
 ) -> Box<dyn Animation> {
-    let Subject { rect: rect_px, buffer: buffer_px, .. } = subject;
+    let Subject { rect: rect_px, buffer: buffer_px, scale, .. } = subject;
     let defaults = TornadoParams::default();
+    // hyprimate's smoke: a fluid solver over a grid beside the window,
+    // driven by its model; its seed from the clock, so no two closes
+    // unravel alike.
+    if effect == Some("smoke") {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() as u64) ^ d.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .unwrap_or(1);
+        let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+            log::warn!("config: {e}; using the defaults");
+            crate::config::Config::default()
+        });
+        return Box::new(smoke::SmokeAnim::close(texture, rect_px, scale, duration, seed, &cfg.smoke));
+    }
     // Library effects: BMW's shaders, compiled at build time, at BMW's
     // defaults.
     if let Some(name) = effect

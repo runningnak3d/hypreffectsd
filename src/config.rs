@@ -74,6 +74,47 @@ pub struct Config {
     pub drag: ActionList,
     /// The cloth's material, at hyprimate's defaults.
     pub cloth: ClothParams,
+    /// The smoke's material, at hyprimate's defaults.
+    pub smoke: SmokeParamsConfig,
+}
+
+/// hyprimate's smoke parameters for a close, with its defaults
+/// (`wasm-smoke/effect.json`: the `cfg_*` set a close uses).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SmokeParamsConfig {
+    /// Turbulence of the close itself (hyprimate: `cfg_transit_turbulence`).
+    pub turbulence: f64,
+    /// How far a moving window turns to smoke; a close leaves it at rest.
+    pub strength: f64,
+    /// How long shed smoke stays (hyprimate: `cfg_trail`).
+    pub trail: f64,
+    /// How quickly loose smoke reforms (hyprimate: `cfg_reform`).
+    pub reform: f64,
+    pub settle_speed: f64,
+    /// Size of the contracted mass, 0..1 (hyprimate: `cfg_mass`).
+    pub mass: f64,
+    pub roundness: f64,
+    /// Dye density, 0.25..2 (hyprimate: `cfg_density`).
+    pub density: f64,
+    /// How far the seeded pattern wanders between closes (0: none).
+    pub variation: f64,
+}
+
+impl Default for SmokeParamsConfig {
+    fn default() -> Self {
+        SmokeParamsConfig {
+            turbulence: 0.65,
+            strength: 0.85,
+            trail: 0.65,
+            reform: 0.48,
+            settle_speed: 1.0,
+            mass: 0.45,
+            roundness: 0.7,
+            density: 1.0,
+            variation: 0.5,
+        }
+    }
 }
 
 /// hyprimate's movement parameters for the drag cloth, with its
@@ -193,7 +234,22 @@ impl Config {
             shine = 0.0\n\
             gravity = 1.0\n\
             # Quiet this long (ms) and the sheet returns to flat.\n\
-            settle_ms = 500\n"
+            settle_ms = 500\n\n\
+            [smoke]\n\
+            # hyprimate's smoke, as a close (put \"smoke\" in [close]). The\n\
+            # window breaks down from its rim into a swirling mass that\n\
+            # thins away. turbulence: the close's own churning. mass:\n\
+            # how much the mass contracts. density: 0.25..2. variation:\n\
+            # 0 makes every close unravel from the same place.\n\
+            turbulence = 0.65\n\
+            strength = 0.85\n\
+            trail = 0.65\n\
+            reform = 0.48\n\
+            settle_speed = 1.0\n\
+            mass = 0.45\n\
+            roundness = 0.7\n\
+            density = 1.0\n\
+            variation = 0.5\n"
         )
     }
 

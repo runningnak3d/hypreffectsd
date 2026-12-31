@@ -1623,6 +1623,7 @@ impl OverlayState {
             buffer: buffer_px,
             fullscreen: false,
             pointer,
+            scale,
         };
         let anim = crate::anim::close_effect(texture, subject, duration, effect.as_deref());
         // 1. Cloth at rest on the overlay (begin_anim answers the
@@ -2339,6 +2340,7 @@ impl OverlayState {
                     buffer: buffer_px,
                     fullscreen: false,
                     pointer,
+                    scale,
                 };
                 crate::anim::close_effect(texture, subject, duration, Some(effect))
             }

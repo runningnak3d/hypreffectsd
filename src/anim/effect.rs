@@ -85,6 +85,9 @@ pub struct Subject {
     /// The pointer in buffer pixels, for the effects that start where
     /// it is (Incinerate, Pixel Wipe).
     pub pointer: Option<[f32; 2]>,
+    /// Buffer pixels per logical pixel: the effects that think in the
+    /// window's own size (smoke).
+    pub scale: f32,
 }
 
 /// A uniform's value, for setting by name.
@@ -292,6 +295,10 @@ impl Animation for EffectAnim {
 /// BMW's own default animation time for an effect, when the client sends
 /// none.
 pub fn default_duration_ms(name: &str) -> Option<u64> {
+    use super::smoke;
+    if name == "smoke" {
+        return Some(smoke::DEFAULT_CLOSE_MS);
+    }
     defaults::DEFAULTS.iter().find(|d| d.nick == name).map(|d| d.animation_ms)
 }
 

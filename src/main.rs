@@ -18,6 +18,7 @@ mod api;
 mod bmw;
 mod debugrender;
 mod ghost;
+mod smoke;
 mod gpu;
 mod compositor;
 mod config;

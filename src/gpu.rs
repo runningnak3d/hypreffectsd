@@ -37,6 +37,8 @@ pub const DRAGCLOTH_VERTEX_FLOATS: usize = 5;
 pub const DRAGCLOTH_VERTICES: usize = 2 * crate::anim::dragcloth::VERTICES;
 pub const DRAGCLOTH_INDICES: usize = 3 * crate::anim::dragcloth::TRIANGLES;
 
+pub mod smoke;
+
 /// Draw slots per frame (uniform ring + dynamic offsets).
 pub(crate) const MAX_DRAWS: usize = 8;
 /// One uniform ring slot, in bytes: a multiple of
@@ -106,6 +108,24 @@ pub enum DrawOp<'a> {
         vertices: &'a [f32],
         indices: &'a [u16],
     },
+    /// hyprimate's smoke: run the solver for this frame (before the
+    /// overlay's pass), then composite it over the overlay.
+    Smoke {
+        texture: &'a wgpu::Texture,
+        uniforms: Box<SmokeUniforms>,
+        frame: SmokeOp,
+    },
+}
+
+/// The smoke solver's uniform block: the model's twenty-two vec4s
+/// (`p00`…`p21`), then the window's rect and the fluid domain's rect,
+/// in buffer pixels.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct SmokeUniforms {
+    pub p: [[f32; 4]; 22],
+    pub hx_rect: [f32; 4],
+    pub hx_domain: [f32; 4],
 }
 
 /// Where the drag cloth's window is, and how it is lit.
@@ -120,6 +140,16 @@ pub struct ClothUniforms {
     /// sheet stays under, as the real window would.
     pub bar_a: [f32; 4],
     pub bar_b: [f32; 4],
+}
+
+/// hyprimate's smoke: the solver's frame (see `gpu::smoke`).
+#[derive(Clone, Copy)]
+pub struct SmokeOp {
+    /// One frame's ask of the solver: [`smoke::STEP_PRIME`], [`smoke::STEP_RUN`] or [`smoke::STEP_KEEP`].
+    pub step: u8,
+    /// The grid, in cells.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Which library effect a `DrawOp::Effect` draws — an index into
@@ -223,6 +253,8 @@ pub struct Gpu {
     /// The drag cloth's pipeline and its two buffers, written every
     /// frame, built on first use.
     cloth: Option<ClothAssets>,
+    /// The smoke solver's textures and pipelines, at one grid size.
+    smoke: Option<smoke::Sim>,
 }
 
 struct ClothAssets {
@@ -516,6 +548,7 @@ pub unsafe fn create_gpu(
         effect_pipes: std::collections::HashMap::new(),
         effect_images: std::collections::HashMap::new(),
         cloth: None,
+        smoke: None,
     })
 }
 
@@ -1303,7 +1336,7 @@ impl Gpu {
             .iter()
             .find_map(|op| match op {
                 DrawOp::Clear(c) => Some(premultiply(*c)),
-                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } | DrawOp::Cloth { .. } => None,
+                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } | DrawOp::Cloth { .. } | DrawOp::Smoke { .. } => None,
             })            .map(|c| wgpu::Color {
                 r: c[0] as f64,
                 g: c[1] as f64,
@@ -1312,9 +1345,24 @@ impl Gpu {
             })
             .unwrap_or(wgpu::Color::TRANSPARENT);
 
+        // The smoke's solver runs before the overlay's pass: its passes
+        // render into their own textures.
+        let smoke_frame: Option<smoke::Frame<'_>> = ops.iter().find_map(|op| match op {
+            DrawOp::Smoke { texture, uniforms, frame } => Some(smoke::Frame {
+                texture,
+                uniforms: uniforms.as_ref(),
+                width: frame.width,
+                height: frame.height,
+                step: frame.step,
+            }),
+            _ => None,
+        });
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hypreffectsd-frame"),
         });
+        if let Some(frame) = &smoke_frame {
+            self.smoke_step(&mut encoder, frame);
+        }
 
         let mut slot = 0usize;
         {
@@ -1440,6 +1488,12 @@ impl Gpu {
                         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..(indices.len() as u32), 0, 0..1);
                         slot += 1;
+                    }
+                    DrawOp::Smoke { .. } => {
+                        // The composite; the solver ran before this pass.
+                        if let Some(frame) = &smoke_frame {
+                            self.smoke_composite(&mut pass, frame);
+                        }
                     }
                     DrawOp::Tornado { texture, uniforms, style, cloth } => {
                         // Ensure built (short mutable borrow), then shared.
