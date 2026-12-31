@@ -39,6 +39,9 @@ pub struct DragAnim {
     script: Option<Box<dyn Fn(Duration) -> WinBox>>,
     /// The bars the sheet stays under, in buffer pixels (x, y, w, h).
     bars: [[f32; 4]; 2],
+    /// When the loop ends it: the backstop for a drag, the requested
+    /// length for a scripted preview.
+    deadline: Duration,
 }
 
 impl DragAnim {
@@ -62,22 +65,27 @@ impl DragAnim {
             last: None,
             script: None,
             bars,
+            deadline: Duration::from_secs(600),
         }
     }
 
     /// Follow a scripted box (the window's place at `elapsed`) instead
-    /// of a real window.
-    pub fn scripted(mut self, path: Box<dyn Fn(Duration) -> WinBox>) -> Self {
+    /// of a real window, for exactly `duration`.
+    pub fn scripted(mut self, path: Box<dyn Fn(Duration) -> WinBox>, duration: Duration) -> Self {
         self.script = Some(path);
+        self.deadline = duration;
         self
     }
 }
 
 impl Animation for DragAnim {
-    /// A backstop: the chain ends a drag when the sheet is flat or the
-    /// window goes away — this only bounds a runaway.
+    /// For a drag, a backstop: the chain ends it when the drag ends —
+    /// this only bounds a runaway. For a scripted preview, its length.
+    /// (The preview's first version ran to the backstop: ten minutes of
+    /// a flat sheet over the focused window, and the drag watch stood
+    /// down the whole time.)
     fn duration(&self) -> Duration {
-        Duration::from_secs(600)
+        self.deadline
     }
 
     fn animated(&self) -> bool {

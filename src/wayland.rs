@@ -2184,7 +2184,8 @@ impl OverlayState {
             });
             let bars = self.sheet_bars();
             let anim = Box::new(
-                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px, bars).scripted(path),
+                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px, bars)
+                    .scripted(path, duration),
             );
             let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
             self.begin_anim(anim, notify)?;
