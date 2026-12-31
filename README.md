@@ -272,12 +272,17 @@ toward the viewer mid-flight). `[float]` and `[swap]` tables in
 SUPER+left button is Hyprland's own drag, untouched. The daemon
 *watches*: a focused floating window that moves with the pointer on it
 is being dragged — it is captured where it is, hidden under its sheet,
-and the sheet is told where the window is every frame until the window
-holds still for half a second, returns to flat, and the real window
-comes back under its last frame. No keybind, no config change: the
-compositor owns the grab and the release; the daemon only follows. A
-tiled window floats when grabbed, and that is an event
-(`changefloatingmode`), so the watch picks it up too.
+and the sheet is told where the window is every frame. The drag ends
+when the pointer leaves its grab point (the button came up), when the
+window is tiled again (a window that was tiled before the grab goes
+back to its tile on release), or when the sheet has been flat and
+still for a moment and a half; the real window comes back under the
+sheet's last frame. A hand that holds still mid-drag gets a flat sheet
+that picks up again on the next motion, with no second capture. No
+keybind, no config change: the compositor owns the grab and the
+release; the daemon only follows. A tiled window floats when grabbed,
+and that is an event (`changefloatingmode`), so the watch picks it up
+too.
 
 The cloth is **hyprimate's**, ported (`anim/dragcloth`,
 `resources/hyprimate/README.md` for what came from where): a 57×57

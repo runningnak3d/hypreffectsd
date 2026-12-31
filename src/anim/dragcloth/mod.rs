@@ -125,6 +125,15 @@ impl DragCloth {
     pub fn active(&self) -> bool {
         self.active
     }
+    /// The material the sheet is made of.
+    pub fn params(&self) -> MovementParams {
+        self.params
+    }
+    /// How long the window holds still before the sheet returns to
+    /// flat.
+    pub fn settle(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.settle_after)
+    }
     /// How long the window holds still before the sheet returns to
     /// flat (hyprimate: 0.5 s).
     pub fn set_settle(&mut self, quiet: std::time::Duration) {
@@ -138,7 +147,6 @@ impl DragCloth {
     }
 
     /// How long the window has held still, in seconds.
-    #[cfg(test)]
     pub fn quiet(&self) -> f64 {
         self.t - self.last_motion
     }

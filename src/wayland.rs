@@ -88,6 +88,11 @@ const DRAG_POLL_TILED: Duration = Duration::from_millis(50);
 /// count as a drag: one jump is a keyboard move or an animation, not a
 /// hand.
 const DRAG_MOVING_POLLS: u8 = 2;
+/// The pointer this far from its grab point means the button is up.
+const DRAG_RELEASE_PX: i32 = 8;
+/// A sheet flat and still for this long is released, pointer or no
+/// pointer motion.
+const DRAG_HOLD_SECS: f64 = 1.5;
 
 /// The focused window's last place, to notice a drag.
 struct DragWatch {
@@ -113,7 +118,14 @@ enum Drag {
     Capturing,
     /// The cloth follows the hidden window. `held` keeps the animation's
     /// answer socket open — nobody reads it.
-    Following { address: String, tex_id: u64, cloth: SharedCloth, _held: UnixStream },
+    Following {
+        address: String,
+        tex_id: u64,
+        cloth: SharedCloth,
+        /// Where the pointer holds the window, from its corner.
+        grab: [f32; 2],
+        _held: UnixStream,
+    },
 }
 
 impl Drag {
@@ -1964,6 +1976,11 @@ impl OverlayState {
             [bw as f32, bh as f32],
         ));
         let (notify, held) = UnixStream::pair().map_err(|e| format!("answer socket: {e}"))?;
+        let grab = self
+            .compositor
+            .pointer()
+            .map(|[px, py]| [px - win.rect.x as f32, py - win.rect.y as f32])
+            .unwrap_or([f32::NAN; 2]);
         self.begin_anim(anim, notify)?;
         self.storm_ws = Some(win.workspace.clone());
         self.storm_ws_emptied = false;
@@ -1979,7 +1996,7 @@ impl OverlayState {
             "drag: cloth on {address} ({}) at {:?}, settle {} ms",
             win.class, win.rect, c.settle_ms
         );
-        self.drag = Drag::Following { address: address.to_string(), tex_id: pending.tex_id, cloth, _held: held };
+        self.drag = Drag::Following { address: address.to_string(), tex_id: pending.tex_id, cloth, grab, _held: held };
         Ok(())
     }
 
@@ -1987,8 +2004,8 @@ impl OverlayState {
     /// window goes away, changes size, or the sheet is flat, the drag
     /// ends and the window comes back.
     fn tick_drag_follow(&mut self) {
-        let (address, cloth) = match &self.drag {
-            Drag::Following { address, cloth, .. } => (address.clone(), cloth.clone()),
+        let (address, cloth, grab) = match &self.drag {
+            Drag::Following { address, cloth, grab, .. } => (address.clone(), cloth.clone(), *grab),
             _ => return,
         };
         // The chain owns the window while this runs: the ledger's clock
@@ -2014,17 +2031,46 @@ impl OverlayState {
             self.end_drag("the window left this output");
             return;
         }
+        // A window that was tiled before the grab goes back to its tile
+        // when the button comes up: the drag is over.
+        if !win.floating {
+            self.end_drag("tiled again — released");
+            return;
+        }
+        // While the button is held, the window keeps the pointer at one
+        // offset from its corner. The pointer leaving that offset is the
+        // release — whatever the compositor has or has not done since.
+        if let Some([px, py]) = self.compositor.pointer() {
+            let off = px - win.rect.x as f32 - grab[0];
+            let off_y = py - win.rect.y as f32 - grab[1];
+            if off.abs() > DRAG_RELEASE_PX as f32 || off_y.abs() > DRAG_RELEASE_PX as f32 {
+                self.end_drag("released — the pointer left its grab point");
+                return;
+            }
+        }
+        let box_ = WinBox { x: win.rect.x as f64, y: win.rect.y as f64, w: win.rect.w as f64, h: win.rect.h as f64 };
         let mut cloth = cloth.borrow_mut();
         let was = cloth.window();
         if (win.rect.w as f64 - was.w).abs() > 0.5 || (win.rect.h as f64 - was.h).abs() > 0.5 {
-            drop(cloth);
-            self.end_drag("the window resized");
-            return;
+            // A resize under way: the sheet stretches with the window (the
+            // capture cannot be retaken while the window hides).
+            log::info!("drag: {} resized to {}×{}; the sheet follows", win.class, win.rect.w, win.rect.h);
         }
-        cloth.update_movement(WinBox { x: win.rect.x as f64, y: win.rect.y as f64, w: was.w, h: was.h });
         if cloth.finished() {
-            drop(cloth);
-            self.end_drag("the sheet is flat");
+            // The sheet went flat and stayed; the drag may not be over
+            // (a hand can hold still). Begin again from flat at the
+            // window's place, so motion resumes without a capture.
+            let (params, settle) = (cloth.params(), cloth.settle());
+            *cloth = DragCloth::begin(params, 0, box_);
+            cloth.set_settle(settle);
+        }
+        let quiet = cloth.quiet();
+        cloth.update_movement(box_);
+        drop(cloth);
+        // Flat, and nothing for a while: call it released, in case the
+        // pointer never moves again.
+        if quiet > DRAG_HOLD_SECS {
+            self.end_drag("flat and still — released");
         }
     }
 
@@ -2537,7 +2583,7 @@ pub fn run_session(
                                             // A tiled window was grabbed: it is
                                             // floating now, and about to move.
                                             if let Drag::Watch(Some(w)) = &mut state.drag
-                                                && w.address == address
+                                                && w.address.trim_start_matches("0x") == address
                                             {
                                                 w.floating = true;
                                                 w.poll = DRAG_POLL;
@@ -3084,6 +3130,17 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "effects": &crate::anim::close_effects(),
                 "hidden": state.hidden.iter().map(|(a, _)| a).collect::<Vec<_>>(),
                 "drag": state.drag.name(),
+                "drag_window": match &state.drag {
+                    Drag::Watch(Some(w)) => Some(w.address.clone()),
+                    Drag::Following { address, .. } => Some(address.clone()),
+                    _ => None,
+                },
+                "busy": {
+                    "anim": state.anim.is_some(),
+                    "capture": state.pending.is_some(),
+                    "close_chain": state.close_chain.is_some(),
+                    "morph": state.morph.is_some(),
+                },
                 "config": {
                     "path": crate::config::Config::path(),
                     "close": match crate::config::Config::load() {

@@ -90,8 +90,11 @@ impl Animation for DragAnim {
             let box_ = path(elapsed);
             self.cloth.borrow_mut().update_movement(box_);
         }
-        if !elapsed.is_zero() && !self.cloth.borrow_mut().advance(dt.as_secs_f64()) {
-            return false;
+        if !elapsed.is_zero() {
+            // `false` = the sheet went flat and settled. That is not the
+            // drag's end (a hand can hold still): the chain decides, and
+            // until then the flat sheet stands in for the window.
+            let _ = self.cloth.borrow_mut().advance(dt.as_secs_f64());
         }
         let world = self.cloth.borrow().sample_vertices().0;
         project_into(&world, &mut self.sheet);
