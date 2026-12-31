@@ -11,7 +11,16 @@ placeholder holds their tile so the layout never moves.
 
 | the tornado | the lava melt |
 |---|---|
-| ![the tornado close: the window corkscrews into a funnel drain while streamers swirl](docs/tornado.gif) | ![the lava melt close: the window chars, stretches and drips into the pool while flames rise off the crust — confined to the dying window's own tile](docs/melt.gif) |
+| ![the tornado close: the window corkscrews into a funnel drain while streamers swirl](docs/tornado.gif) | ![the lava melt close: the window drips and is pulled down into the pool in long sheets while flames rise off the crust](docs/melt.gif) |
+| **the portal** (Burn-My-Windows' own) | **fire** (Burn-My-Windows' own) |
+| ![the portal close: the window is sucked toward its centre, then a green swirling portal holds alone and closes](docs/portal.gif) | ![the fire close: a burn front sweeps down the window, the flames cool to embers and fade](docs/fire.gif) |
+| the tidal wave | |
+| ![the tidal close: a breaking wave sweeps across the window and drains](docs/tidal.gif) | |
+
+Every GIF but the tornado is rendered by the headless rig
+(`debugrender`) on its procedural dark window — live uniforms, true
+colours, real-time pacing — so a README never shows a frame the
+desktop would not.
 
 ```
 SUPER+Q       →  capture → cloth sheet (pixel-identical) → ghost placeholder
@@ -140,12 +149,44 @@ one — the geometry *is* the neighbor logic.
 
 ## The portal
 
-The fourth close style (`portal` on the socket). A green swirling
-portal snaps open in the center of the closing window, the window
-scales down, squishes and tilts into it during the first third of a
-second, the portal swirls alone, then elastically snaps shut. Ported
-from [Burn-My-Windows](https://github.com/Schneegans/Burn-My-Windows)'s
-portal effect (GPL-3.0-or-later, same license since `014259e`).
+The fourth close style (`portal` on the socket) — **Burn-My-Windows'
+own Portal, not a re-imagining of it**: their `portal.frag` is compiled
+at build time (see [Library effects](#library-effects)) and runs on
+their timeline. A green swirling portal snaps open in the centre of
+the closing window over 0.4 s while the window is sucked into it over
+0.35 s — scaled, squished, tilted and faded — then the portal swirls
+alone and closes over the last 0.4 s of the duration. At the default
+1250 ms the hold is just under half a second; `hypreffectsd portal
+4000` gives it three. The earlier hand port (eat-from-the-edges, a
+25 % portal, fraction-based pacing) is gone from the close path.
+
+---
+
+## Library effects
+
+`resources/bmw/` holds Burn-My-Windows' shaders, copied unchanged from
+upstream at the commit in `UPSTREAM_SHA` (GPL-3.0-or-later, © Simon
+Schneegans). `build/bmw.rs` compiles them during `cargo build` — no
+hand translation:
+
+1. `common.glsl` + `<nick>.frag` is resolved to its GNOME variant.
+2. Shimmed into the GLSL naga's front end takes: every plain uniform
+   collected into **one** binding-0 block (the host's `hx_rect` /
+   `hx_out` leading it at fixed offsets, bools as floats behind
+   `#define`s), the sampler split into a texture at binding 1 and a
+   sampler at binding 2 — which is the existing bind-group layout.
+3. Parsed, validated, written back out as WGSL with the host's vertex
+   stage appended, then **re-parsed by naga's WGSL front end** so a
+   module only the GLSL path likes fails the build.
+4. The block's member offsets — naga's layout is tight, *not* OpenGL's
+   std140 — are read from the compiled module and emitted as constants
+   (`crate::bmw::fire::U_SCALE` …).
+
+Ported so far, at BMW's schema defaults: **Fire** and **Portal**. The
+uniform ring slot is 512 B so any of their blocks fits; `EffectAnim`
+(`src/anim/effect.rs`) fills the block from the constants. Adding an
+effect is its `.frag`, a constructor that sets its uniforms, and a name
+in `anim::close_effect`.
 
 ---
 
@@ -174,7 +215,16 @@ o.bind("SUPER Q", "Effect close",
        "~/Work/hypreffectsd/target/release/hypreffectsd close")
 o.bind("SUPER + CTRL Q", "Effect lava close",
        "~/Work/hypreffectsd/target/release/hypreffectsd lava")
+o.bind("SUPER + ALT Q", "Effect tidal close",
+       "~/Work/hypreffectsd/target/release/hypreffectsd tidal")
+o.bind("SUPER + SHIFT + CTRL Q", "Effect portal close",
+       "~/Work/hypreffectsd/target/release/hypreffectsd portal")
 ```
+
+`fire` is on the socket and the CLI (`hypreffectsd fire [ms]`) and has
+no keybind yet. `hypreffectsd preview <effect> [ms]` plays any close
+effect over the focused window **without closing it** — for judging
+before binding.
 
 Requires: a wlroots-style compositor with layer-shell +
 `zwlr_screencopy_v1` (Hyprland ✓), Vulkan, and — for the window
@@ -194,7 +244,10 @@ hypreffectsd lava                  # lava close: pool + melt + flames
 hypreffectsd lava 3000             # slower melt — easier to read
 hypreffectsd tidal                 # tidal close: the wave washes across
 hypreffectsd tidal 5000            # slower wave
-hypreffectsd portal                # portal close: green swirl eats the window
+hypreffectsd portal                # BMW's Portal: 1250ms by default
+hypreffectsd portal 4000           # a long hold — easier to judge
+hypreffectsd fire                  # BMW's Fire: 1500ms by default
+hypreffectsd preview fire          # Fire over the focused window; nothing is closed
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
                                    # PPM output — no daemon, no windows)
@@ -210,6 +263,7 @@ JSON shapes (newline-delimited, one request per connection):
 
 ```json
 {"Close": {"duration_ms": 2000, "effect": "tidal"}}
+{"Preview": {"effect": "fire"}}
 {"Puddle": {"duration_ms": 20000}}
 {"Flash": {"duration_ms": 200, "color": [0.33, 0.67, 0.85]}}
 ```
@@ -351,6 +405,27 @@ Default close duration is 2000ms (`default_close_duration_ms` in
   file brings the placeholder back: transparent, but blurred and
   bordered. The placeholder can also hold focus (that is how it keeps
   the tile), so `close` refuses to storm it — nothing real is focused.
+- **The compositor seam.** The engine knows nothing about Hyprland.
+  Everything a compositor is asked to do — focused window and its
+  geometry, close-with-verify, park in the silo, hand focus around,
+  keep the placeholder invisible, and the events it volunteers — goes
+  through `trait Compositor` in the daemon's own vocabulary
+  (`src/compositor/`), with `Capabilities` saying what a compositor can
+  do and each request refusing what the current one cannot back. One
+  implementation today (`compositor/hypr.rs`); a test fails the build if
+  any other module says `hypr::` or shells out to `hyprctl`. A second
+  compositor is an added file, not a rewrite. What the seam does not
+  buy: a compositor that gives an outside process no way to learn
+  window geometry or close by address gives the effects nothing to
+  close.
+- **The close chain never dispatches blind.** The compositor's close
+  acts on the *focused* window, so every dispatch passes one gate: a
+  fresh query says the focused window's class is the target's. A chain
+  that cannot make that true within 600 ms cancels and closes nothing.
+  A window still alive 200 ms after the close is watched for up to 2 s
+  — an emulator stopping a game takes seconds — with the pour paused
+  meanwhile, instead of the effect being cancelled and a second close
+  queued into the app.
 
 ---
 
@@ -358,7 +433,7 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 
 - [x] overlay, capture, tornado, close/stash/open lifecycle
 - [x] genie corkscrew close (resident ghost hold, workspace scoping)
-- [x] invisible placeholders (CSD + chrome rules)
+- [x] invisible placeholders (CSD + chrome rules, re-registered on reload)
 - [x] **lava** — pool + climbing melt line + flames, per-window
       confined (see the GIF at the top)
 - [x] lava pool look-dev — dark crust rafts, glowing seams, blisters,
@@ -367,13 +442,23 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       drowning the window in foam, then drains (direction rule: enters
       from the wider gap — two windows wash in from the neighbor's
       side, per-window confined)
-- [x] **portal** — swirling green portal opens in the window center,
-      the window shrinks/tilts into it, snaps shut (ported from
-      Burn-My-Windows after the GPL relicense)
-- [ ] lava polish — flame/cool-down timing is tunable, per-column
-      drips at the melt line are drawn but not yet falling
-- [ ] tidal polish — crest curl tuning, undertow (content dragged
-      backward into the wave), foam persistence on the far edge
+- [x] **library effects** — Burn-My-Windows' shaders compiled at build
+      time: Fire and Portal at their defaults; `preview` plays any
+      effect over a window without closing it
+- [x] **compositor seam** — one trait between the engine and Hyprland,
+      with capabilities and a test that keeps it that way
+- [x] mesh piece ranges guarded (three pieces once drew their
+      neighbours through the wrong shader), close chain never dispatches
+      onto an unverified window, slow closers get a grace period
+- [ ] the rest of the library — BMW's other 31 effects, each a
+      `.frag` and a constructor
+- [ ] per-action effect lists with a `random` pick (a TOML config)
+- [ ] hide-morph-reveal choreography: float/unfloat and tile moves as
+      `WinWin` effects, cloth re-authored natively
+- [ ] workspace transitions (freeze → switch → capture → animate)
+- [ ] open — new windows materialize, behind a flag and a failsafe
+- [ ] lava polish — Brian's list; the melt is the real shader's since
+      the mesh fix and has not been judged yet
 - [ ] genie-open — new windows materialize with the reverse storm
 - [ ] multi-output, dmabuf zero-copy capture
 - [ ] a focus/address plugin so closes never depend on compositor focus
