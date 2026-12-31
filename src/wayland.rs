@@ -1775,6 +1775,10 @@ impl OverlayState {
         }
         self.storm_ws = storm_ws;
         self.after_anim = Some(AnimAfter::Reveal { parts: after });
+        // The chain is over: the glide's end reveals. Left in place, the
+        // record held the drag watch down for good after the first morph
+        // (and kept the loop waking at the chain's beat forever).
+        self.morph = None;
     }
 
     /// The chain cannot go on: reveal whatever it hid, clear the
