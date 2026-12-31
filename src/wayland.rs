@@ -73,6 +73,25 @@ const TRANSPARENT: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
 /// Give up on a capture if the compositor hasn't answered by then.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Close-chain pacing. The ghost's split animates the target into a new
+/// tile; closes issued mid-layout-animation silently no-op (observed 0/3
+/// landings at ~120 ms), so the chain waits this long before its first
+/// compositor query.
+const CHAIN_SETTLE: Duration = Duration::from_millis(300);
+/// One compositor query per chain tick, at most this often.
+const CHAIN_TICK: Duration = Duration::from_millis(100);
+/// Give up on the placeholder tiling after this and close without it.
+const CHAIN_GHOST_GIVE_UP: Duration = Duration::from_millis(1200);
+/// Without a placeholder there is nothing to refocus against. If the
+/// target is not the focused window by this long after losing it, the
+/// storm is cancelled rather than a neighbour closed.
+const CHAIN_FOCUS_GRACE: Duration = Duration::from_millis(600);
+/// A second close this long after an unanswered first one.
+const CHAIN_RESEND: Duration = Duration::from_millis(400);
+/// How long a target gets to die after the close before the storm is
+/// cancelled. An emulator stopping a game takes seconds.
+const CHAIN_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
 /// Why a wayland session ended. The daemon reconnects on anything but
 /// [`LoopExit::Shutdown`].
 #[derive(Debug)]
@@ -259,6 +278,18 @@ pub(crate) struct OverlayState {
     /// by `main`; everything here goes through the trait.
     compositor: Box<dyn Compositor>,
 }
+/// How the ghost-close chain stands. See `tick_close_chain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainPhase {
+    /// Waiting for the placeholder to map and tile.
+    AwaitGhost,
+    /// No placeholder: the target must be the focused window before any
+    /// close goes out.
+    AwaitFocus,
+    /// The close is out; watching for the death.
+    CloseSent,
+}
+
 /// Ghost-close chain state (see execute_close).
 struct CloseChain {
     address: String,
@@ -266,8 +297,20 @@ struct CloseChain {
     /// The target's post-split rect (for direction-based refocus).
     rect: Rect,
     started: Instant,
-    checks: u8,
+    /// Last compositor query (rate-limited to one per CHAIN_TICK).
     last: Instant,
+    phase: ChainPhase,
+    /// When the close was dispatched.
+    close_at: Option<Instant>,
+    /// One re-dispatch is allowed, for a first one the bridge may have
+    /// dropped without a trace.
+    resent: bool,
+    /// The sheet's age when the hold began: while the target is still
+    /// alive, the pour is paused where it was, not restarted.
+    hold_elapsed: Option<Duration>,
+    /// Since when the chain has been waiting for the target to be the
+    /// focused window (no placeholder).
+    focus_wait: Option<Instant>,
 }
 
 impl OverlayState {
@@ -557,138 +600,229 @@ impl OverlayState {
         }
     }
 
-    /// Advance the close chain: once the ghost is mapped and tiled
-    /// (discovered via a clients query — one blocking check per tick,
-    /// capped), kill the target; the ghost holds the exact footprint
-    /// from that instant, so nothing reflows during the pour. If the
-    /// ghost never shows up, fall back to the proven kill-under-sheet.
+    /// Advance the close chain. Three phases, one compositor query per
+    /// tick, nothing blocking:
+    ///
+    /// 1. `AwaitGhost` — the placeholder maps and tiles (≥300 ms: its
+    ///    split animates the target into a new tile, and closes issued
+    ///    mid-layout-animation silently no-op — observed 0/3 landings at
+    ///    ~120 ms). Then focus is handed back to the target and the close
+    ///    goes out. If the ghost never tiles, or the handoff fails and it
+    ///    is torn down, the chain degrades to `AwaitFocus`.
+    /// 2. `AwaitFocus` — no ghost. THE CRITICAL STEP: the compositor's
+    ///    close acts on the FOCUSED window (verified empirically — a
+    ///    fired close with the ghost focused killed the ghost instead,
+    ///    releasing the tile and bouncing the view). So the target must
+    ///    be the focused window — checked by class on a fresh query —
+    ///    before anything is dispatched. If it is not within the grace
+    ///    period, the storm is cancelled; a neighbour is never closed.
+    /// 3. `CloseSent` — the close is out and the usual 200 ms wait saw the
+    ///    window still alive. The chain watches, one query per tick, and
+    ///    the pour is PAUSED where it was meanwhile. On its death Hyprland
+    ///    refocuses within the workspace — the ghost is the only candidate
+    ///    and takes focus — the view never moves, and the pour resumes.
+    ///    Slow closers get a grace period: an emulator stopping a game
+    ///    takes seconds, and the old 2 × 200 ms blocking wait read that as
+    ///    "survived", cancelled the effect and queued a second close into
+    ///    the app (rpcs3, twice, Dec 30). One re-dispatch covers a first
+    ///    one the bridge may have dropped. Windows that die within the
+    ///    usual wait never reach this phase — their close is exactly what
+    ///    it was before.
     fn tick_close_chain(&mut self) {
-        // Copy the chain's identity out so `self` can be mutated freely
-        // below (ghost teardown, anim cancel).
-        let (address, class, target_rect, age) = {
-            let Some(chain) = self.close_chain.as_mut() else { return };
-            let age = chain.started.elapsed();
-            // First attempt at 300ms: the ghost's split just animated
-            // the target into a new tile, and closes issued mid-layout
-            // animation silently no-op (observed 0/3 landings at
-            // ~120ms). Let the layout settle first.
-            if age < Duration::from_millis(300)
-                || chain.last.elapsed() < Duration::from_millis(100)
-            {
+        // While the target lingers, the pour stays paused where it was:
+        // re-pin time on every tick, before the query rate limit below.
+        if let Some(held) = self
+            .close_chain
+            .as_ref()
+            .filter(|c| c.phase == ChainPhase::CloseSent)
+            .and_then(|c| c.hold_elapsed)
+        {
+            self.anim_start = Instant::now() - held;
+        }
+        let Some(chain) = self.close_chain.as_mut() else { return };
+        if chain.last.elapsed() < CHAIN_TICK {
+            return;
+        }
+        chain.last = Instant::now();
+        let address = chain.address.clone();
+        let class = chain.class.clone();
+        let target_rect = chain.rect;
+        let age = chain.started.elapsed();
+        let phase = chain.phase;
+        let focus_wait = chain.focus_wait.map(|t| t.elapsed());
+
+        // -- 3. the close is out: watch for the death ----------------------
+        if phase == ChainPhase::CloseSent {
+            let Some(close_at) = self.close_chain.as_ref().and_then(|c| c.close_at) else {
+                return;
+            };
+            if self.compositor.window_by_address(&address).is_err() {
+                self.finish_close_chain();
                 return;
             }
-            chain.last = Instant::now();
-            chain.checks += 1;
-            (chain.address.clone(), chain.class.clone(), chain.rect.clone(), age)
-        };
-
-        let mapped = self.ghosts.iter().any(|g| !g.resident && g.mapped);
-        let storm_ws = self.storm_ws.clone();
-        let resident_addrs: Vec<String> = self
-            .ghosts
-            .iter()
-            .filter(|g| g.resident)
-            .filter_map(|g| g.address.clone())
-            .collect();
-        let ghost_on_ws = if mapped {
-            self.compositor.newest_window_by_class(GHOST_APP_ID).filter(|w| {
-                !resident_addrs.contains(&w.address)
-                    && Some(&w.workspace) == storm_ws.as_ref()
-            })
-        } else {
-            None
-        };
-
-        if let Some(w) = ghost_on_ws {
-            if let Some(g) = self
-                .ghosts
-                .iter_mut()
-                .find(|g| !g.resident && g.mapped)
+            let waited = close_at.elapsed();
+            if waited >= CHAIN_CLOSE_GRACE {
+                log::error!(
+                    "close: {address} still present {} ms after the close; cancelling storm",
+                    waited.as_millis()
+                );
+                self.cancel_close_chain(format!("could not close {address}"));
+                return;
+            }
+            if !self.close_chain.as_ref().is_some_and(|c| c.resent)
+                && waited >= CHAIN_RESEND
             {
-                g.address = Some(w.address.clone());
-            }
-            log::info!("close: ghost {} holds the tile; vanishing target", w.address);
-            // THE CRITICAL STEP: `close` ignores addresses and closes
-            // the FOCUSED window (verified empirically — a fired
-            // close{target} with the ghost focused killed the ghost
-            // instead, releasing the tile and bouncing the view to the
-            // previous workspace). So: hand focus BACK to the target —
-            // it is adjacent by construction (the ghost split its
-            // tile) — and verify the handoff before killing anything.
-            let dir = direction_between(&w.rect, &target_rect);
-            let _ = self.compositor.focus_direction(&dir);
-            let focused_target =
-                self.compositor.focused_window().map(|f| f.class == class).unwrap_or(false);
-            if !focused_target {
-                // Could not refocus the target: destroy the ghost and
-                // degrade to kill-under-sheet (focus falls back to the
-                // target on the ghost's unmap).
-                log::warn!("close: could not refocus target; destroying ghost");
-                self.destroy_ghost();
-            }
-            // Kill the focused target (verified + retried). On its
-            // death Hyprland refocuses within the workspace — the
-            // ghost is the only candidate and takes focus — the view
-            // never moves.
-            for _ in 0..2 {
+                log::warn!(
+                    "close: no answer from {address} {} ms after the close; dispatching again",
+                    waited.as_millis()
+                );
                 let _ = self.compositor.close_window(&address);
-                if wait_for_window(self.compositor.as_ref(), &address, None) {
-                    break;
-                }
-                log::warn!("close: target {} survived; retrying", address);
-            }
-            let still = self.compositor.window_by_address(&address).is_ok();
-            if still {
-                log::error!("close: {} still tiled after retries; cancelling storm", address);
-                self.close_chain = None;
-                let notify = self.stop_anim();
-                if let Some(s) = notify {
-                    api::respond(&s, &api::err_response(&format!("could not close {address}")));
-                }
-                return;
-            }
-            // Aftercare: make sure the view is on the storm's
-            // workspace (the refocus fallback bounces on empty — rare
-            // now that the ghost takes focus, but verified anyway).
-            if let Some(ws) = &storm_ws {
-                if self.compositor.view_workspace().ok().as_deref() != Some(ws.as_str()) {
-                    for _ in 0..3 {
-                        let _ = self.compositor.focus_workspace(ws);
-                        std::thread::sleep(Duration::from_millis(30));
-                        if self.compositor.view_workspace().ok().as_deref() == Some(ws.as_str()) {
-                            break;
-                        }
-                    }
+                if let Some(c) = self.close_chain.as_mut() {
+                    c.resent = true;
                 }
             }
-            self.close_chain = None;
             return;
         }
 
-        if age > Duration::from_millis(1200) {
-            log::warn!("close: ghost never tiled; falling back to kill-under-sheet");
-            let _ = self.compositor.close_window(&address);
-            if let Some(ws) = &storm_ws {
-                let _ = self.compositor.focus_workspace(ws);
-            }
-            let ok = wait_for_window(self.compositor.as_ref(), &address, None);
-            if !ok {
-                log::warn!("close: target {} survived the fallback vanish", address);
-            }
-            if let Some(ws) = &storm_ws {
-                for _ in 0..3 {
-                    let _ = self.compositor.focus_workspace(ws);
-                    std::thread::sleep(Duration::from_millis(30));
-                    if self.compositor.view_workspace().ok().as_deref() == Some(ws.as_str()) {
-                        break;
-                    }
+        // The settle wait is for the ghost's split animating the target
+        // into its new tile; a chain that never had a ghost has no layout
+        // animation to wait out.
+        if age < CHAIN_SETTLE && phase == ChainPhase::AwaitGhost {
+            return;
+        }
+
+        // -- 1. with a ghost: wait for it to tile, hand focus back ----------
+        if phase == ChainPhase::AwaitGhost {
+            let mapped = self.ghosts.iter().any(|g| !g.resident && g.mapped);
+            let storm_ws = self.storm_ws.clone();
+            let resident_addrs: Vec<String> = self
+                .ghosts
+                .iter()
+                .filter(|g| g.resident)
+                .filter_map(|g| g.address.clone())
+                .collect();
+            let ghost_on_ws = if mapped {
+                self.compositor.newest_window_by_class(GHOST_APP_ID).filter(|w| {
+                    !resident_addrs.contains(&w.address)
+                        && Some(&w.workspace) == storm_ws.as_ref()
+                })
+            } else {
+                None
+            };
+            if let Some(w) = ghost_on_ws {
+                if let Some(g) = self
+                    .ghosts
+                    .iter_mut()
+                    .find(|g| !g.resident && g.mapped)
+                {
+                    g.address = Some(w.address.clone());
                 }
+                log::info!("close: ghost {} holds the tile; vanishing target", w.address);
+                // Hand focus BACK to the target — it is adjacent by
+                // construction (the ghost split its tile) — and verify the
+                // handoff before killing anything.
+                let dir = direction_between(&w.rect, &target_rect);
+                let _ = self.compositor.focus_direction(&dir);
+                if self.target_is_focused(&class) {
+                    self.dispatch_close(&address);
+                    return;
+                }
+                log::warn!("close: could not refocus target; destroying ghost");
+                self.destroy_ghost();
+                self.enter_await_focus();
+                return;
             }
-            self.destroy_ghost();
-            self.close_chain = None;
+            if age > CHAIN_GHOST_GIVE_UP {
+                log::warn!("close: ghost never tiled; closing under the sheet without it");
+                self.destroy_ghost();
+                self.enter_await_focus();
+            }
+            return;
+        }
+
+        // -- 2. no ghost: the target must be focused, then close ------------
+        if self.target_is_focused(&class) {
+            self.dispatch_close(&address);
+            return;
+        }
+        if focus_wait.is_some_and(|w| w >= CHAIN_FOCUS_GRACE) {
+            log::error!(
+                "close: {address} is not the focused window {} ms after the placeholder went away; cancelling storm — nothing unverified gets closed",
+                focus_wait.map(|w| w.as_millis()).unwrap_or(0)
+            );
+            self.cancel_close_chain(format!("could not focus {address} to close it"));
         }
     }
 
+    /// Is the target — by class — the focused window right now? A fresh
+    /// query every time: this is the gate every close dispatch passes
+    /// through, because the compositor's close acts on focus.
+    fn target_is_focused(&self, class: &str) -> bool {
+        self.compositor
+            .focused_window()
+            .map(|f| f.class == class)
+            .unwrap_or(false)
+    }
+
+    /// Dispatch the close. The usual wait (10 × 20 ms, blocking — safe,
+    /// the sheet covers the window) is the whole story for a window that
+    /// dies on time; one that is still there after it moves the chain to
+    /// watching, with the pour paused where it is.
+    fn dispatch_close(&mut self, address: &str) {
+        let _ = self.compositor.close_window(address);
+        if wait_for_window(self.compositor.as_ref(), address, None) {
+            self.finish_close_chain();
+            return;
+        }
+        log::warn!(
+            "close: {address} still present 200 ms after the close; pausing the pour and watching"
+        );
+        if let Some(c) = self.close_chain.as_mut() {
+            c.phase = ChainPhase::CloseSent;
+            c.close_at = Some(Instant::now());
+            c.hold_elapsed = Some(self.anim_start.elapsed());
+            c.last = Instant::now();
+        }
+    }
+
+    /// No placeholder to refocus against any more: verify focus on the
+    /// target directly on the next ticks.
+    fn enter_await_focus(&mut self) {
+        if let Some(c) = self.close_chain.as_mut() {
+            c.phase = ChainPhase::AwaitFocus;
+            c.focus_wait = Some(Instant::now());
+            c.last = Instant::now();
+        }
+    }
+
+    /// The target is dead. Aftercare: make sure the view is on the storm's
+    /// workspace (the refocus fallback bounces on empty — rare now that
+    /// the ghost takes focus, but verified anyway), then the chain is done.
+    fn finish_close_chain(&mut self) {
+        let storm_ws = self.storm_ws.clone();
+        if let Some(ws) = &storm_ws
+            && self.compositor.view_workspace().ok().as_deref() != Some(ws.as_str())
+        {
+            for _ in 0..3 {
+                let _ = self.compositor.focus_workspace(ws);
+                std::thread::sleep(Duration::from_millis(30));
+                if self.compositor.view_workspace().ok().as_deref() == Some(ws.as_str()) {
+                    break;
+                }
+            }
+        }
+        self.close_chain = None;
+    }
+
+    /// The close could not happen (or not verifiably): the storm is
+    /// cancelled and the client told. The window stays put.
+    fn cancel_close_chain(&mut self, why: String) {
+        self.close_chain = None;
+        let notify = self.stop_anim();
+        if let Some(s) = notify {
+            api::respond(&s, &api::err_response(&why));
+        }
+    }
 
     fn stop_anim(&mut self) -> Option<UnixStream> {
         self.anim = None;
@@ -1141,40 +1275,28 @@ impl OverlayState {
         //    kills the target and the ghost inherits the exact
         //    footprint: nothing reflows until the storm ends. Any
         //    failure falls back to the proven kill-under-sheet.
-        let ghost_ok = self.map_ghost(qh).is_ok();
-        if ghost_ok {
-            self.close_chain = Some(CloseChain {
-                address: address.clone(),
-                class,
-                rect,
-                started: Instant::now(),
-                checks: 0,
-                last: Instant::now(),
-            });
-            self.after_anim = Some(AnimAfter::Drop { address: address.clone(), tex_id: pending.tex_id });
-            return Ok(());
-        }
-        // 2b. Fallback: kill under the sheet — verified, one retry.
-        log::warn!("close: ghost unavailable; killing under the sheet");
-        let mut gone = self.compositor.close_window(&address).is_ok()
-            && wait_for_window(self.compositor.as_ref(), &address, None);
-        if !gone {
-            log::warn!("close: {address} survived the close; retrying");
-            gone = self.compositor.close_window(&address).is_ok()
-                && wait_for_window(self.compositor.as_ref(), &address, None);
-        }
-        if !gone {
-            let e = format!("could not vanish window {address}");
-            log::warn!("close: {e}; cancelling storm (window stays put)");
-            let notify = self.stop_anim();
-            if let Some(s) = notify {
-                api::respond(&s, &api::err_response(&e));
-            }
-            return Err(e);
-        }
-        // 3. The window is already gone — the storm's end only drops
-        //    the capture texture (no silo record exists in close).
-        self.after_anim = Some(AnimAfter::Drop { address, tex_id: pending.tex_id });
+        // 2b. No placeholder available (xdg_wm_base missing): the chain
+        // closes under the sheet without one — the target still has to
+        // be the focused window, checked on the chain's own ticks.
+        let phase = if self.map_ghost(qh).is_ok() {
+            ChainPhase::AwaitGhost
+        } else {
+            log::warn!("close: ghost unavailable; closing under the sheet without it");
+            ChainPhase::AwaitFocus
+        };
+        self.close_chain = Some(CloseChain {
+            address: address.clone(),
+            class,
+            rect,
+            started: Instant::now(),
+            last: Instant::now(),
+            phase,
+            close_at: None,
+            resent: false,
+            hold_elapsed: None,
+            focus_wait: (phase == ChainPhase::AwaitFocus).then(Instant::now),
+        });
+        self.after_anim = Some(AnimAfter::Drop { address: address.clone(), tex_id: pending.tex_id });
         Ok(())
     }
 
