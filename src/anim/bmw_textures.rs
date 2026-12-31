@@ -22,9 +22,13 @@ pub fn png(nick: &str) -> Option<&'static [u8]> {
     IMAGES.iter().find(|(n, _)| *n == nick).map(|(_, b)| *b)
 }
 
+
 /// Decode an effect's image to RGBA8 rows, top row first — the same
 /// orientation as the window capture.
-pub fn decode(nick: &str) -> Option<Result<(Vec<u8>, [u32; 2]), String>> {
+/// RGBA8 rows, top row first, and the size.
+pub type Decoded = (Vec<u8>, [u32; 2]);
+
+pub fn decode(nick: &str) -> Option<Result<Decoded, String>> {
     let bytes = png(nick)?;
     Some(
         image::load_from_memory(bytes)

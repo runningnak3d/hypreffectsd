@@ -441,7 +441,7 @@ fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>, Vec<String>) {
                 );
             }
             body.push_str(&line);
-            body.push_str("\n");
+            body.push('\n');
         }
     }
     // Host adaptations to the resolved GNOME prelude, each anchored to
