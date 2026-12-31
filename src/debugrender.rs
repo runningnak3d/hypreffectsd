@@ -200,11 +200,11 @@ pub fn run(style: &str, progress: f32, t: f32, duration: f32, out: &Path) -> i32
     let mut slot_bytes = [0u8; UNIFORM_SLOT];
     if let Some(effect) = library {
         let subject = Subject { rect: rect_px, buffer: buffer_px, fullscreen: false };
-        let mut effect_anim: Box<dyn Animation> = match effect {
-            e if e == crate::bmw::FIRE => Box::new(EffectAnim::fire(capture.clone(), subject, dur, 0.0)),
-            e if e == crate::bmw::PORTAL => Box::new(EffectAnim::portal(capture.clone(), subject, dur, [0.0, 0.0])),
-            _ => Box::new(EffectAnim::fire(capture.clone(), subject, dur, 0.0)),
-        };
+        let name = crate::bmw::effect(effect).expect("ported effect").0;
+        let mut effect_anim: Box<dyn Animation> = Box::new(
+            EffectAnim::port(name, capture.clone(), subject, Some(dur))
+                .unwrap_or_else(|| panic!("{name} is ported but has no defaults")),
+        );
         let mut ops = Vec::new();
         if effect_anim.frame(&mut ops, Duration::from_secs_f32(t)) {
             if let Some(crate::gpu::DrawOp::Effect { uniforms, .. }) = ops.first() {

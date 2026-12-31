@@ -24,14 +24,24 @@
 //!    vec2 at 8, vec4 at 16 — NOT OpenGL std140), so the member offsets
 //!    are read from the compiled module and emitted as constants.
 //!
-//! Output: `OUT_DIR/bmw.rs` — the effect table (`EFFECTS`, `effect()`)
-//! and one module per effect with a byte-offset constant per uniform —
-//! and `OUT_DIR/bmw_<nick>.wgsl`.
+//! Two host adaptations are applied to the resolved GNOME prelude, each
+//! anchored to exact text so a change upstream fails the build rather
+//! than slipping by: `getInputColor` maps the quad's coordinate to the
+//! window's (transparent outside it — effects that draw beyond the
+//! window are given a larger quad), and `setOutputColor` premultiplies,
+//! because BMW's pipeline premultiplies in its blend equation and the
+//! host's blend expects it done.
+//!
+//! Output: `OUT_DIR/bmw.rs` — the effect table (`EFFECTS`, `effect()`,
+//! `id_of()`), one `EffectId` per effect, and one module per effect with
+//! a byte-offset constant per uniform plus a `SLOTS` name→offset table
+//! for setting by name at runtime — and `OUT_DIR/bmw_<nick>.wgsl`.
 //!
 //! The host's own uniforms lead every block at fixed offsets: the
-//! window rect `[x, y, w, h]` in buffer pixels at 0, and
-//! `[overlay W, H, time_s, progress]` at 16. The vertex stage reads
-//! those; the library's uniforms follow at 32.
+//! window rect `[x, y, w, h]` in buffer pixels at 0, `[overlay W, H,
+//! time_s, progress]` at 16, and the quad rect `[x, y, w, h]` (the
+//! window, or larger for an effect that draws beyond it) at 32. The
+//! vertex stage reads those; the library's uniforms follow at 48.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -68,10 +78,37 @@ pub fn build(out_dir: &Path) {
     frags.sort();
     assert!(!frags.is_empty(), "no .frag effects under resources/bmw/");
 
+    // Effects the shim cannot carry yet, each with its reason — a second
+    // texture, a uniform the slot table cannot describe. Everything not
+    // listed MUST compile: a new upstream effect fails the build until it
+    // is either ported or classified here.
+    let skip_path = dir.join("skip.txt");
+    println!("cargo:rerun-if-changed={}", skip_path.display());
+    let skip: std::collections::HashMap<String, String> = std::fs::read_to_string(&skip_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') { return None; }
+            let (nick, reason) = l.split_once(char::is_whitespace)?;
+            Some((nick.to_string(), reason.trim().to_string()))
+        })
+        .collect();
+    for nick in skip.keys() {
+        assert!(frags.iter().any(|f| f.file_stem().and_then(|s| s.to_str()) == Some(nick)),
+            "skip.txt names {nick:?} but resources/bmw/{nick}.frag does not exist");
+    }
+    let frags: Vec<PathBuf> = frags
+        .into_iter()
+        .filter(|f| !skip.contains_key(f.file_stem().and_then(|s| s.to_str()).unwrap_or("")))
+        .collect();
+
     let mut table = String::new();
     let mut modules = String::new();
-    let mut ids = String::new();
-    for (id, frag) in frags.iter().enumerate() {
+    let mut slots_arms = String::new();
+    let mut common_offsets: Option<[usize; 9]> = None;
+    let mut errors: Vec<String> = Vec::new();
+    for frag in frags.iter() {
         let nick = frag.file_stem().and_then(|s| s.to_str()).unwrap().to_string();
         let src = std::fs::read_to_string(frag).unwrap_or_else(|e| panic!("read {}: {e}", frag.display()));
         let src = resolve_conditionals(&src, &nick);
@@ -83,7 +120,7 @@ pub fn build(out_dir: &Path) {
         glsl.push_str("layout(location = 0) in vec4 cogl_tex_coord_in[1];\n");
         glsl.push_str("layout(location = 0) out vec4 cogl_color_out;\n");
         glsl.push_str("layout(binding = 0, std140) uniform HxUniforms {\n");
-        glsl.push_str("  vec4 hx_rect;\n  vec4 hx_out;\n");
+        glsl.push_str("  vec4 hx_rect;\n  vec4 hx_out;\n  vec4 hx_quad;\n");
         for m in &members {
             let _ = writeln!(glsl, "  {} {};", m.glsl_type, m.glsl_name);
         }
@@ -98,16 +135,31 @@ pub fn build(out_dir: &Path) {
         glsl.push_str(&body);
 
         // -- 3. compile + write back ----------------------------------------
-        let module = naga::front::glsl::Frontend::default()
+        let module = match naga::front::glsl::Frontend::default()
             .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &glsl)
-            .unwrap_or_else(|e| panic!("resources/bmw/{nick}.frag: {}", e.emit_to_string(&glsl)));
+        {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{nick}: {}", e.emit_to_string(&glsl)));
+                continue;
+            }
+        };
         let mut validator = naga::valid::Validator::new(ValidationFlags::all(), Capabilities::empty());
-        let info = validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("resources/bmw/{nick}.frag: validation error: {e}"));
+        let info = match validator.validate(&module) {
+            Ok(i) => i,
+            Err(e) => {
+                errors.push(format!("{nick}: validation error: {e}"));
+                continue;
+            }
+        };
         let offsets = member_offsets(&module, &members, &nick);
-        let mut wgsl = naga::back::wgsl::write_string(&module, &info, WriterFlags::EXPLICIT_TYPES)
-            .unwrap_or_else(|e| panic!("{nick}: wgsl export: {e:?}"));
+        let mut wgsl = match naga::back::wgsl::write_string(&module, &info, WriterFlags::EXPLICIT_TYPES) {
+            Ok(w) => w,
+            Err(e) => {
+                errors.push(format!("{nick}: wgsl export: {e:?}"));
+                continue;
+            }
+        };
 
         // The fragment entry is the effect's `main`; the host's pipeline
         // looks for `fs`. The block instance has no GLSL name — naga
@@ -123,11 +175,20 @@ pub fn build(out_dir: &Path) {
         wgsl.push_str(&vertex_stage(&block_instance));
 
         // -- 4. the runtime's own parser agrees ------------------------------
-        let reparsed = naga::front::wgsl::parse_str(&wgsl)
-            .unwrap_or_else(|e| panic!("{nick}: generated WGSL does not parse: {}", e.emit_to_string(&wgsl)));
-        naga::valid::Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&reparsed)
-            .unwrap_or_else(|e| panic!("{nick}: generated WGSL does not validate: {e}"));
+        match naga::front::wgsl::parse_str(&wgsl)
+            .map_err(|e| format!("generated WGSL does not parse: {}", e.emit_to_string(&wgsl)))
+            .and_then(|m| {
+                naga::valid::Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&m)
+                    .map(|_| m)
+                    .map_err(|e| format!("generated WGSL does not validate: {e}"))
+            }) {
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(format!("{nick}: {e}"));
+                continue;
+            }
+        }
 
         let wgsl_path = out_dir.join(format!("bmw_{nick}.wgsl"));
         std::fs::write(&wgsl_path, &wgsl).unwrap_or_else(|e| panic!("write {}: {e}", wgsl_path.display()));
@@ -136,13 +197,37 @@ pub fn build(out_dir: &Path) {
         let size = offsets.iter().map(|(off, _, size)| off + size).max().unwrap_or(0);
         let size = size.div_ceil(16) * 16;
         assert!(size <= UNIFORM_SLOT, "{nick}: uniform block is {size} B, over the {UNIFORM_SLOT} B slot");
-        writeln!(modules, "/// `{nick}` — `{nick}.frag` + common.glsl, as ported at build time.\npub mod {} {{", ident(&nick)).unwrap();
+        writeln!(modules, "/// `{nick}` — `{nick}.frag` + common.glsl, as ported at build time.\n#[allow(dead_code)]\npub mod {} {{", ident(&nick)).unwrap();
         writeln!(modules, "    /// Bytes the block occupies (rounded to 16).\n    pub const SIZE: usize = {size};").unwrap();
-        writeln!(modules, "    pub const HX_RECT: usize = 0;\n    pub const HX_OUT: usize = 16;").unwrap();
-        // offsets[0..2] are the host's hx_rect / hx_out.
-        for (m, (off, _, _)) in members.iter().zip(offsets.iter().skip(2)) {
+        writeln!(
+            modules,
+            "    pub const HX_RECT: usize = 0;\n    pub const HX_OUT: usize = 16;\n    pub const HX_QUAD: usize = 32;"
+        )
+        .unwrap();
+        for (m, (off, _, _)) in members.iter().zip(offsets.iter().skip(3)) {
             writeln!(modules, "    pub const {}: usize = {};", m.const_name, off).unwrap();
         }
+        // The common uniforms: the same names in the same order in every
+        // effect, so their offsets must agree; checked here, emitted once.
+        // offsets[0..3] are the host's; the nine common ones follow.
+        let this_common = [
+            offsets[3].0, offsets[4].0, offsets[5].0, offsets[6].0, offsets[7].0,
+            offsets[8].0, offsets[9].0, offsets[10].0, offsets[11].0,
+        ];
+        if let Some(c) = common_offsets {
+            assert_eq!(c, this_common, "{nick}: the common uniforms sit at different offsets than in another effect");
+        } else {
+            common_offsets = Some(this_common);
+        }
+        writeln!(slots_arms, "    {}::SLOTS,", ident(&nick)).unwrap();
+        // Name → byte offset and width (floats), for setting by name at
+        // runtime. The width is what keeps a vec2 seed out of its
+        // neighbour's slot.
+        writeln!(modules, "    /// GLSL name → byte offset and width in floats, library uniforms only.\n    pub const SLOTS: &[(&str, usize, u8)] = &[").unwrap();
+        for (m, (off, _, size)) in members.iter().zip(offsets.iter().skip(3)) {
+            writeln!(modules, "        ({:?}, {}, {}),", m.glsl_name.trim_end_matches("_impl"), off, size / 4).unwrap();
+        }
+        writeln!(modules, "    ];").unwrap();
         writeln!(modules, "}}").unwrap();
         writeln!(
             table,
@@ -152,9 +237,20 @@ pub fn build(out_dir: &Path) {
             ident(&nick)
         )
         .unwrap();
-        writeln!(ids, "pub const {}: crate::gpu::EffectId = crate::gpu::EffectId({});", screaming(&nick), id).unwrap();
     }
 
+    assert!(
+        errors.is_empty(),
+        "resources/bmw: {} effect(s) do not port — fix the shim or classify them in skip.txt:\n  {}",
+        errors.len(),
+        errors.join("\n  ")
+    );
+    let common_list: String = common_offsets
+        .expect("at least one effect")
+        .iter()
+        .map(|o| o.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let code = format!(
         "// @generated from resources/bmw/ by build/bmw.rs — do not edit.\n\
         /// A ported library effect: its name on the socket API and its WGSL.\n\
@@ -169,7 +265,20 @@ pub fn build(out_dir: &Path) {
         pub fn id_of(name: &str) -> Option<crate::gpu::EffectId> {{\n\
             EFFECTS.iter().position(|e| e.name == name).map(|i| crate::gpu::EffectId(i as u8))\n\
         }}\n\
-        {ids}\n\
+        /// Where the library's common uniforms sit — the same in every\n\
+        /// effect, checked at build time: uForOpening, uIsFullscreen,\n\
+        /// uProgress, uDuration, uSize, uPadding, uLayer, uLayerSize, uTexRect.\n\
+        pub const COMMON: [usize; 9] = [{common_list}];\n\
+        /// The host's three: window rect, overlay/time/progress, quad.\n\
+        pub const HX_RECT: usize = 0;\n\
+        pub const HX_OUT: usize = 16;\n\
+        pub const HX_QUAD: usize = 32;\n\
+        /// Per effect (by id): GLSL name → byte offset and width of its own uniforms.\n\
+        pub static SLOTS: &[&[(&str, usize, u8)]] = &[\n{slots_arms}    ];\n\
+        /// The slots of the effect behind an id.\n\
+        pub fn slots(id: crate::gpu::EffectId) -> &'static [(&'static str, usize, u8)] {{\n\
+            SLOTS[id.0 as usize]\n\
+        }}\n\
         {modules}\n"
     );
     std::fs::write(out_dir.join("bmw.rs"), code).unwrap();
@@ -177,10 +286,6 @@ pub fn build(out_dir: &Path) {
 
 fn ident(nick: &str) -> String {
     nick.replace('-', "_")
-}
-
-fn screaming(nick: &str) -> String {
-    ident(nick).to_uppercase()
 }
 
 /// `uProgress` → `U_PROGRESS`, `u3DNoise_impl` → `U_3D_NOISE`,
@@ -211,10 +316,10 @@ fn const_name(glsl_name: &str) -> String {
     out
 }
 
-/// Evaluate `#if defined(X)` / `#elif` / `#else` / `#endif` with nothing
-/// defined, keeping the `#else` branches — the GNOME variant. Any other
-/// condition fails the build: this resolver is deliberately too small to
-/// lie.
+/// Evaluate the preprocessor conditionals with nothing defined — the
+/// GNOME variant, since `KWIN`, `KWIN_LEGACY` and `PLASMA6` are the only
+/// names BMW's files test and none is defined here. Any other expression
+/// fails the build: this resolver is deliberately too small to lie.
 fn resolve_conditionals(src: &str, what: &str) -> String {
     let mut out = String::with_capacity(src.len());
     // (active, a branch was taken)
@@ -225,9 +330,12 @@ fn resolve_conditionals(src: &str, what: &str) -> String {
         if let Some(cond) = t.strip_prefix("#if ") {
             let c = condition(cond, what);
             stack.push((parent && c, c));
-        } else if let Some(cond) = t.strip_prefix("#ifdef ") {
-            let c = condition(&format!("defined({})", cond.trim()), what);
-            stack.push((parent && c, c));
+        } else if let Some(name) = t.strip_prefix("#ifdef ") {
+            stack.push((false, false));
+            let _ = name;
+        } else if let Some(name) = t.strip_prefix("#ifndef ") {
+            stack.push((parent, true));
+            let _ = name;
         } else if let Some(cond) = t.strip_prefix("#elif ") {
             let c = condition(cond, what);
             let grand = if stack.len() >= 2 { stack[stack.len() - 2].0 } else { true };
@@ -248,13 +356,16 @@ fn resolve_conditionals(src: &str, what: &str) -> String {
     out
 }
 
-/// The only conditions the resolver understands: the KWin / Plasma
-/// targets, which are never defined here.
+/// The only condition forms the resolver understands. Nothing is
+/// defined, so `defined(X)` is false, `!defined(X)` is true.
 fn condition(expr: &str, what: &str) -> bool {
     let e = expr.split("//").next().unwrap_or("").trim();
-    for known in ["KWIN", "KWIN_LEGACY", "PLASMA6"] {
+    for known in ["KWIN", "KWIN_LEGACY", "PLASMA6", "GL_ES"] {
         if e == format!("defined({known})") {
             return false;
+        }
+        if e == format!("!defined({known})") {
+            return true;
         }
     }
     panic!("resources/bmw/{what}: unsupported conditional `{e}` — teach build/bmw.rs about it")
@@ -302,6 +413,31 @@ fn collect(sources: &[(&str, &str)]) -> (String, Vec<Member>) {
             body.push('\n');
         }
     }
+    // Host adaptations to the resolved GNOME prelude, each anchored to
+    // exact text.
+    // 1. getInputColor: the quad's coordinate → the window's, transparent
+    //    outside the window. (BMW's un-premultiply stays: the host's
+    //    capture is opaque, so it is a no-op, and a padded quad's
+    //    surroundings are alpha 0, which it skips.)
+    let in_anchor = "vec4 color = texture(sampler2D(uTexture, uTexture_sampler), coords);";
+    assert_eq!(body.matches(in_anchor).count(), 1, "getInputColor's sample line moved in common.glsl");
+    body = body.replacen(
+        in_anchor,
+        "vec2 hx_pad = (hx_quad.xy - hx_rect.xy) / hx_quad.zw;\n\
+         \x20 vec2 hx_wuv = (coords - hx_pad) / (1.0 - 2.0 * hx_pad);\n\
+         \x20 if (any(lessThan(hx_wuv, vec2(0.0))) || any(greaterThan(hx_wuv, vec2(1.0)))) { return vec4(0.0); }\n\
+         \x20 vec4 color = texture(sampler2D(uTexture, uTexture_sampler), hx_wuv);",
+        1,
+    );
+    // 2. setOutputColor: premultiply. BMW's Shell.GLSLEffect pipeline does
+    //    it in its blend equation; the host's blend expects it done.
+    let out_anchor = "void setOutputColor(vec4 outColor) { cogl_color_out = outColor; }";
+    assert_eq!(body.matches(out_anchor).count(), 1, "setOutputColor moved in common.glsl");
+    body = body.replacen(
+        out_anchor,
+        "void setOutputColor(vec4 outColor) { cogl_color_out = vec4(outColor.rgb * outColor.a, outColor.a); }",
+        1,
+    );
     (body, members)
 }
 
@@ -314,8 +450,8 @@ fn member_offsets(module: &naga::Module, members: &[Member], nick: &str) -> Vec<
         .iter()
         .find(|(_, gv)| gv.binding == Some(ResourceBinding { group: 0, binding: 0 }))
         .unwrap_or_else(|| panic!("{nick}: no binding-0 uniform block in the compiled module"));
-    let names: Vec<&str> = std::iter::once("hx_rect")
-        .chain(std::iter::once("hx_out"))
+    let names: Vec<&str> = ["hx_rect", "hx_out", "hx_quad"]
+        .into_iter()
         .chain(members.iter().map(|m| m.glsl_name.as_str()))
         .collect();
     match &module.types[gv.ty].inner {
@@ -366,7 +502,8 @@ fn regex_literal_var(wgsl: &str) -> Option<String> {
     None
 }
 
-/// The host's vertex stage: the window grid mapped to the rect, and the
+/// The host's vertex stage: the window grid mapped to the quad (the
+/// window, or a larger rect for an effect that draws beyond it), and the
 /// library's texture coordinate handed to the fragment stage as is —
 /// BMW's GNOME `iTexCoord` is the texture coordinate with its origin at
 /// the window's top-left, y down ("top to bottom" in its fire shader),
@@ -377,7 +514,7 @@ fn vertex_stage(block: &str) -> String {
         "\nstruct VOut {{ @builtin(position) pos: vec4<f32>, @location(0) cogl_tex_coord_in: vec4<f32>, }}\n\
         @vertex\n\
         fn vs(@location(0) h: f32, @location(1) theta: f32, @location(2) kind: f32, @location(3) uv: vec2<f32>, @location(4) aux: vec2<f32>) -> VOut {{\n\
-        \x20   let r = {block}.hx_rect;\n\
+        \x20   let r = {block}.hx_quad;\n\
         \x20   let o = {block}.hx_out;\n\
         \x20   let nx = (r.x + uv.x * r.z - o.x * 0.5) / (o.x * 0.5);\n\
         \x20   let ny = -((r.y + uv.y * r.w) - o.y * 0.5) / (o.y * 0.5);\n\

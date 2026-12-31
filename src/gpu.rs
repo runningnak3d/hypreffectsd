@@ -119,9 +119,6 @@ impl EffectUniforms {
     pub fn set2(&mut self, offset: usize, v: [f32; 2]) {
         self.0[offset / 4..offset / 4 + 2].copy_from_slice(&v);
     }
-    pub fn set3(&mut self, offset: usize, v: [f32; 3]) {
-        self.0[offset / 4..offset / 4 + 3].copy_from_slice(&v);
-    }
     pub fn set4(&mut self, offset: usize, v: [f32; 4]) {
         self.0[offset / 4..offset / 4 + 4].copy_from_slice(&v);
     }

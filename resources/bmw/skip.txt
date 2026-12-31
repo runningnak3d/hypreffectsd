@@ -1,0 +1,11 @@
+# Effects the build-time port cannot carry yet: <nick> <reason>.
+# Everything NOT listed here must compile; a new upstream effect fails
+# the build until it is ported or classified.
+broken-glass needs a second texture (uShardTexture: a shard pattern, random pick)
+matrix needs a second texture (uFontTexture: a font atlas)
+paint-brush needs a second texture (uBrushTexture: a brush stamp, random pick)
+snap needs a second texture (uDustTexture: a dust map, random pick)
+trex needs a second texture (uClawTexture: a claw scratch map, random pick)
+aperture-panels layered effect: draws the surface behind the window in layers with per-frame stage geometry (uFrame/uCell/uScreenOrigin) — needs an output capture
+morph layered effect: windows morph into each other (uFrameRect per frame) — needs a target window and an output capture
+wormhole layered effect: the window falls through a hole in the desktop (uCenter/uAxes/uFrameHalf per frame) — needs an output capture

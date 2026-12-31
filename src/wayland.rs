@@ -1919,7 +1919,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                         log::warn!("config: {e}; using the defaults");
                         crate::config::Config::default()
                     });
-                    match cfg.choose(&cfg.close, crate::anim::CLOSE_EFFECTS, state.close_last) {
+                    match cfg.choose(&cfg.close, &crate::anim::close_effects(), state.close_last) {
                         Ok(ch) => {
                             log::info!("close: the list picked {} ({:?})", ch.effect, cfg.close.pick);
                             state.close_last = Some(ch.index);
@@ -1981,12 +1981,12 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Preview { effect, duration_ms } => {
-            if !crate::anim::CLOSE_EFFECTS.contains(&effect.as_str()) {
+            if !&crate::anim::close_effects().contains(&effect.as_str()) {
                 api::respond(
                     &stream,
                     &api::err_response(&format!(
                         "unknown effect {effect:?} ({})",
-                        crate::anim::CLOSE_EFFECTS.join(", ")
+                        &crate::anim::close_effects().join(", ")
                     )),
                 );
                 return;
@@ -2084,12 +2084,12 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "version": env!("CARGO_PKG_VERSION"),
                 "compositor": state.compositor.name(),
                 "capabilities": state.compositor.capabilities(),
-                "effects": crate::anim::CLOSE_EFFECTS,
+                "effects": &crate::anim::close_effects(),
                 "config": {
                     "path": crate::config::Config::path(),
                     "close": match crate::config::Config::load() {
                         Ok(c) => json!({
-                            "effects": crate::config::Config::effective_list(&c.close, crate::anim::CLOSE_EFFECTS),
+                            "effects": crate::config::Config::effective_list(&c.close, &crate::anim::close_effects()),
                             "pick": c.close.pick,
                             "duration_ms": c.close.duration_ms,
                         }),

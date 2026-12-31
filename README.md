@@ -182,11 +182,25 @@ hand translation:
    std140 — are read from the compiled module and emitted as constants
    (`crate::bmw::fire::U_SCALE` …).
 
-Ported so far, at BMW's schema defaults: **Fire** and **Portal**. The
-uniform ring slot is 512 B so any of their blocks fits; `EffectAnim`
-(`src/anim/effect.rs`) fills the block from the constants. Adding an
-effect is its `.frag`, a constructor that sets its uniforms, and a name
-in `anim::close_effect`.
+**Twenty-four of BMW's thirty-two effects run today**, at BMW's own
+defaults (`resources/bmw/defaults.json` → `bmw_defaults.rs`, read out
+of its schema and effect JS): Apparition, Aura Glow, Doom, Energize A/B,
+Fire, Focus, Glide, Glitch, Hexagon, Incinerate, Materialize, Mushroom,
+Pixel Wheel/Wipe/ate, Portal, RGB Warp, Shredder, Team Rocket, TV, TV
+Glitch, Venetian Blinds, Wisps. The eight that do not are in
+`resources/bmw/skip.txt` with the reason — five need a second texture
+(a font atlas, a brush, a claw map…) and three are *layered* effects
+that draw the desktop behind the window with per-frame stage geometry.
+Anything not listed there must compile; a new upstream effect fails the
+build until it is ported or classified.
+
+An effect whose actor BMW scales (Apparition ×2, Shredder ×2.5, Doom
+to the floor) gets a larger quad with the window's texture stretched to
+it, as BMW scales the window actor; `hx_quad` carries it. Uniform ring
+slot: 512 B. `EffectAnim::port` (`src/anim/effect.rs`) fills any
+effect's block by name from the generated slot table — widths included,
+so a vec2 seed never lands in its neighbour's slot. Adding an effect is
+its `.frag` and a line in `defaults.json`.
 
 ---
 
@@ -234,7 +248,7 @@ writes one):
 
 ```toml
 [close]
-effects = ["genie", "lava", "tidal", "portal", "fire"]
+effects = ["genie", "portal", "fire", "wisps", "mushroom"]
 pick = "random"        # random | cycle | first
 # duration_ms = 2000   # optional; each effect's own default otherwise
 ```
@@ -244,7 +258,8 @@ pick = "random"        # random | cycle | first
 effect on the command (`hypreffectsd lava`) beats the list. The file
 is read on every request — edit it and the next close obeys — and a
 name this daemon does not have is dropped with a warning. With no
-file, a close is a random pick from everything above.
+file, a close is a random pick from everything there is;
+`hypreffectsd status` lists it.
 
 Requires: a wlroots-style compositor with layer-shell +
 `zwlr_screencopy_v1` (Hyprland ✓), Vulkan, and — for the window
@@ -463,15 +478,16 @@ Default close duration is 2000ms (`default_close_duration_ms` in
       from the wider gap — two windows wash in from the neighbor's
       side, per-window confined)
 - [x] **library effects** — Burn-My-Windows' shaders compiled at build
-      time: Fire and Portal at their defaults; `preview` plays any
-      effect over a window without closing it
+      time: 24 of their 32 at their own defaults through one generic
+      path; `preview` plays any effect over a window without closing it
 - [x] **compositor seam** — one trait between the engine and Hyprland,
       with capabilities and a test that keeps it that way
 - [x] mesh piece ranges guarded (three pieces once drew their
       neighbours through the wrong shader), close chain never dispatches
       onto an unverified window, slow closers get a grace period
-- [ ] the rest of the library — BMW's other 31 effects, each a
-      `.frag` and a constructor
+- [ ] the library's other eight — five need a second texture bound
+      (font atlas, brush, claw, shard, dust maps), three are layered
+      effects that draw the desktop behind the window (`skip.txt`)
 - [x] per-action effect lists with `random` / `cycle` / `first`
       (`config.toml`, read per request; `config init` writes one)
 - [ ] hide-morph-reveal choreography: float/unfloat and tile moves as

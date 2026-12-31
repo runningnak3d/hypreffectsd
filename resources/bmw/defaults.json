@@ -1,0 +1,1355 @@
+{
+  "aperture-panels": {
+    "js": "AperturePanels.js",
+    "frag": "aperture-panels.frag",
+    "animation_time_ms": 2000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uWaveShape",
+        "type": "float",
+        "default": 4.0
+      },
+      {
+        "name": "uVerticalAxis",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uBorderStyle",
+        "type": "float",
+        "default": 4.0
+      },
+      {
+        "name": "uBorderColor",
+        "type": "vec4",
+        "default": [
+          0.0,
+          0.0,
+          0.0,
+          0.4
+        ]
+      },
+      {
+        "name": "uBlackVoid",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uShowCake",
+        "type": "float",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uCakePos",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uStarField",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uNebula",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uStarSeed",
+        "type": "float",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uFrame",
+        "type": "vec4",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uCell",
+        "type": "vec2",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uScreenOrigin",
+        "type": "vec2",
+        "default": "RUNTIME"
+      }
+    ],
+    "notes": "Layered effect (LayeredEffect.create): there is NO begin-animation handler. The ten settings-derived uniforms are set once per shader in init() at createLayers() (i.e. at animation start); uFrame/uCell/uScreenOrigin are set in onGeometry() (every frame while opening). uWaveShape = schema aperture-panels-wave-shape (4, a fixed shape); setting 5 = random per animation: floor(Math.random()*5) (testMode pins it to 0). uVerticalAxis: aperture-panels-flip-axis 0 = FLIP_AXIS_VERTICAL -> 1 (1 -> 0, 2 = random 0/1, testMode pins it to 0). uBorderStyle: 0 none, 1 while flipping, 2 ahead of the wave, 3 behind, 4 ahead of and behind. Backdrop (aperture-panels-backdrop=0 = wallpaper) decides uBlackVoid/uStarField/uNebula: 0 wallpaper -> 0/0/0, 1 black void -> 1/0/0, 2 transparent -> 0/0/0, 3 star field -> 1/1/0, 4 nebula -> 1/1/1. uShowCake is a Bernoulli, not a continuous random: !testMode && aperture-panels-easter-egg(default true) && Math.random() < 0.05 ? 1 : 0 (testMode pins it to 0); uCakePos = [Math.random(), Math.random()] (random even in testMode). uStarSeed: testMode ? 0.5 : Math.random(). uFrame = [frame.x, frame.y, frame.width, frame.height] (visible window inside the layer, pixels); uCell = [frame.width/cols, frame.height/rows] with cols = max(1, round(frame.width / aperture-panels-panel-size=88)), rows likewise; uScreenOrigin = [ox, oy] = the layers' top-left on the stage. Color alphas: parseColor returns [r/255,g/255,b/255,a/255]; the parser takes the alpha literal as 0..1 whether or not it has a decimal point (cogl-color.c: alpha = (uint8)(number * 255)), so the nominal value is given; on the shell it is quantized to (uint8)(a*255)/255, e.g. 0.7->0.698, 0.5->0.498, 0.85->0.847."
+  },
+  "apparition": {
+    "js": "Apparition.js",
+    "frag": "apparition.frag",
+    "animation_time_ms": 300,
+    "actor_scale": [
+      2.0,
+      2.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uShake",
+        "type": "float",
+        "default": 3.0
+      },
+      {
+        "name": "uTwirl",
+        "type": "float",
+        "default": 5.0
+      },
+      {
+        "name": "uSuction",
+        "type": "float",
+        "default": 0.75
+      },
+      {
+        "name": "uRandomness",
+        "type": "float",
+        "default": 0.5
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). getActorScale returns a constant {x: 2, y: 2}."
+  },
+  "aura-glow": {
+    "js": "AuraGlow.js",
+    "frag": "aura-glow.frag",
+    "animation_time_ms": 750,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSpeed",
+        "type": "float",
+        "default": 2.5
+      },
+      {
+        "name": "uRandomColor",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "name": "uStartHue",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uSaturation",
+        "type": "float",
+        "default": 0.75
+      },
+      {
+        "name": "uEdgeSize",
+        "type": "float",
+        "default": 0.75
+      },
+      {
+        "name": "uEdgeHardness",
+        "type": "float",
+        "default": 0.25
+      },
+      {
+        "name": "uBlur",
+        "type": "float",
+        "default": 15.0
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation; NOT pinned in testMode. uRandomColor is declared `uniform bool` but is uploaded with set_uniform_float(1, [settings.get_boolean(...)]) i.e. 0.0/1.0."
+  },
+  "broken-glass": {
+    "js": "BrokenGlass.js",
+    "frag": "broken-glass.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      2.0,
+      2.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uEpicenter",
+        "type": "vec2",
+        "default": [
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "name": "uShardShape",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uShardScale",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uBlowForce",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uGravity",
+        "type": "float",
+        "default": -1.0
+      },
+      {
+        "name": "uShardTexture",
+        "type": "sampler2D",
+        "default": null
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uEpicenter is [0.5, 0.5] unless (!forOpening && broken-glass-use-pointer) (default false); with use-pointer it becomes the pointer position in actor-relative 0..1 (transform_stage_point of global.get_pointer()) for closings -> RUNTIME in that case. uShardShape = broken-glass-shape: 0 = broken glass, 1 = hexagons. uShardTexture: sampler2D: never set at begin-animation; JS binds the texture to pipeline layer 1 and calls setUniform1i(loc, 1) in update-animation (every frame). The host must bind the texture and set the sampler to that unit. Texture: resources/img/shards.png, wrap mode REPEAT, layer filters LINEAR. getActorScale returns a constant {x: 2, y: 2}."
+  },
+  "doom": {
+    "js": "Doom.js",
+    "frag": "doom.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      1.0,
+      2.0
+    ],
+    "uniforms": [
+      {
+        "name": "uActorScale",
+        "type": "float",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uHorizontalScale",
+        "type": "float",
+        "default": 10.0
+      },
+      {
+        "name": "uVerticalScale",
+        "type": "float",
+        "default": 10.0
+      },
+      {
+        "name": "uPixelSize",
+        "type": "float",
+        "default": 10.0
+      }
+    ],
+    "notes": "uActorScale = testMode ? 1.0 : 2 * max(1, global.stage.height / actor.height) -> RUNTIME (depends on the stage and the window; 2.0 is its floor, for a window at least as tall as the stage). uHorizontalScale/uVerticalScale are overridden in testMode (50 / 150); the values given are the schema defaults doom-horizontal-scale / doom-vertical-scale. uPixelSize comes from get_int('doom-pixel-size'). getActorScale: {x: 1, y: 2 * max(1, stage.height / actor.height)} -> the actor_scale [1, 2] is the FLOOR of y, the real y depends on the window (RUNTIME)."
+  },
+  "energize-a": {
+    "js": "EnergizeA.js",
+    "frag": "energize-a.frag",
+    "animation_time_ms": 2000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uColor",
+        "type": "vec3",
+        "default": [
+          1.0,
+          0.7843,
+          0.1961
+        ]
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      }
+    ],
+    "notes": "uColor: set_uniform_float(loc, 3, parseColor(...)) -> first three components of parseColor('energize-a-color' = \"rgb(255, 200, 50)\")."
+  },
+  "energize-b": {
+    "js": "EnergizeB.js",
+    "frag": "energize-b.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uColor",
+        "type": "vec3",
+        "default": [
+          0.6275,
+          0.7059,
+          1.0
+        ]
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      }
+    ],
+    "notes": "uColor: set_uniform_float(loc, 3, parseColor(...)) -> first three components of parseColor('energize-b-color' = \"rgb(160, 180, 255)\")."
+  },
+  "fire": {
+    "js": "Fire.js",
+    "frag": "fire.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uGradient1",
+        "type": "vec4",
+        "default": [
+          0.298,
+          0.2,
+          0.098,
+          0.0
+        ]
+      },
+      {
+        "name": "uGradient2",
+        "type": "vec4",
+        "default": [
+          0.7059,
+          0.2157,
+          0.1176,
+          0.7
+        ]
+      },
+      {
+        "name": "uGradient3",
+        "type": "vec4",
+        "default": [
+          1.0,
+          0.298,
+          0.149,
+          0.9
+        ]
+      },
+      {
+        "name": "uGradient4",
+        "type": "vec4",
+        "default": [
+          1.0,
+          0.651,
+          0.098,
+          1.0
+        ]
+      },
+      {
+        "name": "uGradient5",
+        "type": "vec4",
+        "default": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "u3DNoise",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "name": "uRandomColor",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "name": "uSeed",
+        "type": "float",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uMovementSpeed",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uClosingBottomToTop",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "name": "uOpeningBottomToTop",
+        "type": "bool",
+        "default": false
+      }
+    ],
+    "notes": "uGradient1..5 = parseColor(fire-color-1..5), expanded from the JS loop (i = 1..5, 4 components). uSeed = Math.random() per animation, NOT pinned in testMode. u3DNoise, uRandomColor, uClosingBottomToTop, uOpeningBottomToTop are `uniform bool` uploaded as float 0/1 via set_uniform_float(1, [get_boolean]). Color alphas: parseColor returns [r/255,g/255,b/255,a/255]; the parser takes the alpha literal as 0..1 whether or not it has a decimal point (cogl-color.c: alpha = (uint8)(number * 255)), so the nominal value is given; on the shell it is quantized to (uint8)(a*255)/255, e.g. 0.7->0.698, 0.5->0.498, 0.85->0.847."
+  },
+  "focus": {
+    "js": "Focus.js",
+    "frag": "focus.frag",
+    "animation_time_ms": 500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uBlurAmount",
+        "type": "float",
+        "default": 50.0
+      },
+      {
+        "name": "uBlurQuality",
+        "type": "float",
+        "default": 3.0
+      }
+    ],
+    "notes": "Both come from get_int (focus-blur-amount / focus-blur-quality)."
+  },
+  "glide": {
+    "js": "Glide.js",
+    "frag": "glide.frag",
+    "animation_time_ms": 250,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 0.95
+      },
+      {
+        "name": "uSquish",
+        "type": "float",
+        "default": 0.15
+      },
+      {
+        "name": "uTilt",
+        "type": "float",
+        "default": -0.3
+      },
+      {
+        "name": "uShift",
+        "type": "float",
+        "default": -0.05
+      }
+    ],
+    "notes": "Plain settings doubles: glide-scale, glide-squish, glide-tilt, glide-shift."
+  },
+  "glitch": {
+    "js": "Glitch.js",
+    "frag": "glitch.frag",
+    "animation_time_ms": 750,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "float",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uColor",
+        "type": "vec4",
+        "default": [
+          0.3922,
+          0.6275,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uStrength",
+        "type": "float",
+        "default": 2.0
+      },
+      {
+        "name": "uSpeed",
+        "type": "float",
+        "default": 2.0
+      }
+    ],
+    "notes": "uSeed: RANDOM (testMode pins it to 0). uColor = parseColor('glitch-color' = \"rgb(100, 160, 255)\"), 4 components."
+  },
+  "hexagon": {
+    "js": "Hexagon.js",
+    "frag": "hexagon.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uAdditiveBlending",
+        "type": "bool",
+        "default": true
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 3.0
+      },
+      {
+        "name": "uLineWidth",
+        "type": "float",
+        "default": 2.0
+      },
+      {
+        "name": "uGlowColor",
+        "type": "vec4",
+        "default": [
+          0.0784,
+          0.3137,
+          1.0,
+          0.5
+        ]
+      },
+      {
+        "name": "uLineColor",
+        "type": "vec4",
+        "default": [
+          0.7843,
+          1.0,
+          1.0,
+          0.5
+        ]
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uAdditiveBlending is `uniform bool` uploaded as float 0/1. uGlowColor / uLineColor = parseColor(hexagon-glow-color / hexagon-line-color). Color alphas: parseColor returns [r/255,g/255,b/255,a/255]; the parser takes the alpha literal as 0..1 whether or not it has a decimal point (cogl-color.c: alpha = (uint8)(number * 255)), so the nominal value is given; on the shell it is quantized to (uint8)(a*255)/255, e.g. 0.7->0.698, 0.5->0.498, 0.85->0.847."
+  },
+  "incinerate": {
+    "js": "Incinerate.js",
+    "frag": "incinerate.frag",
+    "animation_time_ms": 2000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uStartPos",
+        "type": "vec2",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uColor",
+        "type": "vec3",
+        "default": [
+          1.0,
+          0.7059,
+          0.498
+        ]
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uTurbulence",
+        "type": "float",
+        "default": 0.3
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uStartPos: with incinerate-use-pointer (default true) it is NOT set at begin-animation; update-animation sets it every frame from the pointer: [clamp(localX/actor.width, 0, 1), clamp(localY/actor.height, 0, 1)] -> RUNTIME. With use-pointer = false, begin-animation derives it from the seed: seed[0] > seed[1] ? [seed[0], floor(seed[1] + 0.5)] : [floor(seed[0] + 0.5), seed[1]] (one axis random, the other 0 or 1) -> RANDOM in that case. uColor = parseColor('incinerate-color' = \"rgb(255, 180, 127)\"), 3 components."
+  },
+  "materialize": {
+    "js": "Materialize.js",
+    "frag": "materialize.frag",
+    "animation_time_ms": 250,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uColor",
+        "type": "vec4",
+        "default": [
+          0.2078,
+          0.5176,
+          0.8941,
+          0.85
+        ]
+      },
+      {
+        "name": "uStartScale",
+        "type": "float",
+        "default": 0.6
+      },
+      {
+        "name": "uSteps",
+        "type": "float",
+        "default": 4.0
+      }
+    ],
+    "notes": "uColor depends on a setting OUTSIDE BMW's schema: materialize-use-accent-color defaults to true, so the color is the GNOME accent (org.gnome.desktop.interface accent-color, default 'blue' -> rgb(53, 132, 228)) with alpha ACCENT_TINT = 0.85; the value given is that. Accent table (all alpha 0.85): blue rgb(53, 132, 228); teal rgb(33, 144, 164); green rgb(58, 148, 74); yellow rgb(200, 136, 0); orange rgb(237, 91, 0); red rgb(230, 45, 66); pink rgb(213, 97, 153); purple rgb(145, 65, 172); slate rgb(111, 131, 150). Fallback (use-accent-color = false, no accent-color key on shell < 47, or unknown accent): parseColor('materialize-color' = \"rgba(130, 190, 60, 0.85)\") = [0.5098, 0.7451, 0.2353, 0.85]. uSteps comes from get_int('materialize-steps'). Color alphas: parseColor returns [r/255,g/255,b/255,a/255]; the parser takes the alpha literal as 0..1 whether or not it has a decimal point (cogl-color.c: alpha = (uint8)(number * 255)), so the nominal value is given; on the shell it is quantized to (uint8)(a*255)/255, e.g. 0.7->0.698, 0.5->0.498, 0.85->0.847."
+  },
+  "matrix": {
+    "js": "Matrix.js",
+    "frag": "matrix.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.25
+    ],
+    "uniforms": [
+      {
+        "name": "uTrailColor",
+        "type": "vec3",
+        "default": [
+          0.098,
+          1.0,
+          0.349
+        ]
+      },
+      {
+        "name": "uTipColor",
+        "type": "vec3",
+        "default": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uLetterSize",
+        "type": "float",
+        "default": 20.0
+      },
+      {
+        "name": "uRandomness",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uOverShoot",
+        "type": "float",
+        "default": 0.25
+      },
+      {
+        "name": "uFontTexture",
+        "type": "sampler2D",
+        "default": null
+      }
+    ],
+    "notes": "uTrailColor / uTipColor = parseColor(matrix-trail-color / matrix-tip-color), 3 components. uLetterSize = get_int('matrix-scale'). getActorScale: {x: 1, y: 1 + matrix-overshoot (0.25)} = [1, 1.25]. uFontTexture: sampler2D: never set at begin-animation; JS binds the texture to pipeline layer 1 and calls setUniform1i(loc, 1) in update-animation (every frame). The host must bind the texture and set the sampler to that unit. Texture: resources/img/matrixFont.png."
+  },
+  "morph": {
+    "js": "Morph.js",
+    "frag": "morph.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uStyle",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uStrength",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uFrameRect",
+        "type": "vec4",
+        "default": "RUNTIME"
+      }
+    ],
+    "notes": "Layered effect (LayeredEffect.create): no begin-animation handler. uSeed/uStyle/uStrength are set once per shader in init() at createLayers(); uFrameRect is set in onGeometry() = [frame.x, frame.y, frame.width, frame.height] (visible window in layer pixels). uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode [0, 0]). uStyle = morph-style: 0 = liquid flow, 1 = melt, 2 = pixelate."
+  },
+  "mushroom": {
+    "js": "Mushroom.js",
+    "frag": "mushroom.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uStarColor0",
+        "type": "vec4",
+        "default": [
+          0.9137,
+          0.9765,
+          0.0039,
+          1.0
+        ]
+      },
+      {
+        "name": "uStarColor1",
+        "type": "vec4",
+        "default": [
+          0.9137,
+          0.9765,
+          0.0039,
+          1.0
+        ]
+      },
+      {
+        "name": "uStarColor2",
+        "type": "vec4",
+        "default": [
+          0.3569,
+          1.0,
+          0.0039,
+          1.0
+        ]
+      },
+      {
+        "name": "uStarColor3",
+        "type": "vec4",
+        "default": [
+          0.3569,
+          1.0,
+          0.0039,
+          1.0
+        ]
+      },
+      {
+        "name": "uStarColor4",
+        "type": "vec4",
+        "default": [
+          0.0,
+          0.9412,
+          0.9255,
+          1.0
+        ]
+      },
+      {
+        "name": "uStarColor5",
+        "type": "vec4",
+        "default": [
+          0.0,
+          0.9412,
+          0.9255,
+          1.0
+        ]
+      },
+      {
+        "name": "uScaleStyle",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uSparkCount",
+        "type": "float",
+        "default": 4.0
+      },
+      {
+        "name": "uSparkColor",
+        "type": "vec4",
+        "default": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uSparkRotation",
+        "type": "float",
+        "default": 0.3
+      },
+      {
+        "name": "uRaysColor",
+        "type": "vec4",
+        "default": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uRingCount",
+        "type": "float",
+        "default": 3.0
+      },
+      {
+        "name": "uRingRotation",
+        "type": "float",
+        "default": 1.33
+      },
+      {
+        "name": "uStarCount",
+        "type": "float",
+        "default": 5.0
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      }
+    ],
+    "notes": "uStarColor0..5 = parseColor(mushroom-star-color-0..5), expanded from the JS loop (i = 0..5, 4 components; note the index starts at 0). uSeed: RANDOM: [Math.random(), Math.random()] per animation; NOT pinned in testMode. uSparkCount/uRingCount/uStarCount come from get_int."
+  },
+  "paint-brush": {
+    "js": "PaintBrush.js",
+    "frag": "paint-brush.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uBrushSize",
+        "type": "float",
+        "default": 3.0
+      },
+      {
+        "name": "uBrushTexture",
+        "type": "sampler2D",
+        "default": null
+      }
+    ],
+    "notes": "uBrushSize = get_int('paint-brush-size'). uBrushTexture: sampler2D: never set at begin-animation; JS binds the texture to pipeline layer 1 and calls setUniform1i(loc, 1) in update-animation (every frame). The host must bind the texture and set the sampler to that unit. Texture: resources/img/brush.png (loaded with the size query), layer filters LINEAR."
+  },
+  "pixel-wheel": {
+    "js": "PixelWheel.js",
+    "frag": "pixel-wheel.frag",
+    "animation_time_ms": 300,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uPixelSize",
+        "type": "float",
+        "default": 10.0
+      },
+      {
+        "name": "uSpokeCount",
+        "type": "float",
+        "default": 12.0
+      }
+    ],
+    "notes": "uPixelSize = get_double('pixel-wheel-pixel-size'); uSpokeCount = get_int."
+  },
+  "pixel-wipe": {
+    "js": "PixelWipe.js",
+    "frag": "pixel-wipe.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uPixelSize",
+        "type": "float",
+        "default": 10.0
+      },
+      {
+        "name": "uStartPos",
+        "type": "vec2",
+        "default": "RUNTIME"
+      }
+    ],
+    "notes": "uPixelSize = get_int('pixel-wipe-pixel-size'). uStartPos is never set at begin-animation: update-animation sets it every frame from the pointer, [clamp(localX/actor.width, 0, 1), clamp(localY/actor.height, 0, 1)] (global.get_pointer() captured at begin-animation, transformed with actor.transform_stage_point) -> RUNTIME."
+  },
+  "pixelate": {
+    "js": "Pixelate.js",
+    "frag": "pixelate.frag",
+    "animation_time_ms": 500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uNoise",
+        "type": "float",
+        "default": 40.0
+      },
+      {
+        "name": "uPixelSize",
+        "type": "float",
+        "default": 10.0
+      }
+    ],
+    "notes": "uNoise = get_double('pixelate-noise'); uPixelSize = get_int('pixelate-pixel-size')."
+  },
+  "portal": {
+    "js": "Portal.js",
+    "frag": "portal.frag",
+    "animation_time_ms": 1250,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uColor",
+        "type": "vec3",
+        "default": [
+          0.4745,
+          0.9137,
+          0.0941
+        ]
+      },
+      {
+        "name": "uDetails",
+        "type": "float",
+        "default": 15.0
+      },
+      {
+        "name": "uRotationSpeed",
+        "type": "float",
+        "default": 0.3
+      },
+      {
+        "name": "uWhirling",
+        "type": "float",
+        "default": 1.0
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uColor = parseColor('portal-color' = \"rgb(121, 233, 24)\"), 3 components."
+  },
+  "rgbwarp": {
+    "js": "RGBWarp.js",
+    "frag": "rgbwarp.frag",
+    "animation_time_ms": 750,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uBrightness",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uSpeedR",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uSpeedG",
+        "type": "float",
+        "default": 0.9
+      },
+      {
+        "name": "uSpeedB",
+        "type": "float",
+        "default": 0.8
+      }
+    ],
+    "notes": "Plain settings doubles: rgbwarp-brightness, rgbwarp-speed-r/g/b."
+  },
+  "shredder": {
+    "js": "Shredder.js",
+    "frag": "shredder.frag",
+    "animation_time_ms": 600,
+    "actor_scale": [
+      1.0,
+      2.5
+    ],
+    "uniforms": [
+      {
+        "name": "uStrips",
+        "type": "float",
+        "default": 20.0
+      },
+      {
+        "name": "uRandomness",
+        "type": "float",
+        "default": 0.7
+      },
+      {
+        "name": "uActorScale",
+        "type": "float",
+        "default": 2.5
+      },
+      {
+        "name": "uRoughEdges",
+        "type": "bool",
+        "default": true
+      }
+    ],
+    "notes": "uActorScale is the JS constant ACTOR_SCALE = 2.5 (not a setting); getActorScale returns {x: 1, y: 2.5}. uStrips = get_int('shredder-strips'). uRoughEdges is `uniform bool` uploaded as float 0/1."
+  },
+  "snap": {
+    "js": "SnapOfDisintegration.js",
+    "frag": "snap.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.2,
+      1.2
+    ],
+    "uniforms": [
+      {
+        "name": "uDustColor",
+        "type": "vec4",
+        "default": [
+          0.1961,
+          0.1569,
+          0.1373,
+          1.0
+        ]
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uDustScale",
+        "type": "float",
+        "default": 3.0
+      },
+      {
+        "name": "uDustTexture",
+        "type": "sampler2D",
+        "default": null
+      }
+    ],
+    "notes": "uDustColor = parseColor('snap-color' = \"rgb(50, 40, 35)\"), 4 components (rgb() -> alpha 1). uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uDustScale = snap-scale. uDustTexture: sampler2D: never set at begin-animation; JS binds the texture to pipeline layer 1 and calls setUniform1i(loc, 1) in update-animation (every frame). The host must bind the texture and set the sampler to that unit. Texture: resources/img/dust.png, wrap REPEAT, filters LINEAR. getActorScale returns a constant {x: 1.2, y: 1.2}."
+  },
+  "trex": {
+    "js": "TRexAttack.js",
+    "frag": "trex.frag",
+    "animation_time_ms": 1000,
+    "actor_scale": [
+      1.075,
+      1.075
+    ],
+    "uniforms": [
+      {
+        "name": "uFlashColor",
+        "type": "vec4",
+        "default": [
+          0.6667,
+          0.0,
+          0.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uClawSize",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uNumClaws",
+        "type": "float",
+        "default": 5.0
+      },
+      {
+        "name": "uWarpIntensity",
+        "type": "float",
+        "default": 0.15
+      },
+      {
+        "name": "uClawTexture",
+        "type": "sampler2D",
+        "default": null
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component). uFlashColor = parseColor('trex-scratch-color' = \"rgb(170, 0, 0)\"), 4 components. uNumClaws = get_int('trex-scratch-count'). getActorScale: scale = 1 + 0.5 * trex-scratch-warp (0.15) = 1.075 for both axes. uClawTexture: sampler2D: never set at begin-animation; JS binds the texture to pipeline layer 1 and calls setUniform1i(loc, 1) in update-animation (every frame). The host must bind the texture and set the sampler to that unit. Texture: resources/img/claws.png, filters LINEAR."
+  },
+  "tv": {
+    "js": "TVEffect.js",
+    "frag": "tv.frag",
+    "animation_time_ms": 400,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uColor",
+        "type": "vec4",
+        "default": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uScaling",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uGlowingLine",
+        "type": "bool",
+        "default": false
+      }
+    ],
+    "notes": "uColor = parseColor('tv-effect-color' = \"rgb(255, 255, 255)\"), 4 components. uGlowingLine is `uniform bool` uploaded as float 0/1."
+  },
+  "tv-glitch": {
+    "js": "TVGlitch.js",
+    "frag": "tv-glitch.frag",
+    "animation_time_ms": 750,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSeed",
+        "type": "float",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uColor",
+        "type": "vec4",
+        "default": [
+          0.3922,
+          0.6275,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uStrength",
+        "type": "float",
+        "default": 2.0
+      },
+      {
+        "name": "uSpeed",
+        "type": "float",
+        "default": 2.0
+      }
+    ],
+    "notes": "uSeed: RANDOM (testMode pins it to 0). uColor = parseColor('tv-glitch-color' = \"rgb(100, 160, 255)\"), 4 components."
+  },
+  "team-rocket": {
+    "js": "TeamRocket.js",
+    "frag": "team-rocket.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uAnimationSplit",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uHorizontalSparklePosition",
+        "type": "float",
+        "default": 0.0
+      },
+      {
+        "name": "uVerticalSparklePosition",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uWindowRotation",
+        "type": "bool",
+        "default": true
+      },
+      {
+        "name": "uSparkleRot",
+        "type": "float",
+        "default": 0.33
+      },
+      {
+        "name": "uSparkleSize",
+        "type": "float",
+        "default": 0.75
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      }
+    ],
+    "notes": "uSeed: RANDOM: [Math.random(), Math.random()] per animation; NOT pinned in testMode. uWindowRotation is `uniform bool` uploaded as float 0/1."
+  },
+  "venetian-blinds": {
+    "js": "VenetianBlinds.js",
+    "frag": "venetian-blinds.frag",
+    "animation_time_ms": 700,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uSlats",
+        "type": "float",
+        "default": 9.0
+      },
+      {
+        "name": "uDelay",
+        "type": "float",
+        "default": 0.4
+      },
+      {
+        "name": "uPerspective",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "name": "uPullUp",
+        "type": "bool",
+        "default": false
+      }
+    ],
+    "notes": "uSlats = get_int('venetian-blinds-slats'). uPerspective / uPullUp are `uniform bool` uploaded as float 0/1."
+  },
+  "wisps": {
+    "js": "Wisps.js",
+    "frag": "wisps.frag",
+    "animation_time_ms": 1500,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uColor1",
+        "type": "vec3",
+        "default": [
+          1.0,
+          0.3922,
+          0.7843
+        ]
+      },
+      {
+        "name": "uColor2",
+        "type": "vec3",
+        "default": [
+          0.3922,
+          0.3922,
+          1.0
+        ]
+      },
+      {
+        "name": "uColor3",
+        "type": "vec3",
+        "default": [
+          0.3922,
+          0.7843,
+          1.0
+        ]
+      },
+      {
+        "name": "uSeed",
+        "type": "vec2",
+        "default": "RANDOM"
+      },
+      {
+        "name": "uScale",
+        "type": "float",
+        "default": 1.0
+      }
+    ],
+    "notes": "uColor1..3 = parseColor(wisps-color-1..3), expanded from the JS loop (i = 1..3, 3 components). uSeed: RANDOM: [Math.random(), Math.random()] per animation (testMode pins it to 0 per component)."
+  },
+  "wormhole": {
+    "js": "Wormhole.js",
+    "frag": "wormhole.frag",
+    "animation_time_ms": 2000,
+    "actor_scale": [
+      1.0,
+      1.0
+    ],
+    "uniforms": [
+      {
+        "name": "uVoidSize",
+        "type": "float",
+        "default": 0.65
+      },
+      {
+        "name": "uTunnelDepth",
+        "type": "float",
+        "default": 1.0
+      },
+      {
+        "name": "uBounce",
+        "type": "float",
+        "default": 0.5
+      },
+      {
+        "name": "uCenter",
+        "type": "vec2",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uAxes",
+        "type": "vec2",
+        "default": "RUNTIME"
+      },
+      {
+        "name": "uFrameHalf",
+        "type": "vec2",
+        "default": "RUNTIME"
+      }
+    ],
+    "notes": "Layered effect (LayeredEffect.create): no begin-animation handler. uVoidSize/uTunnelDepth/uBounce are set once per shader in init() at createLayers(); the geometry uniforms come from onGeometry(). With frame = the visible window in stage coordinates, cx/cy its centre, SW/SH the stage size and funnelSize = wormhole-funnel-size (1.35): ax = max(8, min(frame.width/2 * funnelSize + 80, cx, SW - cx)), ay likewise with frame.height/cy/SH; uAxes = [ax, ay]; uCenter = [cx - ox, cy - oy] (window centre relative to the layer origin); uFrameHalf = [frame.width/2, frame.height/2]. All three depend on the window/stage geometry -> RUNTIME."
+  }
+}

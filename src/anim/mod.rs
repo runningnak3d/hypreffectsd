@@ -22,13 +22,19 @@ pub mod tornado;
 
 use std::time::Duration;
 
+use crate::bmw;
 use crate::gpu::DrawOp;
 use effect::{EffectAnim, Subject};
 use tornado::{TornadoAnim, TornadoParams};
 
 /// Every effect a close (or a preview) can run, by the name the socket
-/// API uses for it. `genie` is the default close.
-pub const CLOSE_EFFECTS: &[&str] = &["genie", "lava", "tidal", "portal", "fire"];
+/// API uses for it: the host's own three, then every ported library
+/// effect. `genie` is the default close.
+pub fn close_effects() -> Vec<&'static str> {
+    let mut all = vec!["genie", "lava", "tidal"];
+    all.extend(effect::library_effects());
+    all
+}
 
 /// Build a close effect by name. Unknown names get the default genie —
 /// the socket API's callers pass user input, and a typo should still
@@ -41,22 +47,22 @@ pub fn close_effect(
     effect: Option<&str>,
 ) -> Box<dyn Animation> {
     let defaults = TornadoParams::default();
+    // Library effects: BMW's shaders, compiled at build time, at BMW's
+    // defaults.
+    if let Some(name) = effect
+        && bmw::id_of(name).is_some()
+        && let Some(a) = EffectAnim::port(
+            name,
+            texture.clone(),
+            Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
+            Some(duration),
+        )
+    {
+        return Box::new(a);
+    }
     match effect {
         Some("lava") => Box::new(TornadoAnim::lava(texture, rect_px, buffer_px, defaults, duration)),
         Some("tidal") => Box::new(TornadoAnim::tidal(texture, rect_px, buffer_px, defaults, duration)),
-        // Library effects: BMW's shaders, compiled at build time.
-        Some("portal") => Box::new(EffectAnim::portal(
-            texture,
-            Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
-            duration,
-            [effect::seed(), effect::seed()],
-        )),
-        Some("fire") => Box::new(EffectAnim::fire(
-            texture,
-            Subject { rect: rect_px, buffer: buffer_px, fullscreen: false },
-            duration,
-            effect::seed(),
-        )),
         _ => Box::new(TornadoAnim::cloth(texture, rect_px, buffer_px, defaults, duration)),
     }
 }

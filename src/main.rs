@@ -173,7 +173,7 @@ fn main() -> ExitCode {
                     eprintln!("hypreffectsd: cannot create {}: {e}", dir.display());
                     return ExitCode::FAILURE;
                 }
-                match std::fs::write(&path, config::Config::template(crate::anim::CLOSE_EFFECTS)) {
+                match std::fs::write(&path, config::Config::template(&crate::anim::close_effects())) {
                     Ok(()) => println!("wrote {}", path.display()),
                     Err(e) => {
                         eprintln!("hypreffectsd: cannot write {}: {e}", path.display());
@@ -189,7 +189,7 @@ fn main() -> ExitCode {
                         let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "# (no file — these are the defaults)
 ".into());
                         print!("{text}");
-                        println!("# effective close list: {:?}", config::Config::effective_list(&c.close, crate::anim::CLOSE_EFFECTS));
+                        println!("# effective close list: {:?}", config::Config::effective_list(&c.close, &crate::anim::close_effects()));
                     }
                     Err(e) => eprintln!("hypreffectsd: {e}"),
                 }
