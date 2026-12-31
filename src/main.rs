@@ -87,6 +87,10 @@ fn main() -> ExitCode {
         }
         Some("capture") => {
             let mut req = json!({"cmd": "capture"});
+            if args.len() == 2 && args[1] == "toplevel" {
+                req["toplevel"] = json!(true);
+                return ExitCode::from(api::run_client(&req) as u8);
+            }
             if args.len() == 5 {
                 let nums: Result<Vec<i64>, _> = args[1..5].iter().map(|s| s.parse::<i64>()).collect();
                 match nums {

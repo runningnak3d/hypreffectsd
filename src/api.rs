@@ -127,9 +127,13 @@ pub enum Request {
     },
     /// Capture screen pixels into a texture.
     /// Default rect: the focused window (`hyprctl activewindow`).
+    /// `toplevel`: the focused window's own surface instead of the
+    /// screen where it is (hyprland_toplevel_export_v1).
     Capture {
         #[serde(default)]
         rect: Option<Rect>,
+        #[serde(default)]
+        toplevel: bool,
     },
     /// Play an animation over the overlay. M2 supports `anim: "ghost"`
     /// and `anim: "tornado"` (a capture is required as source material).

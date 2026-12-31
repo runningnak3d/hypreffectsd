@@ -284,6 +284,12 @@ release; the daemon only follows. A tiled window floats when grabbed,
 and that is an event (`changefloatingmode`), so the watch picks it up
 too.
 
+The drag's capture is the window's own surface (`hyprland_toplevel_
+export_v1`, vendored in `protocols/`), not a copy of the screen: a
+window grabbed at speed comes out sharp, and nothing covering it — a
+bar, another window — is in the image. Closes and morphs still copy
+the screen region; for a tiled window that is the same pixels.
+
 The cloth is **hyprimate's**, ported (`anim/dragcloth`,
 `resources/hyprimate/README.md` for what came from where): a 57×57
 sheet on a rod — the window's top edge follows exactly, the body is

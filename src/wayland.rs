@@ -34,6 +34,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
+use wayland_client::WEnum;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
@@ -41,7 +42,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
 };
 use wayland_protocols_wlr::screencopy::v1::client::{
-    zwlr_screencopy_frame_v1::{Event as FrameEvent, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
@@ -230,14 +231,81 @@ struct TextureEntry {
     rect: Rect,
 }
 
-/// A screencopy frame in flight.
+/// hyprland-toplevel-export-v1 (vendored in `protocols/`, from
+/// hyprwm/hyprland-protocols): a window's own pixels, wherever the
+/// window is and whatever covers it. A screencopy of a region is a
+/// picture of the screen there — of a window in motion, a smear.
+mod toplevel_export {
+    // As wayland-scanner's docs shape it: the low-level interfaces in
+    // `__interfaces`, the objects beside them, the core protocol in
+    // scope for both. (The XML is trimmed of its v2 request, which
+    // imports zwlr_foreign_toplevel_management_v1: this daemon binds
+    // version 1 and captures by Hyprland's own handle.)
+    #![allow(unused_imports, redundant_imports, clippy::single_component_path_imports)]
+    use wayland_client;
+    use wayland_client::protocol::*;
+
+    pub mod __interfaces {
+        use wayland_client;
+        use wayland_client::protocol::__interfaces::*;
+        use wayland_backend;
+        wayland_scanner::generate_interfaces!("protocols/hyprland-toplevel-export-v1.xml");
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_client_code!("protocols/hyprland-toplevel-export-v1.xml");
+}
+
+use toplevel_export::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1;
+use toplevel_export::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1;
+
+/// A capture frame in flight: the compositor's two ways of handing over
+/// pixels.
+enum CaptureFrame {
+    /// A region of the output (zwlr_screencopy): what is on screen there.
+    Screencopy(ZwlrScreencopyFrameV1),
+    /// One window's own surface (hyprland_toplevel_export).
+    Toplevel(HyprlandToplevelExportFrameV1),
+}
+
+impl CaptureFrame {
+    fn copy(&self, buffer: &wl_buffer::WlBuffer) {
+        match self {
+            CaptureFrame::Screencopy(frame) => frame.copy(buffer),
+            CaptureFrame::Toplevel(frame) => frame.copy(buffer, 1),
+        }
+    }
+    fn destroy(&self) {
+        match self {
+            CaptureFrame::Screencopy(frame) => frame.destroy(),
+            CaptureFrame::Toplevel(frame) => frame.destroy(),
+        }
+    }
+}
+
+/// What a capture frame says, whichever protocol said it.
+#[derive(Debug)]
+enum FrameEvent {
+    Buffer { format: WEnum<wl_shm::Format>, width: u32, height: u32, stride: u32 },
+    BufferDone,
+    Flags { y_invert: bool },
+    Ready,
+    Failed,
+    Damage,
+    LinuxDmabuf,
+}
+
+/// A capture in flight.
 struct PendingCapture {
-    frame: ZwlrScreencopyFrameV1,
+    frame: CaptureFrame,
     /// (format, width, height, stride) from the `buffer` event.
     shm: Option<(wl_shm::Format, u32, u32, u32)>,
     y_invert: bool,
     copied: bool,
     buffer: Option<wl_buffer::WlBuffer>,
+    /// The window's own pixels: nothing on screen is in them, so no
+    /// bar to smear out either.
+    toplevel: bool,
     /// The (pre-clipped) logical rect the ghost should draw at.
     rect: Rect,
     notify: UnixStream,
@@ -299,6 +367,8 @@ pub(crate) struct OverlayState {
     output_state: OutputState,
     shm: Shm,
     screencopy: Option<ZwlrScreencopyManagerV1>,
+    /// Hyprland's toplevel export, when the compositor speaks it.
+    toplevel_export: Option<HyprlandToplevelExportManagerV1>,
     surface: wl_surface::WlSurface,
     /// Raw `wl_display` pointer for wgpu surface creation.
     display_ptr: *mut std::ffi::c_void,
@@ -517,6 +587,16 @@ impl OverlayState {
                 None
             }
         };
+        let toplevel_export = match globals.bind(qh, 1..=1, CaptureManagerData) {
+            Ok(m) => {
+                log::info!("hyprland_toplevel_export_v1 bound — windows captured as themselves");
+                Some(m)
+            }
+            Err(e) => {
+                log::warn!("hyprland_toplevel_export_v1 unavailable: {e} — captures are screen copies");
+                None
+            }
+        };
         let view_ws = compositor.view_workspace().ok();
         Self {
             compositor,
@@ -530,6 +610,7 @@ impl OverlayState {
             output_state: OutputState::new(globals, qh),
             shm,
             screencopy,
+            toplevel_export,
             surface,
             display_ptr,
             qh: qh.clone(),
@@ -1103,11 +1184,12 @@ impl OverlayState {
         );
         log::info!("capturing tex#{tex_id} rect {clipped:?}");
         self.pending = Some(PendingCapture {
-            frame,
+            frame: CaptureFrame::Screencopy(frame),
             shm: None,
             y_invert: false,
             copied: false,
             buffer: None,
+            toplevel: false,
             rect: clipped,
             notify,
             tex_id,
@@ -1116,14 +1198,58 @@ impl OverlayState {
         Ok(())
     }
 
-    /// screencopy frame events land here (via CaptureFrameData).
+    /// Begin capturing one window's own surface (`rect` is where the
+    /// window is, for the record). Not a screen copy: a window in
+    /// motion comes out sharp, and nothing covering it is in the image.
+    fn begin_toplevel_capture(&mut self, address: &str, rect: Rect, notify: UnixStream) -> Result<(), String> {
+        let reject = |notify: &UnixStream, e: String| -> Result<(), String> {
+            api::respond(notify, &api::err_response(&e));
+            Err(e)
+        };
+        let Some(manager) = self.toplevel_export.as_ref() else {
+            return reject(&notify, "toplevel export unavailable on this compositor".into());
+        };
+        if self.pending.is_some() {
+            api::respond(&notify, &api::err_response("busy: capture already in progress"));
+            return Ok(());
+        }
+        if self.gpu.is_none() {
+            return reject(&notify, "overlay GPU not ready".into());
+        }
+        // The protocol takes Hyprland's own view handle: the low 32 bits
+        // of the window's address (ViewQuery.cpp: `handle`).
+        let handle = u64::from_str_radix(address.trim_start_matches("0x"), 16)
+            .ok()
+            .map(|a| (a & 0xFFFF_FFFF) as u32)
+            .filter(|h| *h != 0)
+            .ok_or_else(|| format!("{address:?} is not a window address"))?;
+        let tex_id = self.next_tex_id;
+        self.next_tex_id += 1;
+        let frame = manager.capture_toplevel(0, handle, &self.qh, CaptureFrameData);
+        log::info!("capturing tex#{tex_id}: the toplevel {address} at {rect:?}");
+        self.pending = Some(PendingCapture {
+            frame: CaptureFrame::Toplevel(frame),
+            shm: None,
+            y_invert: false,
+            copied: false,
+            buffer: None,
+            toplevel: true,
+            rect,
+            notify,
+            tex_id,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// Capture frame events land here (via CaptureFrameData).
     fn on_capture_event(&mut self, event: FrameEvent, qh: &QueueHandle<Self>) {
         let Some(pending) = self.pending.as_mut() else { return };
         match event {
             FrameEvent::Buffer { format, width, height, stride } => {
                 match format.into_result() {
                     Ok(format) => pending.shm = Some((format, width, height, stride)),
-                    Err(e) => log::warn!("screencopy announced unknown shm format: {e}"),
+                    Err(e) => log::warn!("capture announced unknown shm format: {e}"),
                 }
             }
             FrameEvent::BufferDone => {
@@ -1138,10 +1264,10 @@ impl OverlayState {
                     self.fail_capture(&format!("copy setup failed: {e}"));
                 }
             }
-            FrameEvent::Flags { flags } => {
-                pending.y_invert = (u32::from(flags) & 1) != 0;
+            FrameEvent::Flags { y_invert } => {
+                pending.y_invert = y_invert;
             }
-            FrameEvent::Ready { .. } => {
+            FrameEvent::Ready => {
                 if let Err(e) = self.finish_capture(qh) {
                     self.fail_capture(&format!("upload failed: {e}"));
                 }
@@ -1149,11 +1275,9 @@ impl OverlayState {
             FrameEvent::Failed => {
                 self.fail_capture("compositor reported capture failure");
             }
-            FrameEvent::Damage { .. } => {} // plain copy: damage is irrelevant
-            FrameEvent::LinuxDmabuf { .. } => {
-                // dmabuf path announced; we use shm (fine to ignore).
-            }
-            _ => {}
+            // Plain copies: damage is irrelevant; dmabuf is announced
+            // and we use shm.
+            FrameEvent::Damage | FrameEvent::LinuxDmabuf => {}
         }
     }
 
@@ -1234,10 +1358,13 @@ impl OverlayState {
         }
 
         // Strips a bar covers hold the bar's pixels, not the window's:
-        // fill them from the nearest row the window does show.
-        let output = self.output_rect.unwrap_or(pending.rect);
-        if let Ok(bars) = self.compositor.bars(&output) {
-            smear_bars(&mut pixels, width, height, pending.rect, self.scale, &bars);
+        // fill them from the nearest row the window does show. (A
+        // toplevel capture has no screen in it; nothing to fill.)
+        if !pending.toplevel {
+            let output = self.output_rect.unwrap_or(pending.rect);
+            if let Ok(bars) = self.compositor.bars(&output) {
+                smear_bars(&mut pixels, width, height, pending.rect, self.scale, &bars);
+            }
         }
         let texture = {
             let gpu = self.gpu.as_mut().ok_or("overlay GPU not ready")?;
@@ -1918,7 +2045,7 @@ impl OverlayState {
         log::info!("drag: {} moving under the pointer; capturing", win.class);
         match UnixStream::pair() {
             Ok((notify, _)) => {
-                let started = self.begin_capture(Some(rect), notify).is_ok() && self.pending.is_some();
+                let started = self.begin_toplevel_capture(&address, rect, notify).is_ok() && self.pending.is_some();
                 if started {
                     self.after_capture = Some(AfterCapture::Drag { address, rect });
                     self.drag = Drag::Capturing;
@@ -2908,7 +3035,18 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 log::warn!("puddle rejected: {e}");
             }
         }
-        api::Request::Capture { rect } => {
+        api::Request::Capture { rect, toplevel } => {
+            if toplevel {
+                match state.compositor.focused_window() {
+                    Ok(win) => {
+                        if let Err(e) = state.begin_toplevel_capture(&win.address, win.rect, stream) {
+                            log::warn!("toplevel capture rejected: {e}");
+                        }
+                    }
+                    Err(e) => api::respond(&stream, &api::err_response(&e)),
+                }
+                return;
+            }
             if let Err(e) = state.begin_capture(rect, stream) {
                 log::warn!("capture rejected: {e}");
             }
@@ -3430,6 +3568,54 @@ impl Dispatch2<ZwlrScreencopyFrameV1, OverlayState> for CaptureFrameData {
         _conn: &Connection,
         qh: &QueueHandle<OverlayState>,
     ) {
+        use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::Event as E;
+        let event = match event {
+            E::Buffer { format, width, height, stride } => FrameEvent::Buffer { format, width, height, stride },
+            E::Flags { flags } => FrameEvent::Flags { y_invert: (u32::from(flags) & 1) != 0 },
+            E::Ready { .. } => FrameEvent::Ready,
+            E::Failed => FrameEvent::Failed,
+            E::Damage { .. } => FrameEvent::Damage,
+            E::LinuxDmabuf { .. } => FrameEvent::LinuxDmabuf,
+            E::BufferDone => FrameEvent::BufferDone,
+            // The generated enums are non_exhaustive.
+            _ => return,
+        };
+        state.on_capture_event(event, qh);
+    }
+}
+
+impl Dispatch2<HyprlandToplevelExportManagerV1, OverlayState> for CaptureManagerData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &HyprlandToplevelExportManagerV1,
+        _event: <HyprlandToplevelExportManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+impl Dispatch2<HyprlandToplevelExportFrameV1, OverlayState> for CaptureFrameData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &HyprlandToplevelExportFrameV1,
+        event: <HyprlandToplevelExportFrameV1 as Proxy>::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<OverlayState>,
+    ) {
+        use toplevel_export::hyprland_toplevel_export_frame_v1::Event as E;
+        // A toplevel image is always upright.
+        let event = match event {
+            E::Buffer { format, width, height, stride } => FrameEvent::Buffer { format, width, height, stride },
+            E::Flags { .. } => FrameEvent::Flags { y_invert: false },
+            E::Ready { .. } => FrameEvent::Ready,
+            E::Failed => FrameEvent::Failed,
+            E::Damage { .. } => FrameEvent::Damage,
+            E::LinuxDmabuf { .. } => FrameEvent::LinuxDmabuf,
+            E::BufferDone => FrameEvent::BufferDone,
+        };
         state.on_capture_event(event, qh);
     }
 }

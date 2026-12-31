@@ -488,6 +488,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 name = "hypreffectsd"
 version = "0.2.0"
 dependencies = [
+ "bitflags",
  "bytemuck",
  "env_logger",
  "image",
@@ -501,9 +502,11 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "toml",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-scanner",
  "wgpu",
 ]
 

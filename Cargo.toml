@@ -23,6 +23,11 @@ wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.1", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wgpu = "31.0.1"
+# The one Hyprland protocol this daemon speaks beyond the standards:
+# hyprland-toplevel-export-v1 (protocols/), a window's own pixels.
+wayland-scanner = "0.31"
+bitflags = "2"
+wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
 
 [build-dependencies]
 # wgsl-in: the shader gate (parses shaders/*.wgsl and the generated
