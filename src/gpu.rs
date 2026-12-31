@@ -469,6 +469,11 @@ impl Lcg {
 
 /// Build the parametric storm mesh. Topology is static forever; all
 /// shape and animation live in uniforms inside the vertex shader.
+// Every block ends by advancing `first`, including the last one — a block
+// that was last-in-file when written and skipped that line made the next
+// piece added after it begin where it began (three times). The final
+// advance is unread today; storm_mesh_pieces_partition is the guard.
+#[allow(unused_assignments)]
 pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12]) {
     let mut verts: Vec<StormVertex> = Vec::new();
     let mut idx: Vec<u32> = Vec::new();
@@ -667,6 +672,10 @@ pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12
             }
         }
         genie_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        // Advance `first` — see the note on the flames block. This block
+        // was once the last in the file and skipped it; when the lava pool
+        // was added after it, the pool's range began at the genie grid.
+        first = idx.len() as u32;
     }
 
     // -- lava pool band (kind 6): grid across the pool rect -------------
@@ -748,6 +757,17 @@ pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12
             idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
         }
         flames_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        // Every block must advance `first`: the next piece computes its
+        // range from it. Three blocks that were last-in-file when they
+        // were written skipped this line, and each piece later added
+        // after them began where they begin (genie→pool, flames→tidal
+        // sheet, tidal spray→lava drips). The visible one: the portal
+        // draws the tidal sheet through a vertex stage that ignores
+        // `kind`, so it rendered the 48 flame billboards (uv corners ±1)
+        // as a sheet covering the screen from the origin to the window's
+        // bottom-right corner. storm_mesh_pieces_partition guards all of
+        // them now.
+        first = idx.len() as u32;
     }
 
     // -- tidal sheet (tidal kind 0): grid over the window; the water --
@@ -800,6 +820,9 @@ pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12
             idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
         }
         tidalspray_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        // Advance `first` — see the note on the flames block. The lava
+        // drips were added after this block and inherited its start.
+        first = idx.len() as u32;
     }
 
     // -- lava drips (lava kind 3): molten droplets falling from the ----
@@ -826,6 +849,9 @@ pub(crate) fn build_storm_mesh() -> (Vec<StormVertex>, Vec<u32>, [StormPiece; 12
             idx.extend_from_slice(&[v, v + 1, v + 2, v + 2, v + 1, v + 3]);
         }
         lavadrips_piece = StormPiece { first_index: first, count: idx.len() as u32 - first };
+        // Last in the file today — advance anyway, so the next block
+        // added after this one cannot inherit a stale start.
+        first = idx.len() as u32;
     }
 
     (verts, idx, [window_piece, debris_piece, tube_piece, streamers_piece, pieces_piece, genie_piece, pool_piece, lavasheet_piece, flames_piece, tidalsheet_piece, tidalspray_piece, lavadrips_piece])
@@ -1425,6 +1451,32 @@ mod tests {
         let max_i = idx.iter().copied().max().unwrap();
         println!("max index={} (verts={})", max_i, verts.len());
         assert!((max_i as usize) < verts.len(), "index out of vertex range!");
+    }
+    #[test]
+    fn storm_mesh_pieces_partition() {
+        // Every piece must own a disjoint, contiguous slice of the index
+        // buffer, and together they must cover all of it. A piece that
+        // starts where another begins gets drawn by every pipeline that
+        // draws the other — see the note on the flames block.
+        let (_, idx, pieces) = build_storm_mesh();
+        let names = [
+            "window", "debris", "tube", "streamers", "pieces", "genie", "pool", "lavasheet",
+            "flames", "tidalsheet", "tidalspray", "lavadrips",
+        ];
+        let mut ranges: Vec<(u32, u32, &str)> = pieces
+            .iter()
+            .zip(names)
+            .map(|(p, n)| (p.first_index, p.count, n))
+            .collect();
+        ranges.sort_by_key(|r| r.0);
+        println!("idx={} pieces(first,count,name): {:?}", idx.len(), ranges);
+        let mut cursor = 0u32;
+        for (first, count, name) in ranges {
+            assert!(count > 0, "{name}: empty piece");
+            assert_eq!(first, cursor, "{name}: overlaps the piece before it or leaves a gap");
+            cursor = first + count;
+        }
+        assert_eq!(cursor as usize, idx.len(), "pieces do not cover the index buffer");
     }
 }
 
