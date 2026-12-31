@@ -71,6 +71,10 @@ const TOK_API: usize = 1;
 const TOK_CLIENT: usize = 2;
 const TOK_EVENTS: usize = 3;
 
+/// The overlay's layer-shell namespace — the one surface above the
+/// windows that is ours.
+pub const OVERLAY_NAMESPACE: &str = "hypreffectsd";
+
 /// Two presents closer together than this are one frame shown twice —
 /// and, under FIFO, a queue filling. The loop skips them.
 const MIN_PRESENT: Duration = Duration::from_millis(12);
@@ -1229,6 +1233,12 @@ impl OverlayState {
             }
         }
 
+        // Strips a bar covers hold the bar's pixels, not the window's:
+        // fill them from the nearest row the window does show.
+        let output = self.output_rect.unwrap_or(pending.rect);
+        if let Ok(bars) = self.compositor.bars(&output) {
+            smear_bars(&mut pixels, width, height, pending.rect, self.scale, &bars);
+        }
         let texture = {
             let gpu = self.gpu.as_mut().ok_or("overlay GPU not ready")?;
             gpu.upload_texture(width, height, &pixels)
@@ -1971,6 +1981,7 @@ impl OverlayState {
         cloth.set_settle(Duration::from_millis(c.settle_ms));
         let cloth: SharedCloth = std::rc::Rc::new(std::cell::RefCell::new(cloth));
         let (bw, bh) = self.buffer_size();
+        let bars = self.sheet_bars();
         let anim = Box::new(DragAnim::new(
             texture,
             cloth.clone(),
@@ -1978,6 +1989,7 @@ impl OverlayState {
             c.shine,
             self.scale as f32,
             [bw as f32, bh as f32],
+            bars,
         ));
         let (notify, held) = UnixStream::pair().map_err(|e| format!("answer socket: {e}"))?;
         let grab = self
@@ -2002,6 +2014,18 @@ impl OverlayState {
         );
         self.drag = Drag::Following { address: address.to_string(), tex_id: pending.tex_id, cloth, grab, _held: held };
         Ok(())
+    }
+
+    /// The bars the drag sheet stays under, up to two, in buffer pixels.
+    fn sheet_bars(&self) -> [[f32; 4]; 2] {
+        let mut out = [[0.0; 4]; 2];
+        let Some(output) = self.output_rect else { return out };
+        let Ok(bars) = self.compositor.bars(&output) else { return out };
+        let s = self.scale as f32;
+        for (slot, bar) in out.iter_mut().zip(bars) {
+            *slot = [bar.x as f32 * s, bar.y as f32 * s, bar.w as f32 * s, bar.h as f32 * s];
+        }
+        out
     }
 
     /// Following: the sheet is told where the window is; when the
@@ -2158,8 +2182,9 @@ impl OverlayState {
                     h: origin.h,
                 }
             });
+            let bars = self.sheet_bars();
             let anim = Box::new(
-                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px).scripted(path),
+                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px, bars).scripted(path),
             );
             let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
             self.begin_anim(anim, notify)?;
@@ -2398,7 +2423,7 @@ pub fn run_session(
     // Fullscreen transparent overlay on the top layer. exclusive_zone -1
     // ignores bars/panels; keyboard interactivity stays off.
     let layer =
-        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("hypreffectsd"), target.as_ref());
+        layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some(OVERLAY_NAMESPACE), target.as_ref());
     layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
     layer.set_exclusive_zone(-1);
     layer.set_margin(0, 0, 0, 0);
@@ -2776,6 +2801,34 @@ fn begin_morph(
         log::warn!("morph rejected: {e}");
     } else {
         state.after_capture = Some(AfterCapture::Morph(Box::new(plan)));
+    }
+}
+
+/// Fill the rows of a capture that a bar covers with the window's
+/// nearest shown row: the top strip from the first row below the bar,
+/// the bottom strip from the last row above it. `rect` is the capture
+/// in logical pixels; the buffer is `scale` times that.
+fn smear_bars(pixels: &mut [u8], width: u32, height: u32, rect: Rect, scale: i32, bars: &[Rect]) {
+    let scale = scale.max(1) as u32;
+    let row_bytes = width as usize * 4;
+    for bar in bars {
+        let Some(hit) = bar.intersect(&rect) else { continue };
+        let top = ((hit.y - rect.y) as u32 * scale).min(height);
+        let bottom = ((hit.y + hit.h as i32 - rect.y) as u32 * scale).min(height);
+        if top >= bottom || row_bytes == 0 {
+            continue;
+        }
+        // Copy from the first row below the strip when there is one,
+        // else the last row above it.
+        let (source, take) = if bottom < height { (bottom, true) } else if top > 0 { (top - 1, true) } else { (0, false) };
+        if !take {
+            continue;
+        }
+        let src: Vec<u8> = pixels[source as usize * row_bytes..(source as usize + 1) * row_bytes].to_vec();
+        for row in top..bottom {
+            let to = row as usize * row_bytes;
+            pixels[to..to + row_bytes].copy_from_slice(&src);
+        }
     }
 }
 
@@ -3396,3 +3449,53 @@ impl Dispatch2<wl_buffer::WlBuffer, OverlayState> for CaptureBufferData {
     }
 }
 
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    fn frame() -> (Vec<u8>, u32, u32) {
+        // 4×4, row r filled with r in every byte.
+        (vec![0u8; 64], 4, 4)
+    }
+
+    #[test]
+    fn a_top_bar_is_filled_from_below() {
+        let (mut pixels, w, h) = frame();
+        for r in 0..4 {
+            pixels[r * 16..(r + 1) * 16].fill(r as u8);
+        }
+        smear_bars(&mut pixels, w, h, Rect { x: 0, y: 0, w: 4, h: 4 }, 1, &[Rect { x: 0, y: 0, w: 4, h: 1 }]);
+        assert_eq!(&pixels[..16], &pixels[16..32], "row 0 takes row 1");
+        assert_eq!(pixels[32], 2, "the rest is untouched");
+    }
+
+    #[test]
+    fn a_bottom_bar_is_filled_from_above() {
+        let (mut pixels, w, h) = frame();
+        for r in 0..4 {
+            pixels[r * 16..(r + 1) * 16].fill(r as u8);
+        }
+        smear_bars(&mut pixels, w, h, Rect { x: 0, y: 0, w: 4, h: 4 }, 1, &[Rect { x: 0, y: 3, w: 4, h: 1 }]);
+        assert_eq!(&pixels[48..], &pixels[32..48], "row 3 takes row 2");
+        assert_eq!(pixels[0], 0);
+    }
+
+    #[test]
+    fn a_bar_the_capture_does_not_reach_changes_nothing() {
+        let (mut pixels, w, h) = frame();
+        let before = pixels.clone();
+        smear_bars(&mut pixels, w, h, Rect { x: 0, y: 100, w: 4, h: 4 }, 1, &[Rect { x: 0, y: 0, w: 4, h: 1 }]);
+        assert_eq!(pixels, before);
+    }
+
+    #[test]
+    fn scale_two_rows() {
+        // An 8×8 buffer for a 4×4 logical rect at scale 2.
+        let (mut pixels, _, _) = (vec![0u8; 8 * 8 * 4], 8, 8);
+        for r in 0..8 {
+            pixels[r * 32..(r + 1) * 32].fill(r as u8);
+        }
+        smear_bars(&mut pixels, 8, 8, Rect { x: 0, y: 0, w: 4, h: 4 }, 2, &[Rect { x: 0, y: 0, w: 4, h: 1 }]);
+        assert_eq!(&pixels[..32], &[2u8; 32], "buffer rows 0 and 1 take row 2");
+    }
+}

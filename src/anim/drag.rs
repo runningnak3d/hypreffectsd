@@ -37,6 +37,8 @@ pub struct DragAnim {
     /// `preview drag-cloth`: the window is not moving, so the sheet
     /// follows a scripted path around its resting place instead.
     script: Option<Box<dyn Fn(Duration) -> WinBox>>,
+    /// The bars the sheet stays under, in buffer pixels (x, y, w, h).
+    bars: [[f32; 4]; 2],
 }
 
 impl DragAnim {
@@ -47,6 +49,7 @@ impl DragAnim {
         shine: f64,
         scale: f32,
         buffer: [f32; 2],
+        bars: [[f32; 4]; 2],
     ) -> Self {
         DragAnim {
             texture,
@@ -58,6 +61,7 @@ impl DragAnim {
             sheet: Sheet { vertices: Vec::new(), indices: Vec::new() },
             last: None,
             script: None,
+            bars,
         }
     }
 
@@ -111,6 +115,8 @@ impl Animation for DragAnim {
                     window.h as f32 * s,
                 ],
                 buffer: [self.buffer[0], self.buffer[1], self.shading, self.shine],
+                bar_a: self.bars[0],
+                bar_b: self.bars[1],
             },
             vertices: &self.sheet.vertices,
             indices: &self.sheet.indices,

@@ -14,6 +14,8 @@
 struct Uni {
     box: vec4<f32>,    // the window: x, y, w, h in buffer pixels
     buffer: vec4<f32>, // overlay w, h; shading; shine
+    bar_a: vec4<f32>,  // bars the sheet stays under (x, y, w, h; h = 0: none)
+    bar_b: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uni: Uni;
@@ -56,6 +58,10 @@ fn vs(@location(0) p: vec2<f32>, @location(1) n: vec3<f32>, @builtin(vertex_inde
     return out;
 }
 
+fn under(p: vec2<f32>, bar: vec4<f32>) -> bool {
+    return bar.w > 0.0 && p.x >= bar.x && p.x < bar.x + bar.z && p.y >= bar.y && p.y < bar.y + bar.w;
+}
+
 fn ramp(texel: f32) -> vec4<f32> {
     let shade = (texel - 128.0) / 127.0;
     let light = floor(max(shade, 0.0) * 114.75 + 0.5) / 255.0;
@@ -65,6 +71,11 @@ fn ramp(texel: f32) -> vec4<f32> {
 
 @fragment
 fn fs(in: VSOut) -> @location(0) vec4<f32> {
+    // The sheet is above everything; the window it stands for is under
+    // the bars. Stay under them too.
+    if (under(in.pos.xy, uni.bar_a) || under(in.pos.xy, uni.bar_b)) {
+        discard;
+    }
     // Raster interpolation can round a boundary uv just outside the
     // sheet; clamp to the edge as a clamp-to-edge sampler would.
     let c = textureSample(tex, samp, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));

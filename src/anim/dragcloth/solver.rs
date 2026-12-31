@@ -276,7 +276,11 @@ fn make_attachments(edges: &[Edge], w: &[f32; VERTICES]) -> Vec<Attachment> {
             let through = d + length;
             if through < distance[neighbor as usize] {
                 distance[neighbor as usize] = through;
-                pin[neighbor as usize] = vertex;
+                // Tied to the pin the path started from — not to the
+                // vertex it arrived from. (The first version tied every
+                // vertex to its predecessor: nothing was ever tied to
+                // the rod, and a sheet at rest sagged under gravity.)
+                pin[neighbor as usize] = pin[vertex as usize];
                 todo.push(Reverse((through.to_bits(), neighbor)));
             }
         }
@@ -383,6 +387,12 @@ impl Solver {
             attachments,
             scalar: false,
         }
+    }
+
+    /// Tests: a vertex's rope, if it has one.
+    #[cfg(test)]
+    pub(crate) fn rope(&self, vertex: usize) -> Option<(usize, f32)> {
+        self.attachments.iter().find(|a| a.vertex as usize == vertex).map(|a| (a.pin as usize, a.range))
     }
 
     /// Tests: the constraint sets and their level ends.

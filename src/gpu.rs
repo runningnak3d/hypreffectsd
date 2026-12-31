@@ -116,6 +116,10 @@ pub struct ClothUniforms {
     pub window: [f32; 4],
     /// Overlay w, h; shadow strength (shading); highlight (shine).
     pub buffer: [f32; 4],
+    /// Up to two bars (x, y, w, h in buffer pixels; h = 0: none) the
+    /// sheet stays under, as the real window would.
+    pub bar_a: [f32; 4],
+    pub bar_b: [f32; 4],
 }
 
 /// Which library effect a `DrawOp::Effect` draws — an index into

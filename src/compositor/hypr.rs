@@ -91,6 +91,17 @@ impl Compositor for Hyprland {
         window_by_address(address)
     }
 
+    /// `hyprctl layers -j`: level 2 (top) and 3 (overlay) surfaces that
+    /// are thin strips at least half the output wide — the bars. The
+    /// daemon's own overlay and the wide, mostly transparent surfaces
+    /// (a dock, notifications) are not bars.
+    fn bars(&self, output: &Rect) -> Result<Vec<Rect>, String> {
+        let out = hyprctl(&["layers", "-j"])?;
+        let v: Value =
+            serde_json::from_slice(&out).map_err(|e| format!("hyprctl layers unparsable: {e}"))?;
+        Ok(bars_from_layers(&v, output))
+    }
+
     /// `j/activewindow` over the command socket: about 40 µs a call,
     /// a tenth of a percent of a core at 60 Hz on both sides.
     fn poll_focused_window(&self) -> Result<Option<WindowInfo>, String> {
@@ -342,6 +353,38 @@ fn eval_checked(lua: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The bars in `hyprctl layers -j`'s tree (monitor → levels → surfaces).
+fn bars_from_layers(v: &Value, output: &Rect) -> Vec<Rect> {
+    let mut bars = Vec::new();
+    for (_monitor, levels) in v.as_object().into_iter().flatten() {
+        let Some(levels) = levels.get("levels").and_then(|l| l.as_object()) else { continue };
+        for (level, surfaces) in levels {
+            if !matches!(level.parse::<u8>(), Ok(l) if l >= 2) {
+                continue;
+            }
+            for s in surfaces.as_array().into_iter().flatten() {
+                let ns = s.get("namespace").and_then(|n| n.as_str()).unwrap_or("");
+                if ns == crate::wayland::OVERLAY_NAMESPACE {
+                    continue;
+                }
+                let (x, y, w, h) = (
+                    s.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                    s.get("y").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                    s.get("w").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    s.get("h").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                );
+                // A bar is thin and spans the output; a dock or a
+                // notification layer is tall or narrow, and mostly
+                // transparent where it overlaps a window.
+                if h > 0 && h <= 64 && w >= output.w / 2 {
+                    bars.push(Rect { x, y, w, h });
+                }
+            }
+        }
+    }
+    bars
+}
+
 fn parse_window(v: &Value) -> Option<WindowInfo> {
     let mapped = v.get("mapped").and_then(|m| m.as_bool())?;
     if !mapped {
@@ -549,6 +592,28 @@ fn focused_output() -> Option<OutputInfo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bars_are_the_thin_strips_above_the_windows() {
+        let v: serde_json::Value = serde_json::json!({
+            "eDP-1": {"levels": {
+                "0": [{"namespace": "background", "x": 0, "y": 0, "w": 1920, "h": 1200}],
+                "2": [
+                    {"namespace": "omarchy-bar", "x": 0, "y": 0, "w": 1920, "h": 30},
+                    {"namespace": "bottombar", "x": 0, "y": 1170, "w": 1920, "h": 30},
+                    {"namespace": "omarchy-dock", "x": 0, "y": 30, "w": 437, "h": 1140},
+                    {"namespace": "hypreffectsd", "x": 0, "y": 0, "w": 1920, "h": 1200}
+                ],
+                "3": [{"namespace": "omarchy-notifications", "x": 1245, "y": 0, "w": 675, "h": 1200}]
+            }}
+        });
+        let output = Rect { x: 0, y: 0, w: 1920, h: 1200 };
+        let bars = bars_from_layers(&v, &output);
+        assert_eq!(
+            bars,
+            vec![Rect { x: 0, y: 0, w: 1920, h: 30 }, Rect { x: 0, y: 1170, w: 1920, h: 30 }]
+        );
+    }
+
     use super::*;
 
     /// Socket2 lines, as Hyprland 0.57 formats them: `event>>data`, the

@@ -181,6 +181,11 @@ impl Stepper {
     }
 
     #[cfg(test)]
+    pub(crate) fn rope(&self, vertex: usize) -> Option<(usize, f32)> {
+        self.solver.rope(vertex)
+    }
+
+    #[cfg(test)]
     pub(crate) fn constraints(
         &self,
     ) -> (&[super::solver::Edge], &[usize], &[super::solver::Hinge], &[usize], usize) {

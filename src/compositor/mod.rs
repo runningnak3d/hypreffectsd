@@ -110,6 +110,12 @@ pub trait Compositor {
     /// The focused window, for callers that ask every frame (a drag
     /// following the hand). Cheap by construction: no process spawned.
     fn poll_focused_window(&self) -> Result<Option<WindowInfo>, String>;
+    /// Layer surfaces above the windows that are bars: thin strips
+    /// across `output` (a panel, a dock bar), in global logical pixels.
+    /// A capture of a window under one of them holds the bar's pixels,
+    /// so the caller fills the strip from the window's own rows and
+    /// keeps its sheet from covering the bar.
+    fn bars(&self, output: &Rect) -> Result<Vec<Rect>, String>;
     /// Where the window is mapped right now (`None` = not mapped).
     fn window_workspace(&self, address: &str) -> Option<String>;
     fn view_workspace(&self) -> Result<String, String>;
