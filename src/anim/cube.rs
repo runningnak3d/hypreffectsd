@@ -607,7 +607,11 @@ impl CubeCore {
             }
             let d = sub(hit, f.centre);
             let lx = dot(d, f.right) / dot(f.right, f.right);
-            let ly = dot(d, f.up) / dot(f.up, f.up);
+            // A cube's cap shows its image stretched down the face while
+            // the cube is up (`stretch`, the shader's): where the point
+            // is in the image is where it is on the screen.
+            let stretch = if f.normal[1].abs() > 0.99 { 1.0 + (self.aspect - 1.0) * self.out } else { 1.0 };
+            let ly = dot(d, f.up) / dot(f.up, f.up) / stretch;
             let pick = (lx.abs() <= 1.0 && ly.abs() <= 1.0 && index < self.faces.len()).then_some(Pick {
                 face: index,
                 u: (lx + 1.0) * 0.5,
@@ -627,7 +631,7 @@ impl CubeCore {
             view: [self.q.v[0], self.q.v[1], self.q.v[2], self.dist()],
             frame: [self.q.w, self.seat(), self.aspect, self.dim],
             band: [scale_y, center, uv0, uv1],
-            count: [self.die.faces.len() as f32, 0.0, 0.0, 0.0],
+            count: [self.die.faces.len() as f32, f32::from(self.die.ends), self.out, 0.0],
             faces: [FaceUniforms::zeroed(); CUBE_MAX_FACES],
         };
         for (i, f) in self.die.faces.iter().enumerate() {
@@ -771,19 +775,21 @@ mod tests {
     fn every_count_is_its_die_and_starts_flat_on_its_own() {
         for n in 2..=12 {
             let c = core(n);
-            assert_eq!(c.die.faces.len(), if n == 3 { 4 } else { n }, "{n} workspaces");
+            assert_eq!(c.die.faces.len(), n, "{n} workspaces, {n} faces carrying them");
             assert_eq!(c.front(), Some(0), "{n}: flat on the workspace it was raised on");
             assert_eq!(c.q, c.die.faces[0].rest);
             near(c.dist(), c.die.faces[0].apothem + FOCAL, "{n}: the face a FOCAL away");
             assert_eq!(c.seat(), 0.0, "{n}: no seat flat");
             assert!(matches!(c.stage, Stage::Entering { .. }));
         }
-        assert_eq!(core(5).die.kind, "square pyramid");
-        assert_eq!(core(8).die.kind, "octahedron");
+        // "A cube can hold 6 workspaces or an octagon hold 8": the sides.
+        assert_eq!(core(5).die.kind, "pentagonal drum");
+        assert_eq!(core(7).die.kind, "heptagonal drum", "a true septagon");
+        assert_eq!(core(8).die.kind, "octagonal drum");
     }
 
     #[test]
-    fn entered_on_the_fifth_it_starts_on_the_pyamids_base() {
+    fn entered_on_the_fifth_it_starts_on_that_side() {
         let c = CubeCore::new(faces(5), 4, CubeParams::default(), 1.6, None, [1920, 1200], false, Instant::now());
         assert_eq!(c.front(), Some(4));
         assert_eq!(c.q, c.die.faces[4].rest);
@@ -839,10 +845,12 @@ mod tests {
                 let (x, y) = project(&c, f.centre);
                 near(x, 960.0, &format!("{n}/{k}: the image's centre, across"));
                 near(y, 600.0, &format!("{n}/{k}: the image's centre, down"));
+                // (To a hundredth of a pixel: a dodecagon's corners are
+                // computed through tangents of fifteen degrees.)
                 let (x, _) = project(&c, f.image_point(1.0, 0.0));
-                near(x, 1920.0, &format!("{n}/{k}: its right edge at the screen's"));
+                assert!((x - 1920.0).abs() < 0.01, "{n}/{k}: its right edge at the screen's: {x}");
                 let (_, y) = project(&c, f.image_point(0.0, 1.0));
-                near(y, 0.0, &format!("{n}/{k}: its top edge at the screen's"));
+                assert!((y - 0.0).abs() < 0.01, "{n}/{k}: its top edge at the screen's: {y}");
                 c.out = 1.0;
                 c.stage = Stage::Up;
             }
@@ -1103,7 +1111,7 @@ mod tests {
         let now = Instant::now();
         assert!(c.workspace_gone("6", now), "the sixth, from under");
         assert_eq!(c.faces.len(), 5);
-        assert_eq!(c.die.kind, "square pyramid", "five: not a cube with a dark face to spare");
+        assert_eq!(c.die.kind, "pentagonal drum", "five sides for five: the cube loses its ends");
         let Stage::Reforming { swapped, .. } = c.stage else { panic!("not re-forming") };
         assert!(!swapped);
         c.advance(now + Duration::from_millis(199));
@@ -1141,7 +1149,7 @@ mod tests {
         c.workspace_gone("3", now);
         c.advance(now + Duration::from_millis(500));
         assert_eq!(c.stage, Stage::Up);
-        assert_eq!(c.die.kind, "tetrahedron");
+        assert_eq!(c.die.kind, "square drum");
         assert_eq!(c.front().map(|i| c.faces[i].ws.clone()).as_deref(), Some("4"), "the one after it");
     }
 
@@ -1234,15 +1242,27 @@ mod tests {
     }
 
     #[test]
-    fn three_workspaces_leave_the_base_dark() {
+    fn three_workspaces_are_a_triangular_drum() {
         let mut c = up(3);
         let u = c.uniforms();
-        assert_eq!(u.count[0], 4.0, "the tetrahedron has four");
-        assert_eq!(u.faces[3].centre[3], -1.0, "and the base shows nothing");
+        assert_eq!(u.count[0], 3.0, "three sides carry them");
+        assert_eq!(u.count[1], 1.0, "and the block says the ends are the solid's own");
         assert_eq!(c.front(), Some(0));
         c.wheel(true, Instant::now());
         let Stage::Snapping { face, .. } = c.stage else { panic!("not snapping") };
-        assert_eq!(face, 1, "a workspace, never the base");
+        assert_eq!(face, 1);
+    }
+
+    #[test]
+    fn the_block_tells_a_drum_from_the_cube() {
+        let mut c = up(7);
+        c.out = 0.6;
+        let u = c.uniforms();
+        assert_eq!((u.count[0], u.count[1], u.count[2]), (7.0, 1.0, 0.6), "seven faces, a drum, the zoom for the caps' stretch");
+        let u = up(6).uniforms();
+        assert_eq!((u.count[0], u.count[1]), (6.0, 0.0), "the cube: six faces, its ends among them");
+        let u = up(2).uniforms();
+        assert_eq!((u.count[0], u.count[1]), (2.0, 0.0), "a card has no ends");
     }
 
     // ---- the pick: the inverse of the shader's view ----------------------
@@ -1258,12 +1278,16 @@ mod tests {
         assert!(in_sight.contains(&0) && in_sight.contains(&3) && in_sight.contains(&4), "the front, the left neighbour, the top: {in_sight:?}");
         assert!(!in_sight.contains(&1), "the right neighbour swung out");
         for &k in &in_sight {
+            // A cap's image is stretched down the face while the cube is
+            // up, so its `v` runs through the capture's rows over the
+            // whole stretched height.
+            let stretch = if c.die.faces[k].normal[1].abs() > 0.99 { 1.0 + (c.aspect - 1.0) * c.out } else { 1.0 };
             for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0)] {
                 let (sx, sy) = project(&c, c.die.faces[k].image_point(lx, ly));
                 let pick = c.pick(sx, sy).unwrap_or_else(|| panic!("nothing under ({sx:.0}, {sy:.0}) on face {k}"));
                 assert_eq!(pick.face, k, "from inside face {k}");
                 near(pick.u, (lx + 1.0) * 0.5, "across");
-                near(pick.v, uv0 + (1.0 - (ly + 1.0) * 0.5) * (uv1 - uv0), "down the capture's rows");
+                near(pick.v, uv0 + (1.0 - (ly / stretch + 1.0) * 0.5) * (uv1 - uv0), "down the capture's rows");
             }
         }
     }
@@ -1284,36 +1308,65 @@ mod tests {
     }
 
     #[test]
-    fn the_pick_beyond_an_image_is_nobody() {
-        // The cube's cap is deeper than the image on it (a screen is
-        // wider than it is tall): the strip in front of the image is
-        // the die's colour, and nobody's.
+    fn the_pick_beyond_the_stretch_is_nobody() {
+        // The stretch rides the zoom, as the seat does: part-way up, the
+        // cap's image fills part of the cap, and the strip beyond it is
+        // still the die's colour — and nobody's to close.
         let mut c = up(6);
+        c.out = 0.8;
         c.q = c.die.faces[0].rest;
         let top = &c.die.faces[4];
-        let strip = top.image_point(0.0, -1.0 - 0.5 * (c.aspect - 1.0));
-        assert!((strip[2] - 1.0) > 0.0 && strip[2] < c.aspect, "on the cap, past the image");
-        assert!(top.contains(strip));
-        let (x, y) = project(&c, strip);
-        assert!(c.pick(x, y).is_none(), "the strip carries no workspace");
-        // And a tetrahedron's corners, about its image.
-        let mut t = up(4);
-        t.q = t.die.faces[0].rest;
-        let corner = t.die.faces[0].outline[0];
-        let (x, y) = project(&t, corner);
-        assert!(t.pick(x, y).is_none(), "a corner of the face is the die's colour");
-        let (x, y) = project(&t, t.die.faces[0].image_point(0.9, 0.9));
-        assert_eq!(t.pick(x, y).unwrap().face, 0, "and its image is the workspace");
+        let stretch = 1.0 + (c.aspect - 1.0) * c.out;
+        assert!(stretch < c.aspect, "not yet the whole cap");
+        let within = top.image_point(0.0, -0.96 * stretch);
+        let beyond = top.image_point(0.0, -1.04 * stretch);
+        assert!(top.contains(beyond), "still on the cap");
+        let (x, y) = project(&c, within);
+        assert_eq!(c.pick(x, y).map(|p| p.face), Some(4), "inside the stretched image");
+        let (x, y) = project(&c, beyond);
+        assert!(c.pick(x, y).is_none(), "beyond it");
+        // A corner of the screen, past the solid: nothing.
+        assert!(c.pick(4.0, 4.0).is_none());
     }
 
     #[test]
-    fn the_pick_on_a_pyramid_and_a_card() {
+    fn a_click_on_the_cubes_stretched_cap_lands_where_the_eye_looks() {
+        // While the cube is up the cap's image fills the square it sits
+        // in; a click in the strip that is only image because of the
+        // stretch is a click on the workspace, at the stretched place.
+        let mut c = up(6);
+        c.q = c.die.faces[4].rest;
+        let top = &c.die.faces[4];
+        assert!((1.0 + (c.aspect - 1.0) * c.out - c.aspect).abs() < 1e-5, "stretched by the aspect while up");
+        // 70% of the way down the cap's half-depth: outside the band
+        // (|ly| = 1.12), inside the image once stretched (0.7).
+        let point = top.image_point(0.0, -0.7 * c.aspect);
+        let (x, y) = project(&c, point);
+        let pick = c.pick(x, y).expect("the stretched image is the workspace");
+        assert_eq!(pick.face, 4);
+        near(pick.v, (1.0 - (-0.7 + 1.0) * 0.5), "70% of the way down the capture's band");
+        // Flat, there is no stretch: the same body point is the die's
+        // colour beyond the band, and nobody's.
+        c.out = 0.0;
+        let (x, y) = project(&c, point);
+        assert!(c.pick(x, y).is_none(), "flat, the band is the screen and the strip is the cap");
+    }
+
+    #[test]
+    fn the_pick_on_a_drums_last_side_and_a_card() {
         let mut p = up(5);
         p.q = p.die.faces[4].rest;
         let (x, y) = project(&p, p.die.faces[4].image_point(0.5, -0.5));
-        let pick = p.pick(x, y).expect("the base");
+        let pick = p.pick(x, y).expect("the fifth side");
         assert_eq!(pick.face, 4);
-        near(pick.u, 0.75, "across the base's image");
+        near(pick.u, 0.75, "across its image");
+        // A drum's ends are nobody's: tipped to look at the top end, the
+        // middle of it is over no workspace.
+        let mut d = up(7);
+        d.params.tilt_deg = 0.0;
+        d.q = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.0).then(d.die.faces[0].rest);
+        let (x, y) = project(&d, [0.0, 1.0, 0.0]);
+        assert!(d.pick(x, y).is_none(), "the end carries nothing to close");
         let mut card = up(2);
         card.q = card.die.faces[1].rest;
         let (x, y) = project(&card, card.die.faces[1].image_point(-0.5, 0.5));

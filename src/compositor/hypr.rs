@@ -738,10 +738,31 @@ mod tests {
 mod live_probes {
     use super::*;
 
+    /// How many windows carry the hidden tag right now — a look, not
+    /// the sweep: `reveal_all_hidden` un-hides them.
+    fn hidden_now() -> usize {
+        let Ok(out) = hyprctl(&["clients", "-j"]) else { return 0 };
+        let Ok(v) = serde_json::from_slice::<Value>(&out) else { return 0 };
+        v.as_array()
+            .map(|list| {
+                list.iter()
+                    .filter(|w| {
+                        w.get("tags")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(HIDDEN_TAG)))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// The guard that matters most: a dispatcher given a nil window acts
     /// on the FOCUSED one. An address that names no window must be an
     /// error, never "hide whatever is focused". Runs against the live
-    /// compositor; touches nothing.
+    /// compositor and touches nothing — truly: the sweep itself
+    /// (`reveal_all_hidden`) is not run from here. It un-hides whatever
+    /// carries the tag, a drag's window included, and on 2027-01-01 a
+    /// test run swept while he was dragging.
     #[test]
     fn an_unknown_address_is_an_error_not_the_focused_window() {
         let h = Hyprland;
@@ -750,8 +771,9 @@ mod live_probes {
         assert!(h.toggle_float("0xdeadbeef").is_err());
         assert!(h.hide_window("not an address").is_err());
         assert!(h.hide_window("0x'; error('injected') --").is_err());
-        // Nothing carries the tag: the sweep finds nothing and does nothing.
-        assert_eq!(h.reveal_all_hidden(), 0);
+        // A look, not a sweep: how many carry the tag is his session's
+        // business (a drag in flight hides its window), not this test's.
+        eprintln!("windows carrying the hidden tag right now: {}", hidden_now());
         // The rule the morph stands on registers cleanly.
         assert!(set_hidden_rule().is_ok());
     }

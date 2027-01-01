@@ -2,39 +2,38 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The solids behind the cube: dice. Brian's model, verbatim
-//! (2027-01-01): "By pentagon, I mean like a 5 sided dice, or 4 or 6,
-//! etc." — one workspace to a face, and the hand turns any face to the
-//! front, top and bottom included. A prism could not: its ends were
-//! the solid's, not workspaces, and "we lost the ability to move from
-//! face to face."
+//! The solids behind the cube. Brian's model, from the first request
+//! to the last: "a cube can hold 6 workspaces or an octagon hold 8" —
+//! the *sides* are the workspaces. Seven workspaces are "a true
+//! septagon": seven sides, each a workspace exactly. (Two readings of
+//! "dice" put every workspace on a different-shaped face of a solid —
+//! a tetrahedron, a pyramid — and for seven that made a five-sided
+//! drum wearing a heptagon's job. Out.)
 //!
-//! Each face carries its workspace full-size, in the middle: a
-//! rectangle of the screen's shape, centred where the perpendicular
-//! from the solid's centre meets the face — so that when the face is
-//! front the rectangle *is* the screen, pixel for pixel, at the camera
-//! distance `apothem + FOCAL`. The rest of the face is the die's
-//! colour. The solid is scaled until the tightest face holds its
-//! rectangle; the others have more room than they need.
-//!
-//! By count: two a card; three and four a tetrahedron (three with a
-//! dark base — no solid has three faces); five a square pyramid; six
-//! the cube; seven, nine, ten and eleven prisms of five, seven, eight
-//! and nine sides, their ends faces too; eight an octahedron; twelve a
-//! dodecahedron. The dice that exist are the dice.
+//! So: an N-gon drum for N workspaces, its N side faces each the
+//! screen's own shape, exactly, so that when a side is front at the
+//! camera distance `apothem + FOCAL` it *is* the screen, pixel for
+//! pixel — the flat state the cube enters from and leaves to. The
+//! drum's ends are the solid's own: the shader draws them from the
+//! sides' corners, in the die's colour, and no workspace is on them.
+//! Six workspaces are the cube he named: four sides, and the fifth
+//! and sixth on its top and bottom — a square cap holding a wide
+//! screen, which the shader stretches to fill while the cube is up and
+//! relaxes to the screen as it lands. Two are a card.
 //!
 //! A solid is given by its vertices alone. Its faces are the planes
 //! through three of them that every other vertex lies behind — true
 //! of a face of any convex solid, and of nothing else — with their
 //! vertices ordered around the outward normal. The faces are listed
-//! sides first (around, from the front), then the top, then the
-//! bottom, so the first face of every die is front and upright at the
-//! identity, and the last is the one pointing most down.
+//! around from the front, then the top, then the bottom, so the first
+//! face of every die is front and upright at the identity.
 
 use std::f32::consts::{PI, TAU};
 
-/// The most vertices a face's outline has: a nonagon's ends have nine,
-/// and none of the solids here goes further.
+use crate::gpu::CUBE_MAX_FACES;
+
+/// The most vertices a face's outline has: a drum's sides are quads,
+/// and a dodecagonal drum's ends would have twelve.
 pub const MAX_VERTICES: usize = 10;
 
 type V3 = [f32; 3];
@@ -210,28 +209,43 @@ impl DieFace {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Die {
     pub kind: &'static str,
+    /// The workspace faces, around from the front — and for the cube,
+    /// its top and bottom after them.
     pub faces: Vec<DieFace>,
+    /// A drum: the solid has plain ends that are no face here. The
+    /// shader draws them from the sides' corners (`count.y`).
+    pub ends: bool,
 }
 
-/// The die for `workspaces` workspaces. Its first `workspaces` faces
-/// carry them, in ring order; a fourth face on three workspaces is the
-/// tetrahedron's dark base.
+/// What the N-gon drum is called, by its sides.
+fn drum(sides: usize) -> &'static str {
+    match sides {
+        3 => "triangular drum",
+        4 => "square drum",
+        5 => "pentagonal drum",
+        7 => "heptagonal drum",
+        8 => "octagonal drum",
+        9 => "nonagonal drum",
+        10 => "decagonal drum",
+        11 => "hendecagonal drum",
+        _ => "dodecagonal drum",
+    }
+}
+
+/// The die for `workspaces` workspaces: an N-gon drum whose sides they
+/// are, in ring order — except that six are the cube, its top and
+/// bottom carrying the fifth and sixth.
 pub fn die_for(workspaces: usize, aspect: f32) -> Die {
-    // Three workspaces are a tetrahedron with a dark base: no solid
-    // has three faces.
-    let dark = usize::from(workspaces == 3);
-    let (kind, vertices) = match workspaces + dark {
-        2 => return Die { kind: "card", faces: card(aspect) },
-        3 | 4 => ("tetrahedron", tetrahedron()),
-        5 => ("square pyramid", pyramid(4)),
-        6 => ("cube", prism(4, aspect)),
-        7 => ("pentagonal prism", prism(5, aspect)),
-        8 => ("octahedron", octahedron()),
-        9 => ("heptagonal prism", prism(7, aspect)),
-        10 => ("octagonal prism", prism(8, aspect)),
-        11 => ("nonagonal prism", prism(9, aspect)),
-        _ => ("dodecahedron", dodecahedron()),
+    if workspaces == 2 {
+        return Die { kind: "card", faces: card(aspect), ends: false };
+    }
+    // The cube is a four-sided drum that keeps its ends as faces.
+    let (kind, sides, cube) = if workspaces == 6 {
+        ("cube", 4, true)
+    } else {
+        (drum(workspaces), workspaces.clamp(3, CUBE_MAX_FACES), false)
     };
+    let vertices = prism(sides, aspect);
     // The solid's centre is its vertices' mean, and the origin.
     let centre = scale(vertices.iter().copied().fold([0.0; 3], add), 1.0 / vertices.len() as f32);
     let vertices: Vec<V3> = vertices.iter().map(|p| sub(*p, centre)).collect();
@@ -240,23 +254,33 @@ pub fn die_for(workspaces: usize, aspect: f32) -> Die {
         let (ka, kb) = (order_key(a.0), order_key(b.0));
         ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1)).then_with(|| ka.2.total_cmp(&kb.2))
     });
+    // A drum keeps its sides; the ends belong to the solid alone.
+    if !cube {
+        faces.truncate(sides);
+    }
     // How much room each face has at this size; then one scale for the
-    // solid, so the tightest face's rectangle is the screen's.
+    // solid, so the tightest face's rectangle is the screen's. (A
+    // drum's sides have exactly the screen's shape and none to spare,
+    // so a drum is never scaled; the cube's sides hold it to the same.)
     let tight = faces.iter().map(|(n, poly)| room(poly, *n, aspect)).fold(f32::MAX, f32::min);
     let s = 1.0 / tight.max(1e-6);
     Die {
         kind,
+        ends: !cube,
         faces: faces
             .into_iter()
             .map(|(normal, poly)| {
                 let poly: Vec<V3> = poly.iter().map(|p| scale(*p, s)).collect();
                 let apothem = dot(normal, poly[0]);
+                // Upright on the face: as much of the solid's own up as
+                // the face has; on a horizontal face, its top edge away
+                // from where the viewer rolls in.
                 let (up, right) = axes(normal);
                 DieFace {
+                    outline: poly,
                     centre: scale(normal, apothem),
                     right: scale(right, aspect),
                     up,
-                    outline: poly,
                     normal,
                     apothem,
                     rest: Quat::from_axes(right, up, normal),
@@ -277,53 +301,23 @@ fn card(aspect: f32) -> Vec<DieFace> {
         .into_iter()
         .map(|(normal, outline)| {
             let (up, right) = axes(normal);
-            DieFace { outline, centre: [0.0; 3], right: scale(right, aspect), up, normal, apothem: 0.0, rest: Quat::from_axes(right, up, normal) }
+            DieFace {
+                outline,
+                centre: [0.0; 3],
+                right: scale(right, aspect),
+                up,
+                normal,
+                apothem: 0.0,
+                rest: Quat::from_axes(right, up, normal),
+            }
         })
         .collect()
 }
 
-fn tetrahedron() -> Vec<V3> {
-    [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]].into_iter().map(|p| scale(p, 2.0)).collect()
-}
-
-fn octahedron() -> Vec<V3> {
-    [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
-        .into_iter()
-        .map(|p| scale(p, 2.5))
-        .collect()
-}
-
-fn dodecahedron() -> Vec<V3> {
-    let phi = (1.0 + 5.0f32.sqrt()) / 2.0;
-    let mut v: Vec<V3> = Vec::new();
-    for a in [-1.0, 1.0] {
-        for b in [-1.0, 1.0] {
-            for c in [-1.0, 1.0] {
-                v.push([a, b, c]);
-            }
-            v.push([0.0, a / phi, b * phi]);
-            v.push([a / phi, b * phi, 0.0]);
-            v.push([a * phi, 0.0, b / phi]);
-        }
-    }
-    v
-}
-
-/// A pyramid of `m` sides, standing on its base; the side faces are
-/// about the screen's shape at the nominal size.
-fn pyramid(m: usize) -> Vec<V3> {
-    let (base, height) = (3.2, 3.0);
-    let radius = base / (2.0 * (PI / m as f32).sin());
-    let step = TAU / m as f32;
-    let mut v = vec![[0.0, height, 0.0]];
-    for j in 0..m {
-        let a = (j as f32 + 0.5) * step;
-        v.push([radius * a.sin(), 0.0, radius * a.cos()]);
-    }
-    v
-}
-
-/// A right prism of `m` sides, its side faces the screen's shape.
+/// A right prism of `m` sides, a half-height tall, its side faces the
+/// screen's shape: each `2 · aspect` wide, so that a side front-on at
+/// `apothem + FOCAL` is the screen. The ring is turned half a side so
+/// that side `k` is centred on `k · step`, the first facing front.
 fn prism(m: usize, aspect: f32) -> Vec<V3> {
     let radius = aspect / (PI / m as f32).sin();
     let step = TAU / m as f32;
@@ -473,6 +467,79 @@ mod tests {
     }
 
     #[test]
+    fn every_count_is_its_die() {
+        // "A cube can hold 6 workspaces or an octagon hold 8": the sides
+        // are the workspaces. (His, 2027-01-01: "that still isn't a true
+        // septagon" — of a five-sided drum with windows on its ends.)
+        let kinds: Vec<&str> = (2..=12).map(|n| die_for(n, 1.6).kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                "card",
+                "triangular drum",
+                "square drum",
+                "pentagonal drum",
+                "cube",
+                "heptagonal drum",
+                "octagonal drum",
+                "nonagonal drum",
+                "decagonal drum",
+                "hendecagonal drum",
+                "dodecagonal drum"
+            ]
+        );
+        for n in 2..=12 {
+            let d = die_for(n, 1.6);
+            // One entry a workspace, however many faces the solid has.
+            assert_eq!(d.faces.len(), n, "{n} workspaces");
+            assert_eq!(d.ends, n != 2 && n != 6, "{n}: only a drum's ends are the solid's own");
+            assert!(d.faces.iter().all(|f| f.outline.len() <= MAX_VERTICES), "{n}: the block can hold every outline");
+        }
+    }
+
+    #[test]
+    fn a_drums_sides_are_exactly_the_screen() {
+        // No margins, nothing to morph: each side's outline is the
+        // image's four corners.
+        for n in [3usize, 4, 5, 7, 8, 12] {
+            let d = die_for(n, 1.6);
+            for (i, f) in d.faces.iter().enumerate() {
+                assert_eq!(f.outline.len(), 4, "{n}/{i} is a quad");
+                for sx in [-1.0, 1.0] {
+                    for sy in [-1.0, 1.0] {
+                        let c = add(f.centre, add(scale(f.right, sx), scale(f.up, sy)));
+                        assert!(f.outline.iter().any(|v| length(sub(*v, c)) < 1e-3), "{n}/{i}: image corner {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sides_are_in_ring_order_from_the_front_and_the_cube_keeps_its_ends() {
+        let d = die_for(7, 1.6);
+        let step = TAU / 7.0;
+        for (k, f) in d.faces.iter().enumerate() {
+            near(f.normal[1], 0.0, "a drum's faces are all sides");
+            near(f.normal[0].atan2(f.normal[2]).rem_euclid(TAU), (k as f32 * step).rem_euclid(TAU), "side k faces k · step");
+            near(f.apothem, 1.6 / (step * 0.5).tan(), "a regular heptagon's apothem");
+        }
+        let c = die_for(6, 1.6);
+        v_near(c.faces[4].normal, [0.0, 1.0, 0.0], "the cube's fifth is the top");
+        v_near(c.faces[5].normal, [0.0, -1.0, 0.0], "its sixth the bottom");
+        assert!(!c.ends, "and those are its ends, carried as faces");
+    }
+
+    #[test]
+    fn a_drums_neighbours_are_a_side_apart() {
+        let d = die_for(7, 1.6);
+        let step = TAU / 7.0;
+        near(d.faces[0].rest.conj().then(d.faces[1].rest).angle(), step, "side to side");
+        near(d.faces[0].rest.conj().then(d.faces[6].rest).angle(), step, "and round the ring the other way");
+        near(d.faces[0].rest.conj().then(d.faces[3].rest).angle(), 3.0 * step, "three on");
+    }
+
+    #[test]
     fn the_quaternion_is_a_rotation() {
         let q = Quat::from_axis_angle([0.0, 1.0, 0.0], PI / 2.0);
         v_near(q.rotate([1.0, 0.0, 0.0]), [0.0, 0.0, -1.0], "a quarter turn about up takes right to the back");
@@ -507,34 +574,6 @@ mod tests {
 
     fn dice() -> Vec<(usize, Die)> {
         (2..=12).map(|n| (n, die_for(n, 1.6))).collect()
-    }
-
-    #[test]
-    fn every_count_has_its_die() {
-        let kinds: Vec<&str> = dice()
-            .iter()
-            .map(|(n, d)| {
-                assert_eq!(d.faces.len(), if *n == 3 { 4 } else { *n }, "{n} workspaces");
-                assert!(d.faces.iter().all(|f| f.outline.len() <= MAX_VERTICES), "{n}: the block can hold every outline");
-                d.kind
-            })
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                "card",
-                "tetrahedron",
-                "tetrahedron",
-                "square pyramid",
-                "cube",
-                "pentagonal prism",
-                "octahedron",
-                "heptagonal prism",
-                "octagonal prism",
-                "nonagonal prism",
-                "dodecahedron"
-            ]
-        );
     }
 
     #[test]
@@ -617,65 +656,13 @@ mod tests {
     }
 
     #[test]
-    fn the_last_face_is_the_one_pointing_most_down() {
-        // Three workspaces: the tetrahedron's base, dark, is last.
-        for n in [3, 5, 7, 10] {
-            let die = die_for(n, 1.6);
-            let last = die.faces.last().expect("faces").normal[1];
-            assert!(die.faces.iter().all(|f| f.normal[1] >= last - 1e-5), "{n}: the most-down face is last");
-            if n >= 5 {
-                near(last, -1.0, &format!("{n}: it is the base"));
-            }
-        }
-        let die = die_for(7, 1.6);
-        for k in 0..5 {
-            let a = die.faces[k].normal;
-            near(a[0].atan2(a[2]).rem_euclid(TAU), k as f32 * TAU / 5.0, "the sides in ring order, from the front");
-        }
-    }
-
-    #[test]
-    fn the_dice_are_regular_and_the_rest_are_not() {
-        // (The "cube" is a box — 3.2 by 3.2 by 2, so that its sides
-        // are the screen exactly: its caps are nearer the centre.)
-        for n in [4, 8, 12] {
-            let die = die_for(n, 1.6);
-            let a = die.faces[0].apothem;
-            assert!(die.faces.iter().all(|f| (f.apothem - a).abs() < 1e-4), "{n}: every face as far from the centre");
-            let outline = die.faces[0].outline.len();
-            assert!(die.faces.iter().all(|f| f.outline.len() == outline), "{n}: every face the same polygon");
-        }
-        let pyramid = die_for(5, 1.6);
-        assert!(pyramid.faces[4].apothem < pyramid.faces[0].apothem, "the pyramid's base is nearer the centre than its sides");
-        let drum = die_for(7, 1.6);
-        assert!(drum.faces[5].apothem < drum.faces[0].apothem, "a prism's ends are nearer than its sides");
-    }
-
-    #[test]
     fn a_face_is_a_quarter_turn_from_its_neighbour_on_a_cube() {
         let die = die_for(6, 1.6);
         near(die.faces[0].rest.conj().then(die.faces[1].rest).angle(), PI / 2.0, "side to side");
         near(die.faces[0].rest.conj().then(die.faces[4].rest).angle(), PI / 2.0, "a side to the top");
         near(die.faces[0].rest.conj().then(die.faces[3].rest).angle(), PI / 2.0, "and to the other side: the short way");
         near(die.faces[0].rest.conj().then(die.faces[2].rest).angle(), PI, "and across, half a turn");
-        let tet = die_for(4, 1.6);
-        // The turn about their common edge: the supplement of the
-        // tetrahedron's dihedral angle.
-        near(tet.faces[0].rest.conj().then(tet.faces[3].rest).angle(), 2.0 * (1.0f32 / 3.0f32.sqrt()).acos(), "a tetrahedron's side to its base");
         let card = die_for(2, 1.6);
         near(card.faces[0].rest.conj().then(card.faces[1].rest).angle(), PI, "a card flips");
-    }
-
-    #[test]
-    fn the_tetrahedrons_image_is_a_window_in_a_triangle() {
-        // A triangle is narrow at its top: the image covers less of a
-        // tetrahedron's face than a square's, and the face is big.
-        let die = die_for(4, 1.6);
-        let f = &die.faces[0];
-        assert_eq!(f.outline.len(), 3);
-        let side = length(sub(f.outline[0], f.outline[1]));
-        assert!(side > 5.0 && side < 8.0, "the face's side {side}: scaled so the rectangle fits");
-        let area = 0.25 * side * side * 3.0f32.sqrt();
-        assert!(3.2 * 2.0 / area < 0.5, "the image is under half the face");
     }
 }

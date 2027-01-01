@@ -183,7 +183,9 @@ pub struct CubeUniforms {
     /// The band's share of the surface's height, its centre in clip
     /// space, and the rows of a capture a face shows.
     pub band: [f32; 4],
-    /// How many faces the solid has.
+    /// The faces that carry a workspace (drawn from the block);
+    /// whether the solid is a drum, whose ends are drawn from its
+    /// sides; the zoom, 0 flat to 1 up; spare.
     pub count: [f32; 4],
     pub faces: [FaceUniforms; CUBE_MAX_FACES],
 }
@@ -2044,13 +2046,16 @@ impl Gpu {
                         // background instances (opaque, full-screen) drew
                         // over every face.
                         let n = (cube.uniforms.count[0] as u32).max(1);
+                        // A drum's plain ends: two wedges a side, after
+                        // the faces that carry workspaces.
+                        let ends = if cube.uniforms.count[1] > 0.5 { 2 * n } else { 0 };
                         // An instance a face, a fan of vertices. No
                         // depth buffer: painter's order. The background is
-                        // the instance after the faces, so it goes down
+                        // the instance after everything, so it goes down
                         // first.
                         let fan = 0..CUBE_FAN_VERTICES;
-                        pass.draw(fan.clone(), n..n + 1);
-                        pass.draw(fan, 0..n);
+                        pass.draw(fan.clone(), n + ends..n + ends + 1);
+                        pass.draw(fan, 0..n + ends);
                         if cube.band.is_some() {
                             pass.set_scissor_rect(0, 0, self.width, self.height);
                         }
@@ -2633,45 +2638,13 @@ mod cube_fan {
 mod cube_gpu {
     use wgpu::util::DeviceExt as _;
 
-    use super::{
-        backends_from_env, cube_pipeline, cube_requirements, CubeUniforms, CUBE_FAN_VERTICES, CUBE_MAX_FACES,
-        CUBE_UNIFORM_SIZE, FaceUniforms,
-    };
+    use super::{backends_from_env, cube_pipeline, cube_requirements, CUBE_FAN_VERTICES, CUBE_MAX_FACES, CUBE_UNIFORM_SIZE};
+    use crate::anim::cube::{CubeCore, CubeParams, Face, Stage};
+    use crate::anim::die::Quat;
+    use crate::gpu::CubeUniforms;
 
-    /// One plain face of the block: a quad front-on, a square's worth
-    /// of outline, showing texture 0.
-    fn a_face() -> FaceUniforms {
-        FaceUniforms {
-            centre: [0.0, 0.0, 1.6, 0.0],
-            right: [1.6, 0.0, 0.0, 4.0],
-            up: [0.0, 1.0, 0.0, 0.0],
-            normal: [0.0, 0.0, 1.0, 1.6],
-            outline: [
-                [-1.6, -1.0, 1.6, 0.0],
-                [1.6, -1.0, 1.6, 0.0],
-                [1.6, 1.0, 1.6, 0.0],
-                [-1.6, 1.0, 1.6, 0.0],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-            ],
-        }
-    }
-
-    /// The cube's pipeline, its layouts, a full array of faces and one
-    /// draw — on this machine's GPU, with no window. Everything the
-    /// cube asks a device for, asked where a validation error fails a
-    /// test instead of a screen. (On 2027-01-01 a second texture array
-    /// in the shader made the layout ask for twenty-four binding-array
-    /// elements where the limit is twelve; the cube was dead for an
-    /// afternoon, and nothing had asked a device before Brian did.)
-    /// From the device on, a validation error is a panic: no handler
-    /// has installed a gentler one here.
-    #[test]
-    fn the_cubes_pipeline_validates_on_this_gpu() {
+    /// A device on this machine's GPU, with what the cube asks of it.
+    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends_from_env();
         let instance = wgpu::Instance::new(descriptor);
@@ -2680,61 +2653,67 @@ mod cube_gpu {
             compatible_surface: None,
             force_fallback_adapter: false,
             ..Default::default()
-        }));
-        let Ok(adapter) = adapter else {
-            eprintln!("no GPU adapter here: skipped");
-            return;
-        };
+        }))
+        .ok()?;
         let (features, limits) = cube_requirements(&adapter);
         if !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
             || limits.max_binding_array_elements_per_shader_stage < CUBE_MAX_FACES as u32
         {
-            eprintln!("this GPU cannot bind an array of {CUBE_MAX_FACES}: skipped");
-            return;
+            return None;
         }
         let info = adapter.get_info();
         eprintln!("the cube's pipeline, on {} ({:?})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("hypreffectsd-cube-test"),
             required_features: features,
             required_limits: limits,
             ..Default::default()
         }))
-        .expect("a device");
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hypreffectsd-cube-test-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let (assets, uniforms) = cube_pipeline(&device, &sampler, wgpu::TextureFormat::Bgra8Unorm);
-        assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
+        .ok()
+    }
 
-        // The faces' array, full: twelve textures, as a frame binds it.
-        let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
+    const W: u32 = 64;
+
+    /// A cube of `n` faces, up, every face's scene a flat red: what
+    /// the cube's own code packs for the shader, drawn once into a
+    /// texture the way `render_into` draws it. From the device on, a
+    /// validation error is a panic: no handler has installed a gentler
+    /// one here.
+    fn frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &super::CubeAssets,
+        uniforms: &wgpu::Buffer,
+        n: usize,
+        turn: Quat,
+        tilt: f32,
+    ) -> Vec<u8> {
+        let textures: Vec<wgpu::Texture> = (0..CUBE_MAX_FACES)
             .map(|_| {
-                device
-                    .create_texture_with_data(
-                        &queue,
-                        &wgpu::TextureDescriptor {
-                            label: None,
-                            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Bgra8Unorm,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
-                        },
-                        wgpu::util::TextureDataOrder::LayerMajor,
-                        &[0u8; 4 * 16],
-                    )
-                    .create_view(&wgpu::TextureViewDescriptor::default())
+                device.create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    // BGRA: red, opaque.
+                    &[0u8, 0, 255, 255].repeat(16),
+                )
             })
             .collect();
+        let views: Vec<wgpu::TextureView> =
+            textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
         let refs: Vec<&wgpu::TextureView> = views.iter().collect();
-        let faces = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        // The faces' array, full: twelve textures, as a frame binds it.
+        let faces_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hypreffectsd-cube-test-faces"),
             layout: &assets.faces_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -2743,29 +2722,43 @@ mod cube_gpu {
             }],
         });
 
-        // A block a cube of six would carry, at rest; and one frame's
-        // draw into a texture, the background first, as `render_into`
-        // does it.
-        let block = CubeUniforms {
-            view: [0.0, 0.0, 0.0, 5.0],
-            frame: [1.0, 0.35, 1.6, 1.0],
-            band: [1.0, 0.0, 0.0, 1.0],
-            count: [6.0, 0.0, 0.0, 0.0],
-            faces: [a_face(); CUBE_MAX_FACES],
-        };
-        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&block));
+        let now = std::time::Instant::now();
+        let faces: Vec<Face> = (0..n)
+            .map(|i| Face {
+                id: i as i64,
+                ws: i.to_string(),
+                texture: Some(textures[i].clone()),
+            })
+            .collect();
+        let mut params = CubeParams::default();
+        params.tilt_deg = tilt;
+        let mut core = CubeCore::new(faces, 0, params, 1.6, None, [W, W], false, now);
+        core.stage = Stage::Up;
+        core.out = 1.0;
+        core.q = turn.then(core.q);
+        let block: CubeUniforms = core.uniforms();
+        assert_eq!(block.count[0] as usize, core.die.faces.len(), "the block says how many faces carry a workspace");
+        queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&block));
+
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
-            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: W, height: W, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        // A row of the target is 64 × 4 = 256 bytes: already aligned.
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(W * W * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2784,17 +2777,117 @@ mod cube_gpu {
             });
             pass.set_pipeline(&assets.pipe);
             pass.set_bind_group(0, &assets.view, &[]);
-            pass.set_bind_group(1, &faces, &[]);
+            pass.set_bind_group(1, &faces_group, &[]);
+            // As `Gpu::render_into`: the background first, then faces and
+            // the drum's ends.
+            let n = (block.count[0] as u32).max(1);
+            let ends = if block.count[1] > 0.5 { 2 * n } else { 0 };
             let fan = 0..CUBE_FAN_VERTICES;
-            pass.draw(fan.clone(), 6..7);
-            pass.draw(fan, 0..6);
+            pass.draw(fan.clone(), n + ends..n + ends + 1);
+            pass.draw(fan, 0..n + ends);
         }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 4),
+                    rows_per_image: Some(W),
+                },
+            },
+            wgpu::Extent3d { width: W, height: W, depth_or_array_layers: 1 },
+        );
         queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| ());
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(std::time::Duration::from_secs(10)),
             })
             .expect("the GPU finished the frame");
+        let pixels = slice.get_mapped_range().expect("mapped").to_vec();
+        readback.unmap();
+        pixels
+    }
+
+    /// The pixels, as (b, g, r, a).
+    fn px(pixels: &[u8]) -> impl Iterator<Item = (u8, u8, u8, u8)> + '_ {
+        pixels.chunks_exact(4).map(|p| (p[0], p[1], p[2], p[3]))
+    }
+
+    /// The frame as a picture in the terminal: `R` a scene, `#` the
+    /// die's colour, `.` the background, a space what nothing drew.
+    fn map(pixels: &[u8]) -> String {
+        let mut out = String::new();
+        for y in (0..W as usize).step_by(2) {
+            for x in (0..W as usize).step_by(1) {
+                let p = px(&pixels[y * W as usize * 4..]).nth(x).expect("a pixel");
+                out.push(match p {
+                    (_, _, _, 0) => ' ',
+                    (b, _, r, _) if r > 120 && r > b + 60 => 'R',
+                    (b, _, r, 255) if b > 12 && b > r + 4 => '#',
+                    _ => '.',
+                });
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn the_cubes_pipeline_validates_on_this_gpu() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU here that can draw the cube: skipped");
+            return;
+        };
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hypreffectsd-cube-test-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // Layouts, shader, pipeline, the block's buffer, the view group.
+        let (assets, uniforms) = cube_pipeline(&device, &sampler, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
+
+        // The cube, at rest on a side, from the seat.
+        let pixels = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 20.0);
+        let all = px(&pixels).collect::<Vec<_>>();
+        assert_eq!(all[0].3, 255, "the background instance went down first, opaque");
+        assert!(all[0].2 < 20 && all[0].0 < 30, "and it is black, not a face: {:?}", all[0]);
+        let red = all.iter().filter(|p| p.2 > 120 && p.2 > p.0 + 60).count();
+        eprintln!("the cube:\n{}", map(&pixels));
+        assert!(red > 200, "the cube's faces show their scenes ({red} red pixels)");
+        // Above the front side, from the seat: the top cap, its image
+        // stretched to fill it — red where the band would have left a
+        // dark strip.
+        let (x, y) = (W as usize / 2, W as usize / 4);
+        let top = all[y * W as usize + x];
+        assert!(top.2 > 120, "the cap's image fills the cap while the cube is up: {top:?}");
+
+        // A heptagonal drum, tipped a little: its top end above the front
+        // side. (Tipped much further, a drum seven sides wide brings its
+        // end so near that it fills the view, and the sides leave it —
+        // the shape's, not a fault; the first maps of this test showed
+        // it whole, a true heptagon, and not a side.)
+        let pixels = frame(
+            &device,
+            &queue,
+            &assets,
+            &uniforms,
+            7,
+            Quat::from_axis_angle([1.0, 0.0, 0.0], 0.3),
+            0.0,
+        );
+        let all = px(&pixels).collect::<Vec<_>>();
+        eprintln!("a heptagonal drum, tipped:\n{}", map(&pixels));
+        assert_eq!(all[0].3, 255, "the background, after the faces and the ends");
+        // The die's colour, lit: bluish grey — not black, not red.
+        let ends = all.iter().filter(|p| p.3 == 255 && p.0 > 12 && p.0 > p.2 + 4 && p.2 < 90).count();
+        assert!(ends > 100, "the drum's end is drawn from the sides' corners ({ends} pixels)");
+        let red = all.iter().filter(|p| p.2 > 120 && p.2 > p.0 + 60).count();
+        assert!(red > 200, "and its sides show their scenes ({red} red pixels)");
     }
 }
