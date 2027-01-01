@@ -29,6 +29,18 @@
 //! close asked for in cube space composites the face's live layer into
 //! the picture the effect plays on, and sets the live layer aside
 //! until the effect is over (`wayland::OverlayState::live_tick`).
+//!
+//! The same for a dragged window (`LiveWindow`). The drag hides the
+//! window and shows a cloth carrying a picture of it; a video on it
+//! froze. Brian, verbatim: "can you fix it so that the video plays
+//! while being dragged (even with the cloth effect -- or any other
+//! effect)?" The cloth's picture becomes a texture of its own, seeded
+//! with the capture, and `hyprland_toplevel_export` frames of the
+//! window are written into it. That protocol's `copy` takes an
+//! `ignore_damage` flag: cleared, the compositor holds the copy until
+//! the window has changed — so a still window costs nothing, and a
+//! moving one a frame a change. (Should a compositor not hold it, a
+//! frame with no damage backs the asking off.)
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -36,14 +48,16 @@ use std::time::{Duration, Instant};
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::raw::RawPool;
 use wayland_client::protocol::wl_shm;
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 
 use super::ext_protocols::copy::ext_image_copy_capture_frame_v1::{self as frame, ExtImageCopyCaptureFrameV1};
 use super::ext_protocols::copy::ext_image_copy_capture_manager_v1::Options as CopyOptions;
 use super::ext_protocols::copy::ext_image_copy_capture_session_v1::{self as session, ExtImageCopyCaptureSessionV1};
 use super::ext_protocols::source::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use super::ext_protocols::ws_source::hyprland_workspace_image_capture_source_manager_v1::CaptureMode;
+use super::toplevel_export::hyprland_toplevel_export_frame_v1::{self as tex_frame, HyprlandToplevelExportFrameV1};
 use super::{CaptureBufferData, CaptureManagerData, OverlayState};
+use crate::gpu::DrawOp;
 
 /// How often a face that is changing is asked for a frame.
 const FAST: Duration = Duration::from_millis(33);
@@ -381,6 +395,286 @@ impl OverlayState {
         }
         self.live.failed.insert(ws.to_string());
     }
+
+    // ---- a dragged window, live ---------------------------------------
+
+    /// The drag begins: the cloth's picture becomes a texture of the
+    /// window's own, seeded with the capture, that its live frames are
+    /// written into. If it cannot, a line in the journal says why, and
+    /// the cloth keeps the capture it was given.
+    pub(crate) fn drag_live_begin(&mut self, address: &str, capture: &crate::gpu::Capture, picture: crate::anim::drag::Picture) {
+        let give_up = |why: &str| log::info!("drag: live — the cloth keeps the capture: {why}");
+        let Some(handle) = handle_of(address) else {
+            return give_up("not a window address");
+        };
+        if self.toplevel_export.is_none() {
+            return give_up("this compositor has no toplevel export");
+        }
+        let Some(gpu) = self.gpu.as_mut() else {
+            return give_up("the overlay has no GPU yet");
+        };
+        let [width, height] = capture.size;
+        let live = gpu.new_target(width, height);
+        let ops = [DrawOp::Texture { texture: &capture.texture, rect: [0.0, 0.0, width as f32, height as f32], alpha: 1.0 }];
+        if width == 0 || height == 0 || gpu.render_to_texture(&live, &ops).is_err() {
+            return give_up("could not seed the cloth's picture from the capture");
+        }
+        *picture.borrow_mut() = live.clone();
+        self.drag_live = Some(LiveWindow::new(handle, picture));
+        log::info!("drag: live — the cloth shows {address} as it is now");
+        self.drag_live_ask();
+    }
+
+    /// The drag is over, however it went.
+    pub(crate) fn drag_live_end(&mut self) {
+        if let Some(w) = self.drag_live.take() {
+            log::info!("drag: live — over, {} frame(s)", w.frames);
+        }
+    }
+
+    /// Once a daemon frame while a drag is live: a frame, when none is
+    /// in flight and one is due.
+    pub(crate) fn drag_live_tick(&mut self) {
+        let due = self.drag_live.as_ref().is_some_and(|w| w.frame.is_none() && Instant::now() >= w.next);
+        if due {
+            self.drag_live_ask();
+        }
+    }
+
+    /// Ask the compositor for the window. The copy that follows is held
+    /// until the window has changed, so this is one frame a change.
+    fn drag_live_ask(&mut self) {
+        let (Some(manager), Some(w)) = (self.toplevel_export.as_ref(), self.drag_live.as_mut()) else { return };
+        if w.frame.is_some() {
+            return;
+        }
+        let qh = self.qh.clone();
+        w.damage.clear();
+        w.frame = Some(manager.capture_toplevel(0, w.handle, &qh, LiveWindowData));
+        let _ = self.conn.flush();
+    }
+
+    /// The frame said what buffer it wants: the buffer is made to fit
+    /// (the compositor's stride, not ours), and the copy is asked for
+    /// — held for damage.
+    fn drag_live_buffer(&mut self, format: WEnum<wl_shm::Format>, width: u32, height: u32, stride: u32, qh: &QueueHandle<Self>) {
+        let Ok(format) = format.into_result() else {
+            return self.drag_live_drop("a frame offered a format wl_shm does not know");
+        };
+        let Some(w) = self.drag_live.as_mut() else { return };
+        // A frame may say `buffer` more than once (a type a buffer
+        // each); the copy is asked for on the first, and a second ask
+        // is a protocol error.
+        if w.shm.is_some() {
+            return;
+        }
+        if width == 0 || height == 0 || stride < width * 4 {
+            return self.drag_live_drop("a frame offered no sensible buffer");
+        }
+        // A window that changed size under the cloth: the next frame is
+        // the new size, so the picture becomes one of it — the sheet
+        // stretches the old one until then (`tick_drag_follow`), as it
+        // always did.
+        let extent = w.picture.borrow().size();
+        if (width, height) != (extent.width, extent.height) {
+            let Some(gpu) = self.gpu.as_mut() else { return self.drag_live_drop("the overlay has no GPU yet") };
+            let fresh = gpu.new_target(width, height);
+            *w.picture.borrow_mut() = fresh;
+            w.first = true;
+            log::info!("drag: live — the window is {width}×{height} now; the picture follows");
+        }
+        if w.made != Some((width, height, stride)) {
+            let len = stride as usize * height as usize;
+            let pool = match w.pool.take() {
+                Some(mut pool) => pool.resize(len).map(|_| pool).map_err(|e| e.to_string()),
+                None => RawPool::new(len, &self.shm).map_err(|e| e.to_string()),
+            };
+            let Ok(pool) = pool else {
+                return self.drag_live_drop("could not make the shared-memory pool");
+            };
+            w.buffer = None;
+            w.made = Some((width, height, stride));
+            w.pool = Some(pool);
+        }
+        if w.buffer.is_none() {
+            w.buffer = Some(w.pool.as_mut().expect("the pool was just made").create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                format,
+                CaptureBufferData,
+                qh,
+            ));
+        }
+        w.shm = Some((format, width, height, stride));
+        // Cleared: the copy waits for the window to change.
+        w.frame.as_ref().expect("the frame that said this").copy(w.buffer.as_ref().expect("the buffer was just made"), 0);
+        let _ = self.conn.flush();
+    }
+
+    /// The frame is ready: what changed goes into the cloth's picture,
+    /// and the next frame is asked for.
+    fn drag_live_ready(&mut self) {
+        let now = Instant::now();
+        let Some(w) = self.drag_live.as_mut() else { return };
+        let Some(frame) = w.frame.take() else { return };
+        frame.destroy();
+        let Some((format, width, height, stride)) = w.shm else { return };
+        let whole = std::mem::take(&mut w.first);
+        let rects: Vec<(u32, u32, u32, u32)> = if whole {
+            vec![(0, 0, width, height)]
+        } else {
+            std::mem::take(&mut w.damage).into_iter().filter_map(|(x, y, rw, rh)| clipped(x as i32, y as i32, rw as i32, rh as i32, width, height)).collect()
+        };
+        if rects.is_empty() {
+            // Nothing changed and the compositor did not hold the copy:
+            // ask less often, up to a point.
+            w.next = now + STILL;
+            return;
+        }
+        let uploads = coalesce(rects, width, height);
+        let regions = uploads.len();
+        let texture = w.picture.borrow().clone();
+        // An XRGB frame's fourth byte is not alpha: the rows are repacked
+        // opaque on the way, into the window's own scratch.
+        let opaque = format != wl_shm::Format::Argb8888;
+        {
+            let mmap = w.pool.as_mut().expect("the pool was made with the buffer").mmap();
+            let bytes: &[u8] = &mmap[..];
+            let Some(gpu) = self.gpu.as_mut() else { return };
+            for (x, y, rw, rh) in uploads {
+                if opaque {
+                    let mut rows = std::mem::take(&mut w.scratch);
+                    rows.resize(rw as usize * rh as usize * 4, 0);
+                    for row in 0..rh as usize {
+                        let from = (y as usize + row) * stride as usize + x as usize * 4;
+                        let to = row * rw as usize * 4;
+                        rows[to..to + rw as usize * 4].copy_from_slice(&bytes[from..from + rw as usize * 4]);
+                        for px in rows[to..to + rw as usize * 4].chunks_exact_mut(4) {
+                            px[3] = 0xff;
+                        }
+                    }
+                    gpu.write_region(&texture, [x, y, rw, rh], rw * 4, &rows);
+                    w.scratch = rows;
+                } else {
+                    gpu.write_region(&texture, [x, y, rw, rh], stride, bytes);
+                }
+            }
+        }
+        w.next = now + FRAME;
+        w.frames += 1;
+        log::debug!("drag: live — frame {}, {} region(s)", w.frames, regions);
+    }
+
+    /// A frame failed: a few are borne, then the cloth keeps its capture.
+    fn drag_live_failed(&mut self) {
+        let Some(w) = self.drag_live.as_mut() else { return };
+        if let Some(frame) = w.frame.take() {
+            frame.destroy();
+        }
+        w.failures += 1;
+        if w.failures >= 3 {
+            self.drag_live_drop("three frames failed");
+        } else {
+            w.next = Instant::now() + STILL;
+        }
+    }
+
+    fn drag_live_drop(&mut self, why: &str) {
+        if let Some(w) = self.drag_live.take() {
+            log::info!("drag: live — the cloth keeps what it has: {why}");
+            let _ = w;
+        }
+    }
+}
+
+/// UserData: a dragged window's live frame.
+pub(crate) struct LiveWindowData;
+
+/// How soon after a frame that changed something the next is asked for
+/// — a ceiling, in case the compositor does not hold a copy for damage.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How seldom a dragged window that keeps still is asked.
+const STILL: Duration = Duration::from_millis(250);
+
+/// A dragged window, live: the cloth samples `picture`, and the
+/// window's own frames are written into it.
+pub(crate) struct LiveWindow {
+    handle: u32,
+    /// The cloth's picture, shared with it — swapped for one of a new
+    /// size when the window changes size under the cloth.
+    picture: crate::anim::drag::Picture,
+    frame: Option<HyprlandToplevelExportFrameV1>,
+    /// What the frame said of its buffer: format, width, height, stride.
+    shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    /// The width, height and stride the pool and buffer were made for.
+    made: Option<(u32, u32, u32)>,
+    pool: Option<RawPool>,
+    buffer: Option<wayland_client::protocol::wl_buffer::WlBuffer>,
+    damage: Vec<(u32, u32, u32, u32)>,
+    /// The first frame is all of it, whatever it says.
+    first: bool,
+    next: Instant,
+    failures: u8,
+    frames: u64,
+    /// Rows repacked on the way (an XRGB frame's alpha byte is not
+    /// alpha; the cloth's picture is opaque).
+    scratch: Vec<u8>,
+}
+
+impl LiveWindow {
+    fn new(handle: u32, picture: crate::anim::drag::Picture) -> Self {
+        LiveWindow {
+            handle,
+            picture,
+            frame: None,
+            shm: None,
+            made: None,
+            pool: None,
+            buffer: None,
+            damage: Vec::new(),
+            first: true,
+            next: Instant::now(),
+            failures: 0,
+            frames: 0,
+            scratch: Vec::new(),
+        }
+    }
+}
+
+/// The protocol takes Hyprland's own view handle: the low 32 bits of
+/// the window's address (ViewQuery.cpp: `handle`).
+pub(crate) fn handle_of(address: &str) -> Option<u32> {
+    u64::from_str_radix(address.trim_start_matches("0x"), 16)
+        .ok()
+        .map(|a| (a & 0xFFFF_FFFF) as u32)
+        .filter(|h| *h != 0)
+}
+
+impl Dispatch2<HyprlandToplevelExportFrameV1, OverlayState> for LiveWindowData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &HyprlandToplevelExportFrameV1,
+        event: <HyprlandToplevelExportFrameV1 as Proxy>::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<OverlayState>,
+    ) {
+        use tex_frame::Event as E;
+        match event {
+            E::Buffer { format, width, height, stride } => state.drag_live_buffer(format, width, height, stride, qh),
+            E::Damage { x, y, width, height } => {
+                if let Some(w) = state.drag_live.as_mut() {
+                    w.damage.push((x, y, width, height));
+                }
+            }
+            E::Ready { .. } => state.drag_live_ready(),
+            E::Failed => state.drag_live_failed(),
+            _ => {}
+        }
+    }
 }
 
 /// A damage rectangle kept to what is on the buffer, and dropped when
@@ -436,6 +730,16 @@ mod tests {
         // Two far corners: as they came.
         assert_eq!(coalesce(vec![(0, 0, 5, 5), (95, 95, 5, 5)], 100, 100), vec![(0, 0, 5, 5), (95, 95, 5, 5)]);
         assert_eq!(coalesce(vec![(3, 4, 5, 6)], 100, 100), vec![(3, 4, 5, 6)]);
+    }
+
+    #[test]
+    fn a_window_address_is_its_views_handle() {
+        // ViewQuery.cpp: the low 32 bits of the address.
+        assert_eq!(handle_of("0x5628aded6310"), Some(0xaded6310));
+        assert_eq!(handle_of(""), None, "nothing is no address");
+        assert_eq!(handle_of("0x555500000000"), None, "and neither is what has zero for its handle");
+        assert_eq!(handle_of("not an address"), None);
+        assert_eq!(handle_of("0x100000000"), None, "a handle of zero is no window's");
     }
 
     #[test]

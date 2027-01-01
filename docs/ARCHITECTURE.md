@@ -528,6 +528,31 @@ lands. Brian, verbatim: "Is it possible to have the screen updating
 when dragging / cube / whatever?" — the daemon had been asking the
 same source for `everything` all along.
 
+**A dragged window, live** (`live.rs`: `LiveWindow`). The drag hides
+the window and shows a cloth carrying a capture of it; a video on the
+window froze for the length of the drag. Brian, verbatim: "can you fix
+it so that the video plays while being dragged (even with the cloth
+effect -- or any other effect)?" The capture seeds a texture of the
+cloth's own (`drag_live_begin`, drawn into a `Gpu::new_target`), the
+cloth samples that — through a shared handle, `anim::drag::Picture`,
+as it reads its cloth — and `hyprland_toplevel_export` frames of the
+window are written into it. That protocol's `copy` takes
+`ignore_damage`; cleared, the compositor holds the copy until the
+window has changed — so `drag_live_tick` asks for a frame whenever
+none is in flight, and a still window costs nothing. The frame's
+`damage` is coalesced and written as the faces' are; an XRGB frame's
+fourth byte is not alpha, so those rows are repacked opaque on the way.
+A frame may say `buffer` more than once and the copy is asked for on
+the first only. His journal showed what a drag of his is: mpv, resized
+under the cloth again and again ("the sheet follows"). The sheet
+stretches its old picture to the new size; the live picture can do
+better — the next frame is the new size, so the picture becomes one
+of it (`Picture` is swapped) and that frame is all of it.
+Should a compositor not hold the copy, a frame with no damage backs
+the asking off to 250 ms. Three failed frames and the cloth keeps its
+capture. `[cloth] live` (true). The other effects show a capture for
+well under a second; the drag and the cube are the ones that last.
+
 1. **Every scene first.** The view by screencopy, then each other
    workspace of the focused monitor (`Compositor::workspace_ring`) by
    its own capture, one after another (`CubePlan`,

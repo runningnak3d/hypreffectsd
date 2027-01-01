@@ -509,6 +509,15 @@ window grabbed at speed comes out sharp, and nothing covering it — a
 bar, another window — is in the image. Closes and morphs still copy
 the screen region; for a tiled window that is the same pixels.
 
+**And the picture on the cloth is live: a video keeps playing on it.**
+The capture seeds a texture of the cloth's own, and the same protocol
+keeps sending the window's frames into it. Each copy is *held by the
+compositor until the window has changed*, so a window that keeps still
+costs nothing, a moving one costs a frame a change, and only what
+changed is copied. `live = false` in `[cloth]` for the frozen kind.
+(The other effects show a capture for well under a second; the drag
+and the cube are the ones that last.)
+
 The cloth is **hyprimate's**, ported (`anim/dragcloth`,
 `resources/hyprimate/README.md` for what came from where): a 57×57
 sheet on a rod — the window's top edge follows exactly, the body is
@@ -532,6 +541,7 @@ variation = 0.5     # the pleats' phase wanders between drags
 shine = 0.0         # highlighting of folds turned to the light
 gravity = 1.0       # sag
 settle_ms = 500     # quiet this long and the sheet returns to flat
+live = true         # the cloth shows the window as it is now: a video keeps playing
 ```
 
 `hypreffectsd preview drag-cloth [ms]` plays the sheet over the

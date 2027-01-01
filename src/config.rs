@@ -260,6 +260,10 @@ pub struct ClothParams {
     pub gravity: f64,
     /// Quiet this long and the sheet returns to flat (hyprimate: 500).
     pub settle_ms: u64,
+    /// The cloth shows the window as it is now, not as it was when the
+    /// drag began: a video keeps playing on it. Only a change costs a
+    /// frame.
+    pub live: bool,
 }
 
 impl Default for ClothParams {
@@ -272,6 +276,7 @@ impl Default for ClothParams {
             shine: 0.0,
             gravity: 1.0,
             settle_ms: 500,
+            live: true,
         }
     }
 }
@@ -356,8 +361,11 @@ impl Config {
             variation = 0.5\n\
             shine = 0.0\n\
             gravity = 1.0\n\
-            # Quiet this long (ms) and the sheet returns to flat.\n\
-            settle_ms = 500\n\n\
+            # Quiet this long (ms) and the sheet returns to flat. live:\n\
+            # the cloth shows the window as it is now — a video keeps\n\
+            # playing on it.\n\
+            settle_ms = 500\n\
+            live = true\n\n\
             [smoke]\n\
             # hyprimate's smoke, as a close (put \"smoke\" in [close]). The\n\
             # window breaks down from its rim into a swirling mass that\n\

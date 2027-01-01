@@ -380,6 +380,7 @@ struct ClothAssets {
 }
 
 /// A captured window texture, ready for animation modules to reference.
+#[derive(Clone)]
 pub struct Capture {
     pub texture: wgpu::Texture,
     pub size: [u32; 2],

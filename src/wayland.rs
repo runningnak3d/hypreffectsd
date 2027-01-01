@@ -58,7 +58,7 @@ use crate::ghost::{GhostDecoMgrData, GhostWindow, GhostWmData, SheetPixels, GHOS
 use crate::anim::flash::FlashAnim;
 use crate::anim::ghost::GhostAnim;
 use crate::anim::effect;
-use crate::anim::drag::{DragAnim, Shared as SharedCloth};
+use crate::anim::drag::{DragAnim, Picture, Shared as SharedCloth};
 use crate::anim::dragcloth::{DragCloth, MovementParams, WinBox};
 use crate::anim::morph::{draw_order, MorphAnim, Part, SheetAnim};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
@@ -659,6 +659,9 @@ pub(crate) struct OverlayState {
     live: live::LiveFaces,
     /// Whether this cube's faces are kept live at all (`[cube] live`).
     live_enabled: bool,
+    /// The dragged window, live (`live.rs`): while a drag is showing a
+    /// cloth.
+    drag_live: Option<live::LiveWindow>,
     /// The pointer, when the compositor offered a seat. It is listened
     /// to only while `pointer_held`: the overlay's input region is empty
     /// otherwise, so clicks fall through to the desktop.
@@ -953,6 +956,7 @@ impl OverlayState {
             hand_log: None,
             live: live::LiveFaces::default(),
             live_enabled: false,
+            drag_live: None,
             pointer: None,
             conn,
             region_none,
@@ -1092,9 +1096,13 @@ impl OverlayState {
         if !self.face_closes.is_empty() {
             self.paint_face_closes();
         }
-        // The faces on screen, as they are now.
+        // The faces on screen, as they are now — and a dragged window
+        // on its cloth.
         if self.cube.is_some() && self.live_enabled {
             self.live_tick();
+        }
+        if self.drag_live.is_some() {
+            self.drag_live_tick();
         }
         let mut ops: Vec<DrawOp> = Vec::new();
         let visible = self.storm_visible();
@@ -1480,6 +1488,8 @@ impl OverlayState {
     // more present for the swapchain to absorb.
     fn end_anim(&mut self, clear: bool) -> Option<UnixStream> {
         self.anim = None;
+        // Whatever showed it, the cloth is gone: so is its live window.
+        self.drag_live_end();
         // A cube that was up is over, however it ended: the pointer goes
         // back before anything else is drawn.
         if self.cube.is_some() {
@@ -2594,11 +2604,8 @@ impl OverlayState {
     /// window's place each frame. `held` keeps the animation's answer
     /// socket open — nobody reads it.
     fn begin_drag(&mut self, pending: &PendingCapture, address: &str, trigger: Rect) -> Result<(), String> {
-        let texture = self
-            .textures
-            .get(&pending.tex_id)
-            .map(|e| e.tex.texture.clone())
-            .ok_or("capture tex missing")?;
+        let capture = self.textures.get(&pending.tex_id).map(|e| e.tex.clone()).ok_or("capture tex missing")?;
+        let texture = capture.texture.clone();
         let win = self
             .compositor
             .poll_focused_window()
@@ -2641,8 +2648,16 @@ impl OverlayState {
         let cloth: SharedCloth = std::rc::Rc::new(std::cell::RefCell::new(cloth));
         let (bw, bh) = self.buffer_size();
         let bars = self.sheet_bars();
+        // The cloth's picture is the window as it is now, if the
+        // compositor will keep it coming (`live.rs`): a texture of the
+        // window's own, seeded with the capture, that its live frames
+        // are written into. A video keeps playing on the cloth.
+        let picture: Picture = Rc::new(RefCell::new(texture));
+        if c.live {
+            self.drag_live_begin(address, &capture, picture.clone());
+        }
         let anim = Box::new(DragAnim::new(
-            texture,
+            picture,
             cloth.clone(),
             c.shading,
             c.shine,
@@ -2764,6 +2779,7 @@ impl OverlayState {
     /// The drag ends: the window comes back under the sheet's last
     /// frame, then the overlay clears.
     fn end_drag(&mut self, why: &str) {
+        self.drag_live_end();
         if let Drag::Following { address, tex_id, .. } = std::mem::replace(&mut self.drag, Drag::Watch(None)) {
             log::info!("drag: {why}: {address}");
             self.after_anim = Some(AnimAfter::Reveal { parts: vec![(address, tex_id)] });
@@ -3723,6 +3739,7 @@ impl OverlayState {
             );
             cloth.set_settle(Duration::from_secs(3600));
             let cloth: SharedCloth = std::rc::Rc::new(std::cell::RefCell::new(cloth));
+            let picture: Picture = Rc::new(RefCell::new(texture));
             let seconds = duration.as_secs_f64().max(0.001);
             let path: Box<dyn Fn(Duration) -> WinBox> = Box::new(move |t: Duration| {
                 let p = (t.as_secs_f64() / seconds).clamp(0.0, 1.0);
@@ -3738,7 +3755,7 @@ impl OverlayState {
             });
             let bars = self.sheet_bars();
             let anim = Box::new(
-                DragAnim::new(texture, cloth, c.shading, c.shine, self.scale as f32, buffer_px, bars)
+                DragAnim::new(picture, cloth, c.shading, c.shine, self.scale as f32, buffer_px, bars)
                     .scripted(path, duration),
             );
             let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;

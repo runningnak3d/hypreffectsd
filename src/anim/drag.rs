@@ -22,9 +22,17 @@ pub const DRAG_EFFECTS: &[&str] = &["cloth"];
 /// (which feeds it the window's place).
 pub type Shared = Rc<RefCell<DragCloth>>;
 
+/// The picture on the cloth, shared too: the daemon keeps the window's
+/// live frames coming into it (`live.rs`), and can give the cloth one
+/// of a new size when the window changes size under it.
+pub type Picture = Rc<RefCell<wgpu::Texture>>;
+
 /// The drag cloth over one window.
 pub struct DragAnim {
-    texture: wgpu::Texture,
+    picture: Picture,
+    /// The picture this frame shows — a handle taken out of `picture`
+    /// at the top of the frame, for the `DrawOp` to borrow.
+    shown: Option<wgpu::Texture>,
     cloth: Shared,
     shading: f32,
     shine: f32,
@@ -46,7 +54,7 @@ pub struct DragAnim {
 
 impl DragAnim {
     pub fn new(
-        texture: wgpu::Texture,
+        picture: Picture,
         cloth: Shared,
         shading: f64,
         shine: f64,
@@ -55,7 +63,8 @@ impl DragAnim {
         bars: [[f32; 4]; 2],
     ) -> Self {
         DragAnim {
-            texture,
+            picture,
+            shown: None,
             cloth,
             shading: shading as f32,
             shine: shine as f32,
@@ -112,9 +121,12 @@ impl Animation for DragAnim {
         project_into(&world, &mut self.sheet);
         let window = self.cloth.borrow().window();
         let s = self.scale;
+        // A handle, not a borrow: the `DrawOp` must outlive the guard.
+        self.shown = Some(self.picture.borrow().clone());
+        let Some(texture) = self.shown.as_ref() else { return true };
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Cloth {
-            texture: &self.texture,
+            texture,
             uniforms: ClothUniforms {
                 window: [
                     window.x as f32 * s,
