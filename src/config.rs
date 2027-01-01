@@ -380,11 +380,10 @@ impl Config {
             blur = 0.0\n\n\
             [cube]\n\
             # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
-            # on the faces of a solid whose shape is made from their\n\
-            # count — six a cube (four around, the fifth on top, the\n\
-            # sixth under), any other number a prism of that many sides\n\
-            # — turned by the hand: a spin around the sides, a roll onto\n\
-            # a cube's top or bottom. SUPER+Q in cube space closes the\n\
+            # on the faces of a die — one a face, any face turnable to\n\
+            # the front — whose shape is made from their count: four a\n\
+            # tetrahedron, five a pyramid, six the cube, eight an\n\
+            # octahedron, and so on. SUPER+Q in cube space closes the\n\
             # window under the pointer, on its face, and a workspace\n\
             # that empties goes: the solid re-forms around what is left.\n\
             # The faces are the workspaces with something on them (and\n\

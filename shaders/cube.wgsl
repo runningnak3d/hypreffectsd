@@ -2,66 +2,83 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// cube — the monitor's workspaces on the faces of a solid, turned by the
+// cube — the monitor's workspaces on the faces of a die, turned by the
 // hand: the interactive cube (docs/ARCHITECTURE.md, "The cube"). The
-// geometry is original; the look is hyprimate's cube's — its focal
-// length (3.4), the bluish light on a face, the colours of its caps.
+// geometry is original — dice (`anim/die.rs`): a tetrahedron for four
+// workspaces, a pyramid for five, the cube for six, an octahedron for
+// eight, prisms with working ends between — and the look is hyprimate's
+// cube's: its focal length (3.4), the bluish light on a face, the
+// colours of its caps.
 //
-// The solid: `n` faces around a vertical axis (a cube's four, an
-// octagon's eight …), and a top and a bottom. Its shape is made from
-// how many workspaces it carries: six are a cube — four around, the
-// fifth on top, the sixth underneath, and the hand can roll it onto
-// either — and any other count is a prism with exactly that many
-// sides, each one workspace. The camera orbits the centre on a sphere:
-// `yaw` around the axis, `pitch` above or below it, and further back
-// while a workspace goes and the solid re-forms around what is left,
-// every face fading to the black it stands against.
+// Every face carries its workspace full-size: a rectangle of the
+// screen's shape, centred where the perpendicular from the solid's
+// centre meets the face. The rest of the face is the die's colour. The
+// solid is scaled so the tightest face holds its rectangle, and a face
+// front-on at `dist` = `apothem + FOCAL` shows that rectangle as the
+// screen, pixel for pixel — the flat state the cube enters from and
+// leaves to. A face is turned to the front by the rotation that takes
+// its image's right to the screen's right, its up to up, and its
+// normal to the viewer (`anim::die.rs`: `rest`); the solid's
+// orientation is one quaternion, and the hand turns it about the
+// screen's own axes.
 //
-// One instanced draw: instances 0..n are the sides, n..2n the top's
-// wedges, 2n..3n the bottom's, and the one after them the black
-// full-screen background the solid stands against. A convex solid with
-// its back faces culled in the vertex stage needs no depth buffer.
+// While the cube is up the camera has a seat above the solid: viewed
+// edge-on, every prism of screen-shaped faces is a rectangle, and only
+// the top says what shape it is. The seat rises with the zoom (`out`:
+// 0 flat, so every face is still the screen) — and the solid recedes
+// and fades to the black it stands against while a workspace goes and
+// it re-forms around what is left.
 //
-// Units: a side face's half-height is 1 and its half-width is the
-// screen's aspect, so a side front-on at `dist` = `apothem + FOCAL` is
-// the screen, pixel for pixel — and so is the middle band of a cap when
-// it is front-on at `dist` = `1 + FOCAL`. Those are the flat states the
-// cube enters from and leaves to. A cap's footprint is wider than the
-// band (the solid is as deep as it is wide), so the rest of a cap is
-// its plain colour.
+// One instanced draw: an instance a face — its outline as a triangle
+// fan in a triangle list, three vertices a triangle (twenty-four a
+// face, for an outline of up to ten) — and one after them for the
+// black full-screen background the solid stands against, drawn first. A convex solid with its back faces culled in the vertex
+// stage needs no depth buffer.
 
 enable wgpu_binding_array;
 
+struct Face {
+    // the image's centre; w: its texture in the array (-1: none)
+    centre: vec4<f32>,
+    // the image's half-width vector; w: the outline's vertex count
+    right: vec4<f32>,
+    // the image's half-height vector; w: 1 when the scene is not
+    // captured yet
+    up: vec4<f32>,
+    // outward; w: the plane's distance from the solid's centre
+    normal: vec4<f32>,
+    outline: array<vec4<f32>, 10>,
+};
+
 struct Uni {
-    // yaw, pitch, dist, aspect (w/h)
+    // the solid's orientation (x, y, z), the camera's distance
     view: vec4<f32>,
-    // n, step (the angle between sides), scale_y, center — the band's
-    // share of the surface's height and its centre in clip space, for
-    // a surface where the bars' rows are left alone.
-    params: vec4<f32>,
-    // uv0, uv1 — the rows of a capture a face shows (the band's); then
-    // whether the top and the bottom carry a workspace at all.
-    crop: vec4<f32>,
-    // one per face: angle (the sides'), kind (0 an image, 1 blank), and
-    // how bright the face is — 1, or fading while the solid re-forms;
-    // the caps take theirs from their own index
-    slices: array<vec4<f32>, 12>,
+    // the orientation's w, the camera's seat (rad), the band's aspect,
+    // the faces' brightness
+    frame: vec4<f32>,
+    // the band's share of the surface's height, its centre in clip
+    // space, and the rows of a capture a face shows
+    band: vec4<f32>,
+    // how many faces the solid has
+    count: vec4<f32>,
+    faces: array<Face, 12>,
 };
 @group(0) @binding(0) var<uniform> uni: Uni;
 @group(0) @binding(1) var samp: sampler;
-// The faces are a binding array, which lives in a bind group of its own:
-// the n sides, then the top, then the bottom.
+// The faces are a binding array, which lives in a bind group of its
+// own: one texture per workspace, in ring order.
 @group(1) @binding(0) var faces: binding_array<texture_2d<f32>, 12>;
 
 struct VSOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) face: u32,
-    // 0 an image, 1 a blank side, 2 the top, 3 the bottom, 4 the background
-    @location(2) @interpolate(flat) kind: u32,
-    @location(3) light: f32,
-    // A cap point's place on the footprint: where on the cap it is.
-    @location(4) at: vec2<f32>,
+    @location(0) @interpolate(flat) tex: u32,
+    // 0 an image, 1 a blank face, 2 no workspace, 4 the background
+    @location(1) @interpolate(flat) kind: u32,
+    @location(2) light: f32,
+    // Where the fragment is in the face's image: -1..1 inside it.
+    @location(3) at: vec2<f32>,
+    // The die's colour beyond the image.
+    @location(4) @interpolate(flat) trim: vec3<f32>,
 };
 
 // hyprimate's SOLID_FOCAL: the distance, in half-heights, at which a
@@ -74,123 +91,89 @@ fn rot_x(p: vec3<f32>, a: f32) -> vec3<f32> {
     return vec3<f32>(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
 }
 
-fn rot_y(p: vec3<f32>, a: f32) -> vec3<f32> {
-    let c = cos(a);
-    let s = sin(a);
-    return vec3<f32>(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+// A quaternion's turn.
+fn qrot(p: vec3<f32>, v: vec3<f32>, w: f32) -> vec3<f32> {
+    let t = 2.0 * cross(v, p);
+    return p + w * t + cross(v, t);
 }
 
-// World → the camera's frame. Around the axis first; the pitch is about
-// the camera's own right axis, so the solid rolls toward the viewer
-// however it is turned — and at ±90° the top or the bottom is front.
-fn to_view(p: vec3<f32>, yaw: f32, pitch: f32) -> vec3<f32> {
-    return rot_x(rot_y(p, -yaw), pitch);
+// Body → the camera's frame: the solid's orientation, then the seat
+// about the camera's own right axis.
+fn to_view(p: vec3<f32>) -> vec3<f32> {
+    return rot_x(qrot(p, uni.view.xyz, uni.frame.x), uni.frame.y);
 }
 
 fn gone() -> VSOut {
     var o: VSOut;
     o.pos = vec4<f32>(3.0, 3.0, 0.0, 1.0);
-    o.uv = vec2<f32>(0.0);
-    o.face = 0u;
+    o.tex = 0u;
     o.kind = 0u;
     o.light = 0.0;
     o.at = vec2<f32>(0.0);
+    o.trim = vec3<f32>(0.0);
     return o;
 }
 
-fn project(v: vec3<f32>, dist: f32, aspect: f32, scale_y: f32, center: f32) -> vec4<f32> {
-    let depth = max(dist - v.z, 0.05);
-    let ndc = vec2<f32>(FOCAL / aspect * v.x / depth, FOCAL * v.y / depth);
-    // y is up in clip space and down in a capture; the band's rows are
-    // a slice of the surface.
-    return vec4<f32>(ndc.x, center + scale_y * ndc.y, 0.0, 1.0);
+// y is up in clip space and down in a capture; a face's image is the
+// band's height, so its half-height is the band's.
+fn project(v: vec3<f32>) -> vec4<f32> {
+    let depth = max(uni.view.w - v.z, 0.05);
+    return vec4<f32>(
+        FOCAL / uni.frame.z * v.x / depth,
+        uni.band.y + uni.band.x * FOCAL * v.y / depth,
+        0.0,
+        1.0
+    );
 }
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut {
-    let n = u32(uni.params.x + 0.5);
-    if (ii >= 3u * n) {
+    let n = u32(uni.count.x + 0.5);
+    if (ii >= n) {
+        if (vi >= 3u) {
+            return gone();
+        }
         var o: VSOut;
         let pos = select(select(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vi == 1u), vec2<f32>(-1.0, 3.0), vi == 2u);
         o.pos = vec4<f32>(pos, 0.0, 1.0);
-        o.uv = vec2<f32>(0.0);
-        o.face = 0u;
+        o.tex = 0u;
         o.kind = 4u;
         o.light = 0.0;
         o.at = vec2<f32>(0.0);
+        o.trim = vec3<f32>(0.0);
         return o;
     }
-    let step = uni.params.y;
-    let aspect = uni.view.w;
-    let yaw = uni.view.x;
-    let pitch = uni.view.y;
-    let dist = uni.view.z;
-    // The apothem: where the sides meet.
-    let apothem = aspect / tan(step * 0.5);
-
-    let which = ii % n;
-    let layer = ii / n;
-
-    // A side's outward normal and its rightward tangent.
-    let angle = uni.slices[which].x;
-    let normal = vec3<f32>(sin(angle), 0.0, cos(angle));
-    let tangent = vec3<f32>(cos(angle), 0.0, -sin(angle));
-    let up = vec3<f32>(0.0, 1.0, 0.0);
-
-    // Corners of a side's quad, half-height 1, half-width the aspect.
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0),
-        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, -1.0));
-
-    if (layer == 0u) {
-        // A side: culled when its back is to the camera.
-        let n_view = to_view(normal, yaw, pitch);
-        if (n_view.z <= 0.0) {
-            return gone();
-        }
-        let c = corners[vi];
-        let p = apothem * normal + c.x * aspect * tangent + c.y * up;
-        let v = to_view(p, yaw, pitch);
-        var o: VSOut;
-        o.pos = project(v, dist, aspect, uni.params.z, uni.params.w);
-        let uv0 = uni.crop.xy;
-        o.uv = vec2<f32>((c.x + 1.0) * 0.5, uv0.x + (1.0 - c.y) * 0.5 * (uv0.y - uv0.x));
-        o.face = which;
-        o.kind = u32(uni.slices[which].y + 0.5);
-        o.light = light_on(n_view) * uni.slices[which].z;
-        o.at = vec2<f32>(0.0);
-        return o;
-    }
-
-    // The caps: the top seen from above the solid, the base from below.
-    let camera_y = dist * sin(pitch);
-    let crown = layer == 1u;
-    if ((crown && camera_y <= 1.0) || (!crown && camera_y >= -1.0)) {
+    let f = uni.faces[ii];
+    let count = u32(f.right.w + 0.5);
+    // The outline as a triangle fan, in a triangle list: triangle
+    // `vi / 3` is (0, t + 1, t + 2) — (0, 1, 2), (0, 2, 3) … — and
+    // past the outline's last there is nothing to draw.
+    let t = vi / 3u;
+    let c = vi % 3u;
+    if (t >= count - 2u) {
         return gone();
     }
-    // vi 0, 1, 2: the centre, this side's left corner, its right; the
-    // rest degenerate. Each wedge covers the triangle above (or below)
-    // one side; neighbours share an edge, so together they close it.
-    if (vi > 2u) {
+    let k = select(0u, t + c, c > 0u);
+    // Culled when its back is to the camera.
+    if (to_view(f.normal.xyz).z <= 0.0) {
         return gone();
     }
-    let height = select(-1.0, 1.0, crown);
-    var p: vec3<f32>;
-    if (vi == 0u) {
-        p = vec3<f32>(0.0, height, 0.0);
-    } else if (vi == 1u) {
-        p = apothem * normal - aspect * tangent + height * up;
-    } else {
-        p = apothem * normal + aspect * tangent + height * up;
-    }
-    let v = to_view(p, yaw, pitch);
+    let p = f.outline[k].xyz;
     var o: VSOut;
-    o.pos = project(v, dist, aspect, uni.params.z, uni.params.w);
-    o.uv = vec2<f32>(0.0);
-    o.face = select(n + 1u, n, crown);
-    o.kind = select(3u, 2u, crown);
-    o.light = light_on(to_view(up * height, yaw, pitch)) * uni.slices[select(n + 1u, n, crown)].z;
-    o.at = p.xz;
+    o.pos = project(to_view(p));
+    // The fragment's place in the image is an affine function of its
+    // place on the face, so it interpolates exactly.
+    let d = p - f.centre.xyz;
+    o.at = vec2<f32>(
+        dot(d, f.right.xyz) / dot(f.right.xyz, f.right.xyz),
+        dot(d, f.up.xyz) / dot(f.up.xyz, f.up.xyz)
+    );
+    o.tex = u32(max(f.centre.w, 0.0));
+    // 0 an image, 1 a face whose scene is not captured, 2 a face with
+    // no workspace (the tetrahedron's dark base).
+    o.kind = select(select(0u, 1u, f.up.w > 0.5), 2u, f.centre.w < 0.0);
+    o.light = light_on(to_view(f.normal.xyz)) * uni.frame.w;
+    o.trim = mix(vec3<f32>(0.14, 0.17, 0.20), vec3<f32>(0.19, 0.23, 0.26), f.normal.y * 0.5 + 0.5);
     return o;
 }
 
@@ -201,46 +184,20 @@ fn light_on(n_view: vec3<f32>) -> f32 {
     return 0.58 + 0.42 * max(0.0, dot(normalize(n_view), l));
 }
 
-// A cap's pixel: the workspace, 1:1 across the band the screen will be
-// flat on it — x across, and front-to-back within ±1 — and the cap's
-// colour beyond it. The top's image has its top edge at the back; the
-// bottom's at the front: each is upright when rolled onto.
-fn cap_rgb(at: vec2<f32>, aspect: f32, face: u32, crown: bool, light: f32) -> vec3<f32> {
-    let uv01 = uni.crop.xy;
-    if (abs(at.y) > 1.0) {
-        return select(vec3<f32>(0.14, 0.17, 0.20), vec3<f32>(0.19, 0.23, 0.26), crown) * light;
-    }
-    let u = (at.x + aspect) / (2.0 * aspect);
-    let v = select((1.0 - at.y) * 0.5, (at.y + 1.0) * 0.5, crown);
-    let uv = vec2<f32>(u, uv01.x + v * (uv01.y - uv01.x));
-    return textureSampleLevel(faces[face], samp, uv, 0.0).rgb * light;
-}
-
 @fragment
 fn fs(in: VSOut) -> @location(0) vec4<f32> {
-    let n = u32(uni.params.x + 0.5);
-    let aspect = uni.view.w;
-    var rgb: vec3<f32>;
-    if (in.kind == 0u) {
-        rgb = textureSampleLevel(faces[in.face], samp, in.uv, 0.0).rgb * in.light;
-    } else if (in.kind == 1u) {
-        // A side whose scene is not captured yet: hyprimate's blank face.
-        rgb = vec3<f32>(0.86, 0.95, 1.0) * (0.28 + 0.26 * in.light);
-    } else if (in.kind == 2u) {
-        // The top: a workspace when there is one on it, its colour otherwise.
-        if (uni.crop.z > 0.5) {
-            rgb = cap_rgb(in.at, aspect, n, true, in.light);
-        } else {
-            rgb = vec3<f32>(0.19, 0.23, 0.26) * in.light;
-        }
-    } else if (in.kind == 3u) {
-        if (uni.crop.w > 0.5) {
-            rgb = cap_rgb(in.at, aspect, n + 1u, false, in.light);
-        } else {
-            rgb = vec3<f32>(0.14, 0.17, 0.20) * in.light;
-        }
-    } else {
-        rgb = vec3<f32>(0.0);
+    if (in.kind == 4u) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    return vec4<f32>(rgb, 1.0);
+    if (in.kind == 1u) {
+        // hyprimate's blank face.
+        return vec4<f32>(vec3<f32>(0.86, 0.95, 1.0) * (0.28 + 0.26 * in.light), 1.0);
+    }
+    if (in.kind == 2u || max(abs(in.at.x), abs(in.at.y)) > 1.0) {
+        // No workspace, or beyond the image: the die's colour.
+        return vec4<f32>(in.trim * in.light, 1.0);
+    }
+    let rows = uni.band.zw;
+    let uv = vec2<f32>((in.at.x + 1.0) * 0.5, rows.x + (1.0 - (in.at.y + 1.0) * 0.5) * (rows.y - rows.x));
+    return vec4<f32>(textureSampleLevel(faces[in.tex], samp, uv, 0.0).rgb * in.light, 1.0);
 }

@@ -15,6 +15,7 @@
 
 pub mod cloth;
 pub mod cube;
+pub mod die;
 pub mod drag;
 pub mod dragcloth;
 pub mod effect;

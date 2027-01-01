@@ -126,8 +126,9 @@ pub enum DrawOp<'a> {
         uniforms: RotationUniforms,
         band: Option<(u32, u32)>,
     },
-    /// The interactive cube: the workspaces as the faces of a prism
-    /// (`shaders/cube.wgsl`), one draw, the bars' band left alone.
+    /// The interactive cube: the workspaces on the faces of a die
+    /// (`shaders/cube.wgsl`, `anim/die.rs`), one draw, the bars' band
+    /// left alone.
     Cube(CubeDraw<'a>),
 }
 
@@ -148,24 +149,54 @@ pub struct RotationUniforms {
 /// The most faces a cube has: one binding in the shader's texture array.
 pub const CUBE_MAX_FACES: usize = 12;
 
-/// The cube's uniform block (`shaders/cube.wgsl`): the view, the prism,
-/// the band, one slice per face.
+/// The most vertices a die's face has — the one number, so the block
+/// and the outlines cannot disagree.
+pub const CUBE_MAX_VERTICES: usize = crate::anim::die::MAX_VERTICES;
+
+/// One face of the die, as `shaders/cube.wgsl` takes it (body
+/// coordinates; see `anim::die::DieFace`).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct FaceUniforms {
+    /// The image's centre; its texture in the array (-1: none).
+    pub centre: [f32; 4],
+    /// The image's half-width vector; the outline's vertex count.
+    pub right: [f32; 4],
+    /// The image's half-height vector; 1 in `w` when the scene is not
+    /// captured yet.
+    pub up: [f32; 4],
+    /// The outward normal; the plane's distance from the centre.
+    pub normal: [f32; 4],
+    pub outline: [[f32; 4]; CUBE_MAX_VERTICES],
+}
+
+/// The cube's uniform block (`shaders/cube.wgsl`): the view, the
+/// frame, the band, and the die — one entry a face.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct CubeUniforms {
-    /// yaw, pitch, dist, aspect (the band's w/h).
+    /// The orientation's x, y, z; the camera's distance.
     pub view: [f32; 4],
-    /// n, step, scale_y, center: the band's share of the surface's
-    /// height and its centre in clip space.
-    pub params: [f32; 4],
-    /// uv0, uv1: the rows of a full-output capture a face shows.
-    pub crop: [f32; 4],
-    /// Per face: angle, kind (0 an image, 1 blank), spare, spare.
-    pub slices: [[f32; 4]; CUBE_MAX_FACES],
+    /// The orientation's w; the seat; the band's aspect; the faces'
+    /// brightness.
+    pub frame: [f32; 4],
+    /// The band's share of the surface's height, its centre in clip
+    /// space, and the rows of a capture a face shows.
+    pub band: [f32; 4],
+    /// How many faces the solid has.
+    pub count: [f32; 4],
+    pub faces: [FaceUniforms; CUBE_MAX_FACES],
 }
 
 /// How many bytes the cube's block takes.
-pub const CUBE_UNIFORM_SIZE: u64 = 16 * (3 + CUBE_MAX_FACES) as u64;
+pub const CUBE_UNIFORM_SIZE: u64 = (16 * (4 + CUBE_MAX_FACES * (4 + CUBE_MAX_VERTICES))) as u64;
+
+/// The vertices a face is drawn with: its outline as a triangle fan in
+/// a triangle list, three a triangle — a triangle a pair of outline
+/// vertices past the first — for an outline of up to
+/// [`CUBE_MAX_VERTICES`]. The shader's mapping is mirrored, and pinned,
+/// in the tests below.
+pub const CUBE_FAN_VERTICES: u32 = (3 * (CUBE_MAX_VERTICES - 2)) as u32;
 
 /// The cube's pipeline and bind groups. The faces are a binding array,
 /// which wgpu keeps in a bind group of its own; the view and the
@@ -178,13 +209,14 @@ struct CubeAssets {
     faces_layout: wgpu::BindGroupLayout,
 }
 
-/// One frame of the cube: a texture per face — the sides in ring order,
-/// then the top, then the bottom (`None`: blank) — the block (whose
-/// `params.x` says how many are sides; the shader counts from it), and
-/// the band between the bars it is drawn in.
+/// One frame of the cube: a texture per workspace in ring order
+/// (`None`: blank) — the die's first faces are the workspaces', in that
+/// order — the block (whose `count` says how many faces the solid has;
+/// the shader counts instances from it), and the band between the bars
+/// it is drawn in.
 pub struct CubeDraw<'a> {
     pub faces: Vec<Option<&'a wgpu::Texture>>,
-    pub uniforms: CubeUniforms,
+    pub uniforms: Box<CubeUniforms>,
     pub band: Option<(u32, u32)>,
 }
 
@@ -1945,7 +1977,7 @@ impl Gpu {
                                 resource: wgpu::BindingResource::TextureViewArray(&views),
                             }],
                         });
-                        self.queue.write_buffer(&self.cube_uniforms(), 0, bytemuck::bytes_of(&cube.uniforms));
+                        self.queue.write_buffer(&self.cube_uniforms(), 0, bytemuck::bytes_of(cube.uniforms.as_ref()));
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &view, &[]);
                         pass.set_bind_group(1, &faces, &[]);
@@ -1953,17 +1985,19 @@ impl Gpu {
                         if let Some((y0, y1)) = cube.band {
                             pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));
                         }
-                        // The shader counts instances from the solid's
-                        // sides (`params.x`), not from the textures: a
-                        // cube with caps has fewer sides than faces, and
-                        // every instance past 3·sides is the background —
-                        // opaque, full-screen, and drawn over everything
-                        // before it if the two counts disagree (they did).
-                        let n = (cube.uniforms.params[0] as u32).max(1);
-                        // No depth buffer: painter's order. The background
-                        // is the last instance, so it goes down first.
-                        pass.draw(0..6, 3 * n..3 * n + 1);
-                        pass.draw(0..6, 0..3 * n);
+                        // The shader counts instances from the block's
+                        // `count` — the die's faces — not from the
+                        // textures: the two disagreed once, and the
+                        // background instances (opaque, full-screen) drew
+                        // over every face.
+                        let n = (cube.uniforms.count[0] as u32).max(1);
+                        // An instance a face, a fan of vertices. No
+                        // depth buffer: painter's order. The background is
+                        // the instance after the faces, so it goes down
+                        // first.
+                        let fan = 0..CUBE_FAN_VERTICES;
+                        pass.draw(fan.clone(), n..n + 1);
+                        pass.draw(fan, 0..n);
                         if cube.band.is_some() {
                             pass.set_scissor_rect(0, 0, self.width, self.height);
                         }
@@ -2498,3 +2532,46 @@ mod shader_tests {
     }
 
 }
+
+#[cfg(test)]
+mod cube_fan {
+    use super::{CUBE_FAN_VERTICES, CUBE_MAX_VERTICES};
+
+    /// `shaders/cube.wgsl`'s mapping from a vertex of an instance to a
+    /// vertex of the face's outline, mirrored.
+    fn outline_vertex(vi: u32, count: u32) -> Option<usize> {
+        let (t, c) = (vi / 3, vi % 3);
+        if t + 2 >= count {
+            return None;
+        }
+        Some(if c > 0 { (t + c) as usize } else { 0 })
+    }
+
+    #[test]
+    fn every_outline_is_fanned_exactly_once() {
+        for count in 3..=CUBE_MAX_VERTICES {
+            let drawn: Vec<Vec<usize>> = (0..CUBE_FAN_VERTICES)
+                .map(|vi| outline_vertex(vi, count as u32))
+                .collect::<Vec<_>>()
+                .chunks(3)
+                .filter(|tri| tri.iter().all(Option::is_some))
+                .map(|tri| tri.iter().map(|k| k.unwrap()).collect())
+                .collect();
+            let expected: Vec<Vec<usize>> = (1..count - 1).map(|k| vec![0, k, k + 1]).collect();
+            assert_eq!(drawn, expected, "an outline of {count} vertices");
+        }
+    }
+
+    #[test]
+    fn a_triangle_that_runs_past_the_outline_is_wholly_gone() {
+        // Not one vertex left standing: a triangle is drawn or it is
+        // not, so nothing half-fans off the face.
+        for count in 3..=CUBE_MAX_VERTICES {
+            for tri in (0..CUBE_FAN_VERTICES).step_by(3) {
+                let verts: Vec<_> = (0..3).map(|c| outline_vertex(tri + c as u32, count as u32)).collect();
+                assert!(verts.iter().all(Option::is_some) || verts.iter().all(Option::is_none), "{count}: {verts:?}");
+            }
+        }
+    }
+}
+

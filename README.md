@@ -356,29 +356,31 @@ outside the compositor cannot take.
 
 **`SUPER+SHIFT + left-drag`** — hold, drag, let go. The old Compiz cube,
 and then some. The press puts the monitor's workspaces on the faces of
-a solid and pulls back from the screen. A horizontal drag spins it
-around the sides (pull right and the neighbour on the left comes in);
-a vertical drag **rolls** it — onto its top, or under to its bottom —
-and on a cube those are workspaces too. Each drag locks to the axis
-your hand first moved in, so a long spin doesn't wander upward as your
-hand drifts.
+a **die** and pulls back from the screen — and the hand turns *any*
+face to the front: a horizontal drag spins it (pull right and the
+neighbour on the left swings in), a vertical drag rolls it, over the
+top and on under. Each drag locks to the axis your hand first moved
+in, so a long spin doesn't wander upward as your hand drifts, and a
+release snaps the shortest way to the nearest face.
 
-**The shape is made from the count.** Six workspaces are a **cube**:
-four around, the fifth on top, the sixth underneath. Any other count is
-a prism with exactly that many sides — two a card that flips, three a
-triangle, five a pentagon, eight an octagon — one workspace to a side
-and never a blank face to spare. The faces are the workspaces *with
-something on them* (and the one you're on, empty or not — the cube
-starts flat on what's on screen); a workspace that is empty and kept
-is no face. Every face is a capture of its workspace, taken as the
-cube is raised.
+**The shape is made from the count — dice.** One workspace to a face:
+two are a card that flips; three and four a tetrahedron (three with a
+dark base — no solid has three faces); five a pyramid; six the cube;
+seven, nine, ten and eleven prisms of five, seven, eight and nine
+sides, their ends workspaces too; eight an octahedron; twelve a
+dodecahedron. The dice that exist are the dice. Every face carries its
+workspace full-size in the middle and the die's colour around it, the
+solid scaled so the tightest face fits — and when a face is front and
+the cube goes flat, that middle *is* the screen, pixel for pixel. The
+faces are the workspaces *with something on them* (and the one you're
+on, empty or not — the cube starts flat on what's on screen); every
+face is a capture of its workspace, taken as the cube is raised.
 
 While the cube is up **the camera sits above the solid** (`tilt`,
-20° by default), rising with the zoom-out and giving way when you roll
-onto a cap. It has to: viewed edge-on, a prism of screen-shaped faces
-is a rectangle — the neighbours sit at a steep angle and foreshorten
-to slivers — and only the top says pentagon, cube or octagon. Flat,
-there is no seat: every face is the screen, pixel for pixel.
+20° by default), rising with the zoom-out. It has to: viewed edge-on, a
+solid of screen-shaped faces is a rectangle with slivers at its edges,
+and only the top says what shape it is. Flat, there is no seat: every
+face is the screen, pixel for pixel.
 
 **The wheel** turns it one side and it stays up — notch after notch, a
 notch that lands mid-turn carrying on from where the turn was going —

@@ -3443,9 +3443,9 @@ impl OverlayState {
             return;
         }
         let mut c = core.borrow_mut();
-        let (n, shape) = (c.faces.len() - 1, crate::anim::cube::sides_for(c.faces.len() - 1));
+        let (n, shape) = (c.faces.len() - 1, crate::anim::die::die_for(c.faces.len() - 1, c.aspect).kind);
         if c.workspace_gone(ws, Instant::now()) {
-            log::info!("cube: {ws} is gone — the solid re-forms: {n} faces, {shape} sides");
+            log::info!("cube: {ws} is gone — the solid re-forms: {n} faces, a {shape}");
         }
     }
 
