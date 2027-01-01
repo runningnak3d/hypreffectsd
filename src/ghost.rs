@@ -21,7 +21,7 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::shm::raw::RawPool;
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface,
+    wl_buffer::WlBuffer, wl_callback::{self, WlCallback}, wl_shm, wl_surface::WlSurface,
 };
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
@@ -37,6 +37,15 @@ use wayland_client::{Connection, Proxy, QueueHandle, WEnum};
 use crate::wayland::OverlayState;
 
 pub const GHOST_APP_ID: &str = "hypreffectsd-ghost";
+/// The move-and-follow's holding sheet (see `OverlayState::move_hold`):
+/// a window of the daemon's on the old workspace, showing the old view.
+pub const SHEET_APP_ID: &str = "hypreffectsd-sheet";
+
+/// Whether a window of this class is the daemon's own — a placeholder
+/// or a sheet: never a target, never a drag's window.
+pub fn is_ours(class: &str) -> bool {
+    class == GHOST_APP_ID || class == SHEET_APP_ID
+}
 
 /// A transparent toplevel that holds a tile for the duration of one
 /// close animation. Lifecycle: [`map`](GhostWindow::map) → compositor
@@ -65,6 +74,12 @@ pub struct GhostWindow {
     pub resident: bool,
     /// The workspace this ghost holds (residents only).
     pub workspace: Option<String>,
+    /// A holding sheet rather than a placeholder (its own field on the
+    /// state, its own class, its own rule; the close chain's "the one
+    /// non-resident ghost" never sees it).
+    pub sheet: bool,
+    /// Requested with the sheet's buffer: `done` is its first frame.
+    frame: Option<WlCallback>,
     pool: Option<RawPool>,
     buffer: Option<WlBuffer>,
 }
@@ -78,11 +93,12 @@ impl GhostWindow {
         wm_base: &XdgWmBase,
         decoration_mgr: Option<&ZxdgDecorationManagerV1>,
         qh: &QueueHandle<OverlayState>,
+        app_id: &str,
     ) -> Result<Self, String> {
         let surface = compositor.create_surface(qh);
         let xdg = wm_base.get_xdg_surface(&surface, qh, GhostXdgData);
         let toplevel = xdg.get_toplevel(qh, GhostTopData);
-        toplevel.set_app_id(GHOST_APP_ID.to_string());
+        toplevel.set_app_id(app_id.to_string());
         toplevel.set_title(" ".to_string());
         // No server-side decorations: without this Hyprland draws a
         // visible border (and any bar) around the transparent ghost.
@@ -104,9 +120,54 @@ impl GhostWindow {
             address: None,
             resident: false,
             workspace: None,
+            sheet: false,
+            frame: None,
             pool: None,
             buffer: None,
         })
+    }
+
+    /// A sheet's configure (see `OverlayState::move_hold`). The first
+    /// is answered with `pixels` — tight BGRA rows, `w`×`h` buffer px,
+    /// `scale` to the logical pixel — at the sheet's own size, and a
+    /// frame callback; the rest are only acked.
+    pub fn configure_sheet(
+        &mut self,
+        serial: u32,
+        shm: &smithay_client_toolkit::shm::Shm,
+        qh: &QueueHandle<OverlayState>,
+        pixels: SheetPixels<'_>,
+    ) {
+        let SheetPixels { scale, w, h, rows: pixels } = pixels;
+        self.xdg.ack_configure(serial);
+        if self.mapped {
+            self.surface.commit();
+            return;
+        }
+        let stride = w * 4;
+        let pool_len = (stride * h) as usize;
+        let mut pool = match RawPool::new(pool_len, shm) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("sheet pool: {e}");
+                return;
+            }
+        };
+        pool.mmap()[..pool_len].copy_from_slice(pixels);
+        let buffer =
+            pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, GhostBufferData, qh);
+        self.surface.attach(Some(&buffer), 0, 0);
+        if scale > 1 {
+            self.surface.set_buffer_scale(scale);
+        }
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.commit();
+        self.frame = Some(self.surface.frame(qh, SheetFrameData));
+        self.mapped = true;
+        self.width = w;
+        self.height = h;
+        self.buffer = Some(buffer);
+        self.pool = Some(pool);
     }
 
     /// xdg_surface.configure: ack it and attach the transparent buffer.
@@ -160,6 +221,33 @@ impl GhostWindow {
         self.xdg.destroy();
         self.surface.destroy();
         self.mapped = false;
+    }
+}
+
+/// What a sheet shows: tight BGRA rows, `w`×`h` buffer px, `scale` to
+/// the logical pixel.
+pub struct SheetPixels<'a> {
+    pub scale: i32,
+    pub w: i32,
+    pub h: i32,
+    pub rows: &'a [u8],
+}
+
+/// Marker data: the frame callback requested with a sheet's buffer —
+/// `done` means the sheet has been presented.
+#[derive(Debug)]
+pub struct SheetFrameData;
+
+impl Dispatch2<WlCallback, OverlayState> for SheetFrameData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &WlCallback,
+        _event: wl_callback::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+        state.sheet_presented();
     }
 }
 

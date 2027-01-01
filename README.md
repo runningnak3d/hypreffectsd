@@ -275,11 +275,15 @@ scroll, the selectors Omarchy's own binds use — `m+1`, `m-1`,
 `previous_per_monitor`; and SUPER+1…0, which hand the daemon the same
 workspace id Omarchy's `o.workspaces.focus` would). SUPER+SHIFT+1…0,
 Omarchy's move-and-follow, call `hypreffectsd workspace --move <id>`:
-the old view goes up as a sheet with the window still in it, the window
-moves silently under the sheet, the destination's scene is captured
-with the window in it, and the transition replaces the sheet. A sheet
-nothing replaces within a second is abandoned and the view switches
-anyway — a routed keybind always ends up where it said. The daemon
+the old view goes up as a sheet with the window still in it — a window
+of the daemon's own on the old workspace (`hypreffectsd-sheet`), which
+keeps that workspace from emptying (a focused workspace that empties
+refocuses elsewhere) and is left out of the destination's capture
+(Hyprland renders a workspace's scene without other workspaces'
+windows). The window moves silently under the sheet, the destination's
+scene is captured with the window in it, and the transition replaces
+the sheet. A sheet nothing replaces within 1.5 s is abandoned and the
+view switches anyway — a routed keybind always ends up where it said. The daemon
 captures the view, puts the
 capture up as a sheet (frame 0 is the screen, exactly), switches
 *under* the sheet, and the sheet leaves: **slide**, out the way it

@@ -59,7 +59,6 @@ use super::{neighbour, Capabilities, Compositor, Event, OutputInfo, WindowInfo};
 /// read the value it replaced, and nothing unsets it.)
 pub const HIDDEN_TAG: &str = "hypreffectsd-hidden";
 use crate::api::Rect;
-use crate::ghost::GHOST_APP_ID;
 
 /// The Hyprland adapter. Stateless: every call is a fresh `hyprctl`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -165,6 +164,7 @@ impl Compositor for Hyprland {
 
     fn register_runtime_rules(&self) -> Result<(), String> {
         set_ghost_chrome_rule()?;
+        set_sheet_rule()?;
         set_hidden_rule()
     }
 
@@ -415,6 +415,7 @@ fn parse_window(v: &Value) -> Option<WindowInfo> {
         floating: v.get("floating").and_then(|f| f.as_bool()).unwrap_or(false),
         rect: Rect { x, y, w, h },
         class: v.get("class").and_then(|c| c.as_str()).unwrap_or("").to_string(),
+        title: v.get("title").and_then(|c| c.as_str()).unwrap_or("").to_string(),
     })
 }
 
@@ -507,7 +508,7 @@ fn workspace_has_windows(ws: &str) -> bool {
                         .and_then(|wk| wk.get("name"))
                         .and_then(|n| n.as_str())
                         == Some(ws);
-                    let is_ghost = w.get("class").and_then(|c| c.as_str()) == Some(GHOST_APP_ID);
+                    let is_ghost = w.get("class").and_then(|c| c.as_str()).is_some_and(crate::ghost::is_ours);
                     on_ws && !is_ghost
                 })
         })
@@ -544,6 +545,17 @@ fn focus_direction(dir: &str) -> Result<(), String> {
 /// after the user's own rules (runtime rules come last), so it wins
 /// over a transparency rule while the tag is there — and when the tag
 /// goes, the engine recomputes the window from its rules alone.
+/// The move-and-follow's sheet: a floating window at the monitor's
+/// corner, at its own size (the capture's), with no open animation —
+/// it lands whole, the first frame.
+fn set_sheet_rule() -> Result<(), String> {
+    eval_checked(
+        "hl.window_rule({ name = 'hypreffectsd-sheet', match = { class = 'hypreffectsd-sheet' }, \
+         float = true, move = '0 0', no_anim = true, no_blur = true, no_shadow = true, \
+         border_size = 0, rounding = 0, enabled = true })",
+    )
+}
+
 fn set_hidden_rule() -> Result<(), String> {
     eval_checked(&format!(
         "hl.window_rule({{ name = 'hypreffectsd-hidden', match = {{ tag = '{HIDDEN_TAG}' }}, \

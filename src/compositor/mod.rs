@@ -45,6 +45,7 @@ pub struct WindowInfo {
     pub floating: bool,
     pub rect: Rect,
     pub class: String,
+    pub title: String,
 }
 
 /// The output the user is looking at.
@@ -297,6 +298,7 @@ mod neighbour_tests {
             floating: true,
             rect: Rect { x, y, w: wd, h: ht },
             class: "kitty".into(),
+            title: "kitty".into(),
         }
     }
 
