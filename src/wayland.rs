@@ -340,6 +340,10 @@ mod ext_protocols {
     );
 }
 
+/// The faces on screen, live: a child of this module, for its protocols.
+#[path = "live.rs"]
+mod live;
+
 use ext_protocols::copy::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
 use ext_protocols::source::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use ext_protocols::ws_source::hyprland_workspace_image_capture_source_manager_v1::{self as ws_source, HyprlandWorkspaceImageCaptureSourceManagerV1};
@@ -651,6 +655,10 @@ pub(crate) struct OverlayState {
     /// When the hand's doings were last logged, while it drags: the
     /// journal is the only witness to a drag that does not turn.
     hand_log: Option<Instant>,
+    /// The faces on screen, live (`live.rs`): a session a workspace.
+    live: live::LiveFaces,
+    /// Whether this cube's faces are kept live at all (`[cube] live`).
+    live_enabled: bool,
     /// The pointer, when the compositor offered a seat. It is listened
     /// to only while `pointer_held`: the overlay's input region is empty
     /// otherwise, so clicks fall through to the desktop.
@@ -943,6 +951,8 @@ impl OverlayState {
             cube_plan: None,
             face_closes: Vec::new(),
             hand_log: None,
+            live: live::LiveFaces::default(),
+            live_enabled: false,
             pointer: None,
             conn,
             region_none,
@@ -1081,6 +1091,10 @@ impl OverlayState {
         // texture — before the cube's frame collects the faces to show.
         if !self.face_closes.is_empty() {
             self.paint_face_closes();
+        }
+        // The faces on screen, as they are now.
+        if self.cube.is_some() && self.live_enabled {
+            self.live_tick();
         }
         let mut ops: Vec<DrawOp> = Vec::new();
         let visible = self.storm_visible();
@@ -1471,8 +1485,9 @@ impl OverlayState {
         if self.cube.is_some() {
             self.cube = None;
             // Their closes are already real: what they were drawing was
-            // the picture of them.
+            // the picture of them. Their live sessions go with them.
             self.face_closes.clear();
+            self.live.clear();
             log::info!("cube: down");
         }
         if self.pointer_held {
@@ -3263,6 +3278,8 @@ impl OverlayState {
         let aspect = bw as f32 / y1.saturating_sub(y0).max(1) as f32;
         let params: crate::anim::cube::CubeParams =
             crate::config::Config::load().map(|c| c.cube.into()).unwrap_or_default();
+        self.live_enabled = params.live;
+        self.live.clear();
         let (n, drag) = (plan.faces.len(), plan.drag);
         let core: SharedCube = Rc::new(RefCell::new(CubeCore::new(
             plan.faces,
@@ -3464,6 +3481,8 @@ impl OverlayState {
         let mut c = core.borrow_mut();
         let (n, shape) = (c.faces.len() - 1, crate::anim::die::die_for(c.faces.len() - 1, c.aspect).kind);
         if c.workspace_gone(ws, Instant::now()) {
+            drop(c);
+            self.live.drop_ws(ws);
             log::info!("cube: {ws} is gone — the solid re-forms: {n} faces, a {shape}");
         }
     }
@@ -3497,12 +3516,13 @@ impl OverlayState {
             return Ok("nothing-under-pointer");
         };
         let face = &c.faces[pick.face];
-        let (ws, base) = (face.ws.clone(), face.texture.clone());
+        let (ws, base, live) = (face.ws.clone(), face.texture.clone(), face.live.clone());
         let Some(base) = base else {
             log::info!("cube close: {ws}'s face has no scene to close on");
             return Ok("nothing-under-pointer");
         };
         drop(c);
+        let full = [0.0, 0.0, bw, bh];
         // The point on the workspace, in the compositor's logical px.
         let (px, py) = (pick.u * bw / scale, pick.v * bh / scale);
         let windows = self.compositor.windows_on_workspace(&ws)?;
@@ -3533,6 +3553,25 @@ impl OverlayState {
         };
         let Some(gpu) = self.gpu.as_mut() else {
             return Err("overlay GPU not ready".into());
+        };
+        // A live face: the effect plays on what is on it now — its live
+        // layer, its windows as they are, laid over the scene it was
+        // raised with.
+        let base = match live {
+            Some(live) => {
+                let now = gpu.new_target(bw as u32, bh as u32);
+                let ops = [
+                    DrawOp::Texture { texture: &base, rect: full, alpha: 1.0 },
+                    DrawOp::Texture { texture: &live, rect: full, alpha: 1.0 },
+                ];
+                if gpu.render_to_texture(&now, &ops).is_ok() {
+                    now
+                } else {
+                    log::warn!("cube close: could not lay {ws}'s live layer down; closing on the scene it was raised with");
+                    base
+                }
+            }
+            None => base,
         };
         let Some(window) = gpu.crop(&base, part) else {
             return Err("could not crop the window out of its face".into());
@@ -4571,7 +4610,7 @@ fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
         return;
     };
     let current = ring.iter().position(|(_, n)| Some(n.as_str()) == on.as_deref()).unwrap_or(0);
-    let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None }).collect();
+    let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None, live: None }).collect();
     let todo: VecDeque<usize> = (0..faces.len()).filter(|i| *i != current).collect();
     let n = faces.len();
     let mut plan = CubePlan { faces, current, drag, todo, capturing: None, notify: stream };

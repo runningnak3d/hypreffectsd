@@ -200,6 +200,11 @@ pub struct CubeParamsConfig {
     /// Two clicks closer together than this, ms, select the face in
     /// front. One click never does.
     pub double_click_ms: u64,
+    /// While the cube is up, the faces on screen show their windows as
+    /// they are now, not as they were at raise. Only what changes is
+    /// copied, and a face that keeps still is asked less and less
+    /// often.
+    pub live: bool,
 }
 
 impl Default for CubeParamsConfig {
@@ -214,6 +219,7 @@ impl Default for CubeParamsConfig {
             hold_ms: p.hold_ms,
             idle_s: p.idle_s,
             double_click_ms: p.double_click_ms,
+            live: p.live,
         }
     }
 }
@@ -229,6 +235,7 @@ impl From<CubeParamsConfig> for crate::anim::cube::CubeParams {
             hold_ms: c.hold_ms,
             idle_s: c.idle_s,
             double_click_ms: c.double_click_ms,
+            live: c.live,
         }
     }
 }
@@ -395,7 +402,9 @@ impl Config {
             # it a quarter turn. The wheel steps and the cube stays up; a drag's\n\
             # release snaps to the nearest face and stays; a double-click\n\
             # selects. idle_s: seconds without input before it selects\n\
-            # the face in front by itself.\n\
+            # the face in front by itself. live: while the cube is up,\n\
+            # the faces on screen show their windows as they are now;\n\
+            # only what changes is copied.\n\
             zoom = 0.5\n\
             tilt = 20.0\n\
             px_per_face = 360.0\n\
@@ -403,7 +412,8 @@ impl Config {
             snap_ms = 300\n\
             hold_ms = 250\n\
             idle_s = 30\n\
-            double_click_ms = 400\n"
+            double_click_ms = 400\n\
+            live = true\n"
         )
     }
 

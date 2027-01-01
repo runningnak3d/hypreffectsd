@@ -29,6 +29,14 @@
 // and fades to the black it stands against while a workspace goes and
 // it re-forms around what is left.
 //
+// A face's scene is two textures: what it was raised with — its
+// workspace, wallpaper and all — and, while the cube is up, a live
+// layer (`live.rs`): the workspace's windows as they are now, on a
+// transparent ground, captured in a mode that has no layer-shell
+// surface in it, the overlay included. The layer goes over the scene
+// where it has anything; a face with no layer composites with a
+// transparent 1×1 texture, and shows the scene as it was.
+//
 // One instanced draw: an instance a face — its outline as a triangle
 // fan in a triangle list, three vertices a triangle (twenty-four a
 // face, for an outline of up to ten) — and one after them for the
@@ -68,6 +76,8 @@ struct Uni {
 // The faces are a binding array, which lives in a bind group of its
 // own: one texture per workspace, in ring order.
 @group(1) @binding(0) var faces: binding_array<texture_2d<f32>, 12>;
+// The live layers, in a bind group of their own for the same reason.
+@group(2) @binding(0) var live: binding_array<texture_2d<f32>, 12>;
 
 struct VSOut {
     @builtin(position) pos: vec4<f32>,
@@ -199,5 +209,8 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
     }
     let rows = uni.band.zw;
     let uv = vec2<f32>((in.at.x + 1.0) * 0.5, rows.x + (1.0 - (in.at.y + 1.0) * 0.5) * (rows.y - rows.x));
-    return vec4<f32>(textureSampleLevel(faces[in.tex], samp, uv, 0.0).rgb * in.light, 1.0);
+    let scene = textureSampleLevel(faces[in.tex], samp, uv, 0.0);
+    let now = textureSampleLevel(live[in.tex], samp, uv, 0.0);
+    // Straight alpha: the windows where they are, the scene elsewhere.
+    return vec4<f32>(mix(scene.rgb, now.rgb, now.a) * in.light, 1.0);
 }

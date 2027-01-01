@@ -376,6 +376,19 @@ faces are the workspaces *with something on them* (and the one you're
 on, empty or not — the cube starts flat on what's on screen); every
 face is a capture of its workspace, taken as the cube is raised.
 
+**And the faces are live.** While the cube is up, the faces on screen
+show their windows as they are now — a terminal scrolling on another
+workspace scrolls on its face. Hyprland's workspace capture has a mode
+for *windows only*, with no layer-shell surface in it (the overlay is
+one), so a face can be captured while the cube is showing it: each
+face on screen keeps a session in that mode, asked for a frame often
+while it is changing and seldom once it keeps still, and only what
+changed is copied. The live windows go over the capture the face was
+raised with, which keeps the wallpaper. `live = false` in `[cube]` for
+the frozen kind. What it cannot do: a window that moves or closes
+leaves what was under it at raise time showing until the cube lands —
+the wallpaper under a window is nowhere to be captured from.
+
 While the cube is up **the camera sits above the solid** (`tilt`,
 20° by default), rising with the zoom-out. It has to: viewed edge-on, a
 solid of screen-shaped faces is a rectangle with slivers at its edges,
@@ -440,6 +453,7 @@ hold_ms = 250       # flat on the new face while the compositor's own
                     # workspace animation finishes underneath
 idle_s = 30         # no hand this long, and it selects the face in front
 double_click_ms = 400 # two clicks closer than this select
+live = true         # the faces on screen show their windows as they are now
 ```
 
 `tools/rig-cube.sh` exercises it with the compositor moving the pointer.

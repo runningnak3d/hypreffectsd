@@ -223,7 +223,7 @@ last frame leaves — and answers the old one's client "superseded".
 | morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
 | drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
 | workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
-| the cube | `anim/cube.rs`, `anim/die.rs` | `shaders/cube.wgsl` — dice: a tetrahedron, a pyramid, the cube, an octahedron…; hyprimate's look |
+| the cube | `anim/cube.rs`, `anim/die.rs`, `live.rs` | `shaders/cube.wgsl` — dice: a tetrahedron, a pyramid, the cube, an octahedron…; live faces; hyprimate's look |
 
 Which effect an action runs is the user's half (`src/config.rs`): each
 action has an `effects` list and a `pick` — `random` (never the
@@ -502,6 +502,31 @@ pixel when it is flat: side front-on at `apothem + FOCAL`, cap at
 painted 1:1 across its middle band (`cap_rgb` in the shader); the top's
 image is upright at a whole turn from home, the bottom's likewise, so
 rolling onto a cap from any side snaps the yaw back to upright too.
+
+**Live faces** (`live.rs`). The scenes are snapshots; the cube would
+freeze. It does not: while it is up, each face on screen
+(`CubeCore::facing`) keeps an `ext-image-copy-capture` session on
+Hyprland's workspace source in its `windows_only` mode — the
+workspace's windows and their decorations on a transparent ground,
+and no layer-shell surface, the overlay included — so a capture can
+happen with the cube showing. `live_tick`, once a cube frame, asks a
+session for a frame when none is in flight and one is due: every 33 ms
+while the face keeps changing, backing off to 400 ms when a frame
+comes back with no damage. The frame's `damage` is what the compositor
+changed since the last; it is coalesced and written (`Gpu::write_region`,
+straight from the shared memory) into the face's *live layer*, a
+texture of the face's own, and the shader lays it over the scene with
+straight alpha (`mix(scene, live, live.a)`; group 2 is the array of
+live layers, a transparent 1×1 for a face without one). The scene
+under it is the raise-time capture, which keeps the wallpaper the
+live layer cannot have. A close asked on a live face composites the
+layer into the picture the effect plays on, and sets the layer aside
+till the effect is over. The limit is the scene's: the wallpaper under
+a window is nowhere to be captured from, so a window that moves or
+closes leaves what was under it at raise time showing until the cube
+lands. Brian, verbatim: "Is it possible to have the screen updating
+when dragging / cube / whatever?" — the daemon had been asking the
+same source for `everything` all along.
 
 1. **Every scene first.** The view by screencopy, then each other
    workspace of the focused monitor (`Compositor::workspace_ring`) by

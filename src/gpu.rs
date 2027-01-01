@@ -216,6 +216,9 @@ struct CubeAssets {
 /// it is drawn in.
 pub struct CubeDraw<'a> {
     pub faces: Vec<Option<&'a wgpu::Texture>>,
+    /// A face's live layer: its workspace's windows as they are now, on
+    /// a transparent ground (`live.rs`), laid over the face's scene.
+    pub live: Vec<Option<&'a wgpu::Texture>>,
     pub uniforms: Box<CubeUniforms>,
     pub band: Option<(u32, u32)>,
 }
@@ -365,6 +368,9 @@ pub struct Gpu {
     cube: Option<CubeAssets>,
     cube_buffer: Option<wgpu::Buffer>,
     blank: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// The same, transparent: what a face with no live layer is
+    /// composited with.
+    clear: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 struct ClothAssets {
@@ -681,6 +687,7 @@ pub unsafe fn create_gpu(
         cube: None,
         cube_buffer: None,
         blank: None,
+        clear: None,
     })
 }
 
@@ -814,9 +821,11 @@ impl Gpu {
             label: Some("hypreffectsd-cube-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
         });
+        // Group 2 is the live layers: the same shape of array as the
+        // faces, on the same layout.
         let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hypreffectsd-cube-pipeline-layout"),
-            bind_group_layouts: &[Some(&view_layout), Some(&faces_layout)],
+            bind_group_layouts: &[Some(&view_layout), Some(&faces_layout), Some(&faces_layout)],
             immediate_size: 0,
         });
         let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -891,6 +900,36 @@ impl Gpu {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.blank = Some((texture, view.clone()));
         view
+    }
+
+    /// A 1×1 texture with nothing in it, not even alpha.
+    fn clear_view(&mut self) -> wgpu::TextureView {
+        if let Some((_, view)) = &self.clear {
+            return view.clone();
+        }
+        let texture = self.upload_texture(1, 1, &[0, 0, 0, 0]);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.clear = Some((texture, view.clone()));
+        view
+    }
+
+    /// Write a region of a known-stride BGRA buffer into a texture —
+    /// a live face's damage, straight from the shared memory it was
+    /// captured into (`live.rs`). `region` is [x, y, w, h] buffer px;
+    /// `stride` is bytes a row of the buffer.
+    pub fn write_region(&mut self, texture: &wgpu::Texture, region: [u32; 4], stride: u32, bytes: &[u8]) {
+        let [x, y, width, height] = region;
+        let offset = (y as usize * stride as usize + x as usize * 4) as u64;
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
     }
 
     /// Build (once) the drag cloth's pipeline and buffers.
@@ -1960,6 +1999,7 @@ impl Gpu {
                     DrawOp::Cube(cube) => {
                         let CubeAssets { pipe, view, faces_layout } = self.cube_assets();
                         let blank = self.blank_view();
+                        let clear = self.clear_view();
                         let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
                             .map(|i| {
                                 cube.faces
@@ -1978,9 +2018,29 @@ impl Gpu {
                             }],
                         });
                         self.queue.write_buffer(&self.cube_uniforms(), 0, bytemuck::bytes_of(cube.uniforms.as_ref()));
+                        // The live layers, group 2: a face without one
+                        // composites with nothing.
+                        let live_views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
+                            .map(|i| {
+                                cube.live
+                                    .get(i)
+                                    .and_then(|t| *t)
+                                    .map_or_else(|| clear.clone(), |t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+                            })
+                            .collect();
+                        let live_refs: Vec<&wgpu::TextureView> = live_views.iter().collect();
+                        let live = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hypreffectsd-cube-live"),
+                            layout: &faces_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureViewArray(&live_refs),
+                            }],
+                        });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &view, &[]);
                         pass.set_bind_group(1, &faces, &[]);
+                        pass.set_bind_group(2, &live, &[]);
                         // The bars stay the compositor's own, live, underneath.
                         if let Some((y0, y1)) = cube.band {
                             pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));

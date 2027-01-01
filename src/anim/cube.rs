@@ -86,6 +86,9 @@ pub struct CubeParams {
     pub idle_s: u64,
     /// Two clicks closer together than this select the face in front.
     pub double_click_ms: u64,
+    /// While the cube is up, the faces on screen show their windows as
+    /// they are now (`live.rs`).
+    pub live: bool,
 }
 
 impl Default for CubeParams {
@@ -99,6 +102,7 @@ impl Default for CubeParams {
             hold_ms: 250,
             idle_s: 30,
             double_click_ms: 400,
+            live: true,
         }
     }
 }
@@ -110,7 +114,12 @@ pub struct Face {
     #[allow(dead_code)]
     pub id: i64,
     pub ws: String,
+    /// The face's scene as it was raised: its workspace, wallpaper and
+    /// all.
     pub texture: Option<wgpu::Texture>,
+    /// The face's live layer, while it has one (`live.rs`): the
+    /// workspace's windows as they are now, on a transparent ground.
+    pub live: Option<wgpu::Texture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -558,6 +567,16 @@ impl CubeCore {
         }
     }
 
+    /// Whether the shader shows this face: its normal, seen from the
+    /// camera, points at it by more than an edge-on face's rounding. A
+    /// face on screen is one to keep live.
+    pub fn facing(&self, face: usize) -> bool {
+        self.die
+            .faces
+            .get(face)
+            .is_some_and(|f| Quat::from_axis_angle([1.0, 0.0, 0.0], self.seat()).then(self.q).rotate(f.normal)[2] > 1e-3)
+    }
+
     /// The face under a point of the overlay, and where on it — `u`
     /// across the face's image, `v` down a full-output capture's rows
     /// (within the band). The inverse of the shader's view: a ray from
@@ -652,12 +671,14 @@ pub type SharedCube = Rc<RefCell<CubeCore>>;
 pub struct CubeAnim {
     pub core: SharedCube,
     textures: Vec<Option<wgpu::Texture>>,
+    live: Vec<Option<wgpu::Texture>>,
 }
 
 impl CubeAnim {
     pub fn new(core: SharedCube) -> Self {
         let textures = core.borrow().faces.iter().map(|f| f.texture.clone()).collect();
-        CubeAnim { core, textures }
+        let live = core.borrow().faces.iter().map(|f| f.live.clone()).collect();
+        CubeAnim { core, textures, live }
     }
 }
 
@@ -677,20 +698,28 @@ impl Animation for CubeAnim {
     }
 
     fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, _elapsed: Duration) -> bool {
-        let (uniforms, textures, band) = {
+        let (uniforms, textures, live, band) = {
             let mut core = self.core.borrow_mut();
             if !core.advance(Instant::now()) {
                 return false;
             }
-            (core.uniforms(), core.faces.iter().map(|f| f.texture.clone()).collect(), core.band)
+            (
+                core.uniforms(),
+                core.faces.iter().map(|f| f.texture.clone()).collect(),
+                core.faces.iter().map(|f| f.live.clone()).collect(),
+                core.band,
+            )
         };
-        // The shader's texture array is one texture a workspace, in
-        // ring order. The block is a few kilobytes — a die's worth of
-        // faces — and boxed, so the frame's list of ops stays small.
+        // The shader's texture arrays are one texture a workspace, in
+        // ring order: the scene, and the live layer over it. The block
+        // is a few kilobytes — a die's worth of faces — and boxed, so
+        // the frame's list of ops stays small.
         self.textures = textures;
+        self.live = live;
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Cube(CubeDraw {
             faces: self.textures.iter().map(|t| t.as_ref()).collect(),
+            live: self.live.iter().map(|t| t.as_ref()).collect(),
             uniforms: Box::new(uniforms),
             band,
         }));
@@ -703,7 +732,7 @@ mod tests {
     use super::*;
 
     fn faces(n: usize) -> Vec<Face> {
-        (1..=n as i64).map(|id| Face { id, ws: id.to_string(), texture: None }).collect()
+        (1..=n as i64).map(|id| Face { id, ws: id.to_string(), texture: None, live: None }).collect()
     }
 
     fn core(n: usize) -> CubeCore {
@@ -766,6 +795,25 @@ mod tests {
         let c = CubeCore::new(faces(5), 4, CubeParams::default(), 1.6, None, [1920, 1200], false, Instant::now());
         assert_eq!(c.front(), Some(4));
         assert_eq!(c.q, c.die.faces[4].rest);
+    }
+
+    #[test]
+    fn the_faces_on_screen_are_the_ones_that_face_the_camera() {
+        // Which faces to keep live (`live.rs`): at rest on a side, the
+        // front and — from the seat — the top; never the back or the
+        // bottom.
+        // (The box's side normals carry rounding in the third decimal
+        // of the seventh: an edge-on face reads a hair positive unless
+        // "facing" asks for more than that.)
+        let c = up(6);
+        let seen: Vec<bool> = (0..6).map(|k| c.facing(k)).collect();
+        assert_eq!(seen, [true, false, false, false, true, false], "the front and the top, from the seat");
+        assert!(!c.facing(6), "no such face is on screen");
+        // Turned over the top, the top is front and the front's face
+        // still shows; the back does not.
+        let mut c = up(6);
+        c.q = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.0).then(c.die.faces[0].rest);
+        assert!(c.facing(4) && c.facing(0) && !c.facing(2));
     }
 
     #[test]
