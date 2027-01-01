@@ -44,7 +44,13 @@ layout(binding = 8) uniform sampler destinationWall_sampler;
 "#;
 
 /// The vertex stage, after `rotation.vert`: the full-screen triangle
-/// with `hypr_uv`, and the two angles the fragment stage inverts.
+/// with `hypr_uv`, and the two angles the fragment stage inverts —
+/// with one turn. GL's clip space (wgpu's too) is y-up: hyprimate's
+/// `p * 2.0 - 1.0` puts `hypr_uv.y = 0` at the bottom of its FBO, and
+/// Hyprland's blit turns the picture over on the way to the screen.
+/// This daemon draws straight to the swapchain from y-down capture
+/// textures, so the turn is done here: the top-left-origin picture the
+/// geometry describes (a prism whose axis is below the screen), upright.
 /// `{block}` is the uniform block's instance name in the emitted WGSL.
 const VERTEX: &str = r#"
 struct VsOut {
@@ -64,7 +70,8 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     let source_angle = -sign_direction * step * hx_a.w;
     let destination_angle = sign_direction * step * (1.0 - hx_a.w);
     var o: VsOut;
-    o.pos = vec4<f32>(p[i] * 2.0 - 1.0, 0.0, 1.0);
+    let ndc = vec2<f32>(p[i].x * 2.0 - 1.0, 1.0 - p[i].y * 2.0);
+    o.pos = vec4<f32>(ndc, 0.0, 1.0);
     o.hypr_uv = p[i];
     o.rotation_source_cos_sin = vec2<f32>(cos(source_angle), sin(source_angle));
     o.rotation_destination_cos_sin = vec2<f32>(cos(destination_angle), sin(destination_angle));
@@ -88,17 +95,21 @@ pub fn build(out_dir: &Path) {
         assert!(b > a, "rotation.frag: {start} after {end}");
         s.replace_range(a..b, "");
     };
-    // `coverage_at` … `scene_coverage` … `still_scene` end just before `vec3 scene_rgb`.
+    // The live-layer composition: `coverage_at` … `scene_coverage` …
+    // `still_scene` end just before `vec3 scene_rgb`, `compose_still`
+    // just before `vec3 content_rgb`. It reads three layer captures a
+    // side (`sourceBottom`, `sourceWindows`, the shell) that a client
+    // outside the compositor cannot take. Where a background layer
+    // covers the screen — Omarchy's owed draws the wallpaper there —
+    // coverage is 1 everywhere and `still_scene` is the scene itself,
+    // so the walls keep hyprimate's other branch. The gap's
+    // `still_gap()`, the outgoing background standing still, reads the
+    // wall alone and stays.
     cut(&mut body, "float coverage_at(", "vec3 scene_rgb(");
-    // `still_wall` … `still_gap` … `compose_still` end just before `vec3 content_rgb`.
-    cut(&mut body, "vec3 still_wall(", "vec3 content_rgb(");
-    // The style-3 branches go with them.
+    cut(&mut body, "vec4 compose_still(", "vec3 content_rgb(");
     let style3_a = "        if (gap_fill_style == 3) {\n            color = compose_still(local, p, use_b);\n        } else {\n            color = vec4(content_rgb(local, use_b), 1.0);\n        }\n";
     assert!(body.contains(style3_a), "rotation.frag: the style-3 branch in the walls moved");
     body = body.replacen(style3_a, "        color = vec4(content_rgb(local, use_b), 1.0);\n", 1);
-    let style3_b = "    if (gap_fill_style == 3) {\n        color = still_gap();\n        return;\n    }\n";
-    assert!(body.contains(style3_b), "rotation.frag: the style-3 gap branch moved");
-    body = body.replacen(style3_b, "", 1);
 
     // The inputs: the varyings (given locations) and the uniforms (the block above).
     for (old, new) in [
@@ -141,6 +152,13 @@ pub fn build(out_dir: &Path) {
         ("    return textureLod(image, uv(local), 0.0).rgb;", "    return textureLod(sampler2D(image, image_sampler), uv(local), 0.0).rgb;"),
         ("    if (use_b) return scene_rgb(destinationImage, local);", "    if (use_b) return scene_rgb(destinationImage, destinationImage_sampler, local);"),
         ("    return scene_rgb(sourceImage, local);", "    return scene_rgb(sourceImage, sourceImage_sampler, local);"),
+        // `still_wall` comes after `scene_rgb` and repeats its line.
+        ("vec3 still_wall(sampler2D image, vec2 p) {", "vec3 still_wall(texture2D image, sampler image_sampler, vec2 p) {"),
+        ("    return textureLod(image, uv(p), 0.0).rgb;", "    return textureLod(sampler2D(image, image_sampler), uv(p), 0.0).rgb;"),
+        (
+            "vec4 still_gap() {\n    return vec4(still_wall(sourceWall, hypr_uv * hypr_target_size), 1.0);",
+            "vec4 still_gap() {\n    return vec4(still_wall(sourceWall, sourceWall_sampler, hypr_uv * hypr_target_size), 1.0);",
+        ),
         ("        color = vec4(mix(wall(sourceWall, expanded_a, gap_fill_blur * fade_a).rgb,", "        color = vec4(mix(wall(sourceWall, sourceWall_sampler, expanded_a, gap_fill_blur * fade_a).rgb,"),
         ("                         wall(destinationWall, expanded_b, gap_fill_blur * fade_b).rgb, mix_amount), 1.0);", "                         wall(destinationWall, destinationWall_sampler, expanded_b, gap_fill_blur * fade_b).rgb, mix_amount), 1.0);"),
     ] {

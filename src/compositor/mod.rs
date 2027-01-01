@@ -128,6 +128,11 @@ pub trait Compositor {
     /// Where the pointer is, in the compositor's global logical
     /// coordinates, if it will say.
     fn pointer(&self) -> Option<[f32; 2]>;
+    /// The colour the compositor paints under everything — before any
+    /// wallpaper or layer: what a workspace rotation shows where no
+    /// wall covers, and the wall itself where nothing else is known.
+    /// RGBA 0..1; `None` when it will not say.
+    fn background_color(&self) -> Option<[f32; 4]>;
 
     // -- actions ----------------------------------------------------------
     fn close_window(&self, address: &str) -> Result<(), String>;

@@ -76,6 +76,8 @@ pub struct Config {
     pub cloth: ClothParams,
     /// The smoke's material, at hyprimate's defaults.
     pub smoke: SmokeParamsConfig,
+    /// The workspace rotation's gap, at hyprimate's defaults.
+    pub rotation: RotationParams,
     /// A workspace switch (routed: the keybinds call `hypreffectsd
     /// workspace …`). Empty = slide.
     pub workspace: ActionList,
@@ -117,6 +119,56 @@ impl Default for SmokeParamsConfig {
             density: 1.0,
             variation: 0.5,
         }
+    }
+}
+
+/// What fills the gap between the rotation's walls (hyprimate:
+/// `gap_fill_style`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapFill {
+    /// The outgoing side's background stands still; a different
+    /// incoming one rotates in with its windows.
+    Still,
+    /// The incoming background stretches across.
+    Morph,
+    /// Blurred, enlarged copies of both backgrounds, blended.
+    Wallpaper,
+    /// A flat colour.
+    Background,
+}
+
+impl GapFill {
+    /// The shader's `gap_fill_style`.
+    pub fn style(self) -> i32 {
+        match self {
+            GapFill::Morph => 0,
+            GapFill::Background => 1,
+            GapFill::Wallpaper => 2,
+            GapFill::Still => 3,
+        }
+    }
+}
+
+/// hyprimate's rotation parameters, at its defaults and the look Brian
+/// ran (`gap_fill_style = "still"`, `keep_overlays_static = true`: the
+/// bars stay put, which the daemon does by leaving their band to the
+/// real bars).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RotationParams {
+    pub gap_fill: GapFill,
+    /// The gap's colour for `background`, 0..1 (hyprimate:
+    /// `gap_fill_color`, opaque).
+    pub gap_color: [f64; 3],
+    /// The blur for `wallpaper`, in buffer pixels (hyprimate:
+    /// `gap_fill_blur`, at most 64).
+    pub blur: f64,
+}
+
+impl Default for RotationParams {
+    fn default() -> Self {
+        RotationParams { gap_fill: GapFill::Still, gap_color: [0.0; 3], blur: 0.0 }
     }
 }
 

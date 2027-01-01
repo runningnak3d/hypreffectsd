@@ -278,7 +278,20 @@ capture up as a sheet (frame 0 is the screen, exactly), switches
 came — toward a higher workspace number the old view exits left, as a
 compositor's own slide goes — or **smoke**, the old view dissolving.
 The new workspace is live underneath from the first frame, so there
-is nothing to capture on the far side and no flash to hide. A switch
+is nothing to capture on the far side and no flash to hide.
+
+**rotation** is hyprimate's own (`resources/hyprimate/rotation.frag`,
+compiled at build time like everything else): the old view swings out
+as the new swings in, both walls of one prism whose axis is two
+screens below it. The gap between the walls is the compositor's own
+background, standing still (`still`, hyprimate's default and the
+setting Brian ran); the bars stay put, as its `keep_overlays_static`
+did. It needs the destination's pixels *before* the switch, and gets them
+from Hyprland's workspace capture source (`ext-image-copy-capture`:
+a workspace's own scene, on screen or not, without the overlay in it)
+— a second capture, ~20 ms. When the destination has no scene to
+capture yet (a workspace that does not exist until the switch, or
+"former"), the switch slides instead. A switch
 the numbers do not explain (a former workspace) fades, unless the
 chain can read the direction from where the switch landed. A switch
 asked for while one is young (the scroll wheel) switches without a
@@ -292,8 +305,21 @@ hyprimate's own workspace rotation is turned off in `looknfeel.lua`
 
 ```toml
 [workspace]
-effects = ["slide"]   # or "smoke", or both with pick = "random"
+effects = ["rotation", "slide"]   # or "smoke"; pick = "random" to mix
+
+[rotation]                        # hyprimate's gap_fill_style and friends
+gap_fill = "still"                # or "morph", "wallpaper", "background"
+gap_color = [0.0, 0.0, 0.0]       # for "background"
+blur = 0.0                        # for "wallpaper", in pixels
 ```
+
+On an Omarchy desktop the wallpaper is `owed`'s, a background layer;
+where such a layer covers the screen the rotation's walls are the
+whole scene, which is what hyprimate's `still` composes there too
+(its live-layer branch reduces to the scene). Where a compositor's
+own wallpaper would stand still under rotating windows in hyprimate,
+it rotates with them here — that branch needs layer captures a client
+outside the compositor cannot take.
 
 ## Smoke: hyprimate's, as a close
 

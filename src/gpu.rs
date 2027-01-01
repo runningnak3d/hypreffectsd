@@ -115,6 +115,31 @@ pub enum DrawOp<'a> {
         uniforms: Box<SmokeUniforms>,
         frame: SmokeOp,
     },
+    /// hyprimate's rotation: the old view (source) out, the new
+    /// (destination) in, over `wall` — the compositor's own background.
+    /// `band` is the strip between the bars, in buffer px from the top
+    /// (`y0..y1`); outside it the real bars show through.
+    Rotation {
+        source: &'a wgpu::Texture,
+        destination: &'a wgpu::Texture,
+        wall: &'a wgpu::Texture,
+        uniforms: RotationUniforms,
+        band: Option<(u32, u32)>,
+    },
+}
+
+/// hyprimate's workspace rotation: the old view swings out as the new
+/// swings in, both as walls of one prism (see `build/rotation.rs`).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct RotationUniforms {
+    /// The screen (buffer px), the direction (+1/−1), the progress 0..1.
+    pub hx_a: [f32; 4],
+    /// The gap's style (0: the views' edges bridge it; 1: a colour),
+    /// its blur, whether both sides share a wallpaper, spare.
+    pub hx_b: [f32; 4],
+    /// The gap's colour.
+    pub hx_c: [f32; 4],
 }
 
 /// The smoke solver's uniform block: the model's twenty-two vec4s
@@ -255,6 +280,8 @@ pub struct Gpu {
     cloth: Option<ClothAssets>,
     /// The smoke solver's textures and pipelines, at one grid size.
     smoke: Option<smoke::Sim>,
+    /// The rotation's pipeline and layout, built on first use.
+    rotation: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
 }
 
 struct ClothAssets {
@@ -549,10 +576,94 @@ pub unsafe fn create_gpu(
         effect_images: std::collections::HashMap::new(),
         cloth: None,
         smoke: None,
+        rotation: None,
     })
 }
 
 impl Gpu {
+    /// Build (once) the rotation's pipeline and its layout (the host's
+    /// block at 0, four textures, four samplers — see `build/rotation.rs`).
+    fn rotation_assets(&mut self) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        if let Some((pipe, layout)) = &self.rotation {
+            return (pipe.clone(), layout.clone());
+        }
+        let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hypreffectsd-rotation-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(48),
+                    },
+                    count: None,
+                },
+                texture(1),
+                texture(2),
+                texture(3),
+                texture(4),
+                sampler(5),
+                sampler(6),
+                sampler(7),
+                sampler(8),
+            ],
+        });
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hypreffectsd-rotation-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/rotation.wgsl")).into()),
+        });
+        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hypreffectsd-rotation-pipeline-layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hypreffectsd-rotation-pipe"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.rotation = Some((pipe.clone(), layout.clone()));
+        (pipe, layout)
+    }
+
     /// Build (once) the drag cloth's pipeline and buffers.
     fn cloth_assets(&mut self) -> &ClothAssets {
         if self.cloth.is_none() {
@@ -1336,7 +1447,12 @@ impl Gpu {
             .iter()
             .find_map(|op| match op {
                 DrawOp::Clear(c) => Some(premultiply(*c)),
-                DrawOp::Texture { .. } | DrawOp::Tornado { .. } | DrawOp::Effect { .. } | DrawOp::Cloth { .. } | DrawOp::Smoke { .. } => None,
+                DrawOp::Texture { .. }
+                | DrawOp::Tornado { .. }
+                | DrawOp::Effect { .. }
+                | DrawOp::Cloth { .. }
+                | DrawOp::Smoke { .. }
+                | DrawOp::Rotation { .. } => None,
             })            .map(|c| wgpu::Color {
                 r: c[0] as f64,
                 g: c[1] as f64,
@@ -1487,6 +1603,47 @@ impl Gpu {
                         pass.set_vertex_buffer(0, vertex.slice(..));
                         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..(indices.len() as u32), 0, 0..1);
+                        slot += 1;
+                    }
+                    DrawOp::Rotation { source, destination, wall, uniforms, band } => {
+                        let (pipe, layout) = self.rotation_assets();
+                        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+                        let (source_view, destination_view, wall_view) = (view(source), view(destination), view(wall));
+                        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hypreffectsd-rotation-bind"),
+                            layout: &layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &self.uniforms,
+                                        offset: 0,
+                                        size: wgpu::BufferSize::new(48),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&source_view) },
+                                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&destination_view) },
+                                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&wall_view) },
+                                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&wall_view) },
+                                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                            ],
+                        });
+                        self.queue
+                            .write_buffer(&self.uniforms, (slot * UNIFORM_SLOT) as u64, bytemuck::bytes_of(uniforms));
+                        pass.set_pipeline(&pipe);
+                        pass.set_bind_group(0, &bind_group, &[(slot * UNIFORM_SLOT) as u32]);
+                        // hyprimate's `keep_overlays_static`: the bars
+                        // are the compositor's own, live, underneath.
+                        if let Some((y0, y1)) = *band {
+                            pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));
+                        }
+                        pass.draw(0..3, 0..1);
+                        if band.is_some() {
+                            pass.set_scissor_rect(0, 0, self.width, self.height);
+                        }
                         slot += 1;
                     }
                     DrawOp::Smoke { .. } => {
@@ -1771,6 +1928,12 @@ impl Gpu {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(texture);
         Ok(())
+    }
+
+    /// A 1×1 texture of one colour (BGRA): a background with nothing
+    /// in it.
+    pub fn solid_texture(&mut self, bgra: [u8; 4]) -> wgpu::Texture {
+        self.upload_texture(1, 1, &bgra)
     }
 
     /// Upload tightly-packed BGRA8 `pixels` (w*h*4) as a sampled texture.

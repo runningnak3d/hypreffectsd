@@ -11,6 +11,8 @@
 //! underneath from the first frame.
 
 use std::sync::atomic::{AtomicI32, Ordering};
+
+use super::RotationInputs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,10 +20,68 @@ use super::Animation;
 use crate::gpu::DrawOp;
 
 /// Every workspace effect, by the name the config and the socket use.
-pub const WORKSPACE_EFFECTS: &[&str] = &["slide", "smoke"];
+pub const WORKSPACE_EFFECTS: &[&str] = &["slide", "smoke", "rotation"];
 
 /// The slide's default length.
 pub const DEFAULT_SLIDE_MS: u64 = 350;
+/// hyprimate's rotation length (the setting Brian had for it).
+pub const DEFAULT_ROTATION_MS: u64 = 600;
+
+/// hyprimate's rotation: the old view swings out as the new swings in,
+/// both walls of one prism whose axis is two screens below it
+/// (`resources/hyprimate/rotation.frag`). Needs the destination's
+/// pixels before the switch — a workspace capture.
+pub struct RotationAnim {
+    source: wgpu::Texture,
+    destination: wgpu::Texture,
+    /// The compositor's own background: the wall behind both views.
+    wall: wgpu::Texture,
+    params: crate::config::RotationParams,
+    dir: Arc<AtomicI32>,
+    /// Buffer px: width, height.
+    size: [f32; 2],
+    duration: Duration,
+    /// The strip between the bars, buffer px from the top (`y0..y1`).
+    band: Option<(u32, u32)>,
+}
+
+impl RotationAnim {
+    pub fn new(inputs: RotationInputs, source: wgpu::Texture, size: [f32; 2], dir: Arc<AtomicI32>, duration: Duration) -> Self {
+        let RotationInputs { destination, wall, params, band } = inputs;
+        RotationAnim { source, destination, wall, params, dir, size, duration, band }
+    }
+}
+
+impl Animation for RotationAnim {
+    fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    fn animated(&self) -> bool {
+        true
+    }
+
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, elapsed: Duration) -> bool {
+        let p = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
+        ops.push(DrawOp::Clear([0.0; 4]));
+        let [r, g, b] = self.params.gap_color;
+        ops.push(DrawOp::Rotation {
+            source: &self.source,
+            destination: &self.destination,
+            wall: &self.wall,
+            uniforms: crate::gpu::RotationUniforms {
+                hx_a: [self.size[0], self.size[1], self.dir.load(Ordering::Relaxed) as f32, p],
+                // The gap's style and blur; `hypr_workspace_same_wallpaper`
+                // is read by the live-layer composition alone, which is
+                // not compiled in.
+                hx_b: [self.params.gap_fill.style() as f32, self.params.blur as f32, 1.0, 0.0],
+                hx_c: [r as f32, g as f32, b as f32, 1.0],
+            },
+            band: self.band,
+        });
+        p < 1.0
+    }
+}
 
 /// The old view leaving the screen.
 pub struct SlideAnim {

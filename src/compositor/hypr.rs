@@ -137,6 +137,16 @@ impl Compositor for Hyprland {
         Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
     }
 
+    /// `misc:background_color`: Hyprland's parser builds its colour
+    /// ints as `0xFF000000 | r << 16 | g << 8 | b`.
+    fn background_color(&self) -> Option<[f32; 4]> {
+        let out = hyprctl(&["getoption", "misc:background_color"]).ok()?;
+        let line = out.split(|b| *b == b'\n').find(|l| l.starts_with(b"int: "))?;
+        let v = std::str::from_utf8(line).ok()?["int: ".len()..].trim().parse::<u32>().ok()?;
+        let channel = |shift: u32| ((v >> shift) & 0xff) as f32 / 255.0;
+        Some([channel(16), channel(8), channel(0), channel(24)])
+    }
+
     fn close_window(&self, address: &str) -> Result<(), String> {
         close_window(address)
     }

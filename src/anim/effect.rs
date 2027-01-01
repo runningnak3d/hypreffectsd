@@ -299,6 +299,9 @@ pub fn default_duration_ms(name: &str) -> Option<u64> {
     if name == "slide" {
         return Some(workspace::DEFAULT_SLIDE_MS);
     }
+    if name == "rotation" {
+        return Some(workspace::DEFAULT_ROTATION_MS);
+    }
     if name == "smoke" {
         return Some(smoke::DEFAULT_CLOSE_MS);
     }

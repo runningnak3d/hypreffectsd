@@ -436,8 +436,10 @@ enum AfterCapture {
     Stash { address: String, workspace: String, duration: Duration },
     /// The drag cloth takes the window's place (see `begin_drag`).
     Drag { address: String, rect: Rect },
-    /// The old view leaves the screen (see `begin_workspace`).
-    Workspace { target: String, from: String },
+    /// The old view leaves the screen (see `begin_workspace`). With
+    /// `source`, this capture is the destination's scene for an effect
+    /// that needs it, and `source` is the old view's texture.
+    Workspace { target: String, from: String, effect: String, source: Option<u64> },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
     /// A morph action: hide the windows, let the compositor move them,
@@ -468,6 +470,8 @@ pub(crate) struct OverlayState {
     /// a workspace's own scene, whatever is on screen.
     ws_source_manager: Option<HyprlandWorkspaceImageCaptureSourceManagerV1>,
     copy_capture_manager: Option<ExtImageCopyCaptureManagerV1>,
+    /// Kept alive: the handles are the list.
+    #[allow(dead_code)]
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
     /// Every workspace the compositor told us of, by display name.
     ext_workspaces: Vec<(ExtWorkspaceHandleV1, Option<String>)>,
@@ -1671,8 +1675,8 @@ impl OverlayState {
                     self.drag = Drag::Watch(None);
                 }
             }
-            Some(AfterCapture::Workspace { target, from }) => {
-                if let Err(e) = self.begin_workspace(&pending, &target, &from) {
+            Some(AfterCapture::Workspace { target, from, effect, source }) => {
+                if let Err(e) = self.begin_workspace(&pending, &target, &from, &effect, source) {
                     log::warn!("workspace: {e}");
                     self.textures.remove(&pending.tex_id);
                     // A routed switch switches, whatever became of its
@@ -2474,7 +2478,14 @@ impl OverlayState {
 
     /// The capture of the view has landed: it goes up as a sheet, the
     /// switch happens under it, and the sheet leaves the screen.
-    fn begin_workspace(&mut self, pending: &PendingCapture, target: &str, from: &str) -> Result<(), String> {
+    fn begin_workspace(
+        &mut self,
+        pending: &PendingCapture,
+        target: &str,
+        from: &str,
+        effect: &str,
+        source: Option<u64>,
+    ) -> Result<(), String> {
         let texture = self
             .textures
             .get(&pending.tex_id)
@@ -2482,23 +2493,6 @@ impl OverlayState {
             .ok_or("capture tex missing")?;
         let (bw, bh) = self.buffer_size();
         let rect = [0.0, 0.0, bw as f32, bh as f32];
-        let cfg = crate::config::Config::load().unwrap_or_else(|e| {
-            log::warn!("config: {e}; using the defaults");
-            crate::config::Config::default()
-        });
-        let (name, list_ms) = match cfg.choose(&cfg.workspace, &crate::anim::workspace_effects(), self.workspace_last) {
-            Ok(ch) => {
-                self.workspace_last = Some(ch.index);
-                (ch.effect, ch.duration_ms)
-            }
-            Err(e) => {
-                log::warn!("workspace: {e}; slide");
-                ("slide".to_string(), None)
-            }
-        };
-        let default_ms = crate::anim::effect::default_duration_ms(&name)
-            .unwrap_or(crate::anim::workspace::DEFAULT_SLIDE_MS);
-        let duration = Duration::from_millis(list_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
         // The direction, where the target says it; else learned after
         // the switch.
         let dir = Arc::new(AtomicI32::new(workspace_direction(target, from, None)));
@@ -2506,10 +2500,56 @@ impl OverlayState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.subsec_nanos() as u64) ^ d.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .unwrap_or(1);
-        let anim = crate::anim::workspace_effect(&name, texture, rect, self.scale as f32, dir.clone(), duration, seed)
+
+        // A rotation needs the destination before the switch: a second
+        // capture, of that workspace's own scene. The first capture (the
+        // old view) waits in `source`.
+        if effect == "rotation" && source.is_none() {
+            let destination = workspace_target_name(target, from);
+            let capturable = destination.as_deref().is_some_and(|name| {
+                self.ext_workspaces.iter().any(|(_, n)| n.as_deref() == Some(name)) && self.ws_source_manager.is_some()
+            });
+            if let (Some(name), true) = (destination, capturable) {
+                let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+                let plan = AfterCapture::Workspace {
+                    target: target.to_string(),
+                    from: from.to_string(),
+                    effect: effect.to_string(),
+                    source: Some(pending.tex_id),
+                };
+                if self.begin_workspace_capture(&name, notify).is_ok() && self.pending.is_some() {
+                    self.after_capture = Some(plan);
+                    return Ok(());
+                }
+                log::info!("workspace: the destination's scene did not capture; sliding instead");
+            } else {
+                log::info!("workspace: {target} has no scene to capture yet; sliding instead");
+            }
+        }
+
+        let default_ms = crate::anim::effect::default_duration_ms(effect)
+            .unwrap_or(crate::anim::workspace::DEFAULT_SLIDE_MS);
+        let duration = Duration::from_millis(default_ms.min(api::MAX_DURATION_MS));
+        // The old view is the first capture; a rotation's second capture
+        // (this one) is the destination's scene.
+        let (old_view, rotation) = match source {
+            Some(old_id) => (
+                self.textures.get(&old_id).map(|e| e.tex.texture.clone()).ok_or("the old view's texture is gone")?,
+                Some(self.rotation_inputs(texture)?),
+            ),
+            None => (texture, None),
+        };
+        let name = if rotation.is_some() { effect } else { "slide" };
+        let anim = crate::anim::workspace_effect(name, old_view, rotation, rect, self.scale as f32, dir.clone(), duration, seed)
             .ok_or_else(|| format!("no workspace effect {name:?}"))?;
         let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
         self.begin_anim(anim, notify)?;
+        // The old view's texture lives in the animation now; this
+        // capture's (the destination's) goes when the animation ends.
+        if let Some(id) = source {
+            self.textures.remove(&id);
+        }
+        self.after_anim = Some(AnimAfter::Drop { address: String::new(), tex_id: pending.tex_id });
         // Not scoped to a workspace: the point is that the view leaves it.
         self.storm_ws = None;
         // The switch, under the sheet.
@@ -2528,6 +2568,45 @@ impl OverlayState {
             dir.load(Ordering::Relaxed)
         );
         Ok(())
+    }
+
+    /// What the rotation needs besides the old view: the destination's
+    /// scene, the compositor's own background as the wall behind both,
+    /// the configured gap, and the strip between the bars (hyprimate's
+    /// `keep_overlays_static`: the real bars show through it).
+    fn rotation_inputs(&mut self, destination: wgpu::Texture) -> Result<crate::anim::RotationInputs, String> {
+        let params = crate::config::Config::load().map(|c| c.rotation).unwrap_or_default();
+        let [r, g, b, a] = self.compositor.background_color().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let wall = self
+            .gpu
+            .as_mut()
+            .ok_or("overlay GPU not ready")?
+            // The textures are BGRA.
+            .solid_texture([to_u8(b), to_u8(g), to_u8(r), to_u8(a)]);
+        Ok(crate::anim::RotationInputs { destination, wall, params, band: self.band_between_bars() })
+    }
+
+    /// The strip between the bars, in buffer px from the top (`y0..y1`):
+    /// a bar on the top edge is where it starts, one on the bottom edge
+    /// where it ends.
+    fn band_between_bars(&self) -> Option<(u32, u32)> {
+        let output = self.output_rect?;
+        let bars = self.compositor.bars(&output).ok()?;
+        let (_, bh) = self.buffer_size();
+        let s = self.scale as f32;
+        let top = bars
+            .iter()
+            .filter(|bar| bar.y <= 0)
+            .map(|bar| (bar.y + bar.h as i32).max(0) as f32 * s)
+            .fold(0.0f32, f32::max);
+        let bottom = bars
+            .iter()
+            .filter(|bar| bar.y + bar.h as i32 >= output.h as i32)
+            .map(|bar| bar.y.max(0) as f32 * s)
+            .fold(bh as f32, f32::min);
+        let (y0, y1) = (top.round().clamp(0.0, bh as f32) as u32, bottom.round().clamp(0.0, bh as f32) as u32);
+        (y1 > y0).then_some((y0, y1))
     }
 
     /// Preview: a close effect over the window, nothing closed. The
@@ -3252,6 +3331,20 @@ fn smear_bars(pixels: &mut [u8], width: u32, height: u32, rect: Rect, scale: i32
     }
 }
 
+/// The workspace a target names, where it names one: `m+1`/`m-1` from
+/// the current number, a number or a name as itself. `None` when it
+/// cannot be known before the switch (`previous_per_monitor`, or a
+/// current workspace that is not a number).
+fn workspace_target_name(target: &str, from: &str) -> Option<String> {
+    let from_n = from.parse::<i64>().ok();
+    match target {
+        "m+1" => from_n.map(|n| (n + 1).to_string()),
+        "m-1" => from_n.map(|n| (n - 1).to_string()),
+        other if !other.contains(['+', '-']) && !other.is_empty() => Some(other.to_string()),
+        _ => None,
+    }
+}
+
 /// Which way the old view leaves: +1 toward a higher workspace number
 /// (it exits left, as a compositor's own slide goes), −1 toward a
 /// lower one, 0 when the numbers do not say (then the chain learns it
@@ -3305,7 +3398,20 @@ fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String)
     };
     let started = state.begin_capture(Some(rect), stream).is_ok() && state.pending.is_some();
     if started {
-        state.after_capture = Some(AfterCapture::Workspace { target, from });
+        // Which effect, picked now: a rotation asks for a second capture
+        // before the first one's texture is touched.
+        let cfg = crate::config::Config::load().unwrap_or_default();
+        let effect = match cfg.choose(&cfg.workspace, &crate::anim::workspace_effects(), state.workspace_last) {
+            Ok(ch) => {
+                state.workspace_last = Some(ch.index);
+                ch.effect
+            }
+            Err(e) => {
+                log::warn!("workspace: {e}; slide");
+                "slide".to_string()
+            }
+        };
+        state.after_capture = Some(AfterCapture::Workspace { target, from, effect, source: None });
     } else {
         // The client was answered; the switch still happens.
         let _ = state.compositor.focus_workspace(&target);

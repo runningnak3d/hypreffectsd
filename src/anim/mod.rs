@@ -51,10 +51,25 @@ pub fn workspace_effects() -> Vec<&'static str> {
 
 /// Build a workspace transition by name over the view at `rect` (buffer
 /// pixels): the old view leaves the screen. `dir` is shared so the
-/// chain can tell the slide which way the switch went once it knows.
+/// chain can tell the slide which way the switch went once it knows;
+/// `rotation` is what a rotation needs beyond the old view, when the
+/// chain could capture the destination (it falls back to the slide
+/// otherwise).
+/// What a rotation needs beyond the old view: the destination's scene,
+/// the compositor's own background as the wall behind both, the gap's
+/// settings, and the strip between the bars.
+pub struct RotationInputs {
+    pub destination: wgpu::Texture,
+    pub wall: wgpu::Texture,
+    pub params: crate::config::RotationParams,
+    pub band: Option<(u32, u32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn workspace_effect(
     name: &str,
     texture: wgpu::Texture,
+    rotation: Option<RotationInputs>,
     rect: [f32; 4],
     scale: f32,
     dir: Arc<AtomicI32>,
@@ -67,6 +82,13 @@ pub fn workspace_effect(
             let cfg = crate::config::Config::load().map(|c| c.smoke).unwrap_or_default();
             Some(Box::new(smoke::SmokeAnim::close(texture, rect, scale, duration, seed, &cfg)))
         }
+        "rotation" => Some(Box::new(workspace::RotationAnim::new(
+            rotation?,
+            texture,
+            [rect[2], rect[3]],
+            dir,
+            duration,
+        ))),
         _ => None,
     }
 }
