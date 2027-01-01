@@ -162,6 +162,10 @@ impl Compositor for Hyprland {
         move_window(address, workspace)
     }
 
+    fn move_window_silent(&self, address: &str, workspace: &str) -> Result<(), String> {
+        move_window_silent(address, workspace)
+    }
+
     fn register_runtime_rules(&self) -> Result<(), String> {
         set_ghost_chrome_rule()?;
         set_sheet_rule()?;
@@ -457,6 +461,24 @@ fn move_window(address: &str, workspace: &str) -> Result<(), String> {
     // reads as "the window went fullscreen").
     eval(&format!(
         "hl.dispatch(hl.dsp.window.move({{ address = '{}', workspace = '{}', silent = true }}))",
+        address, workspace
+    ))
+}
+
+/// What `hl.dsp.window.move` above really does in Hyprland 0.57 — found
+/// 2027-01-01, when a holding sheet took focus first and the "move"
+/// took the sheet instead: the table's keys are `window` (a selector,
+/// `address:0x…`), `workspace`, and `follow`; there is no `address`
+/// key and no `silent` key (`LuaBindingsDispatchers.cpp`: `bool silent
+/// = follow.has_value() && !*follow`; a missing `window` is the active
+/// window). So it moves the ACTIVE window and the view follows. The
+/// silo teleport and the unhide were verified on that behavior — the
+/// target is active when they run, and retries and a refocus hide the
+/// rest — so it stays as it is until those flows are walked through
+/// with the real keys. This is the real thing.
+fn move_window_silent(address: &str, workspace: &str) -> Result<(), String> {
+    eval_checked(&format!(
+        "hl.dispatch(hl.dsp.window.move({{ window = 'address:{}', workspace = '{}', follow = false }}))",
         address, workspace
     ))
 }

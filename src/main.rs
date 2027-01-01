@@ -276,7 +276,7 @@ fn main() -> ExitCode {
             if follow {
                 // The window goes first, as the bind means it to.
                 if let Ok(w) = adapter().focused_window() {
-                    let _ = adapter().move_window(&w.address, target);
+                    let _ = adapter().move_window_silent(&w.address, target);
                 }
             }
             let ok = adapter().focus_workspace(target).is_ok();

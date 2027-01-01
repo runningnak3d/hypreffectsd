@@ -2588,6 +2588,7 @@ impl OverlayState {
                 notify,
                 deadline: Instant::now() + HOLD_TIMEOUT,
             });
+            log::info!("workspace: {from} → {target} with a window: sheet going up over tex#{}", pending.tex_id);
             self.map_sheet(&title)?;
             return Ok(());
         }
@@ -2743,6 +2744,7 @@ impl OverlayState {
     /// here on, so the window can leave.
     pub(crate) fn sheet_presented(&mut self) {
         if self.move_hold.as_ref().is_some_and(|h| !h.covering) {
+            log::info!("workspace: sheet presented — the window leaves under it");
             self.move_hold.as_mut().expect("just checked").covering = true;
             self.continue_move_hold();
         }
@@ -2757,8 +2759,9 @@ impl OverlayState {
         let dest = workspace_target_name(&hold.target, &hold.from);
         match &dest {
             Some(dest) => {
-                if let Err(e) = self.compositor.move_window(&hold.address, dest) {
-                    log::warn!("workspace: the window did not move ({e}); switching anyway");
+                match self.compositor.move_window_silent(&hold.address, dest) {
+                    Ok(()) => log::info!("workspace: the window went to {dest} under the sheet"),
+                    Err(e) => log::warn!("workspace: the window did not move ({e}); switching anyway"),
                 }
             }
             None => log::info!("workspace: {} names no workspace to move the window to; switching alone", hold.target),
@@ -2891,7 +2894,7 @@ impl OverlayState {
     fn switch_plain(&mut self, target: &str, moving: Option<&(String, String)>) -> Result<(), String> {
         let from = self.compositor.view_workspace().unwrap_or_default();
         if let (Some((address, _)), Some(dest)) = (moving, workspace_target_name(target, &from))
-            && let Err(e) = self.compositor.move_window(address, &dest)
+            && let Err(e) = self.compositor.move_window_silent(address, &dest)
         {
             log::warn!("workspace: the window did not move ({e}); switching anyway");
         }

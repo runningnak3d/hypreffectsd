@@ -140,7 +140,15 @@ pub trait Compositor {
     fn focus_workspace(&self, ws: &str) -> Result<(), String>;
     /// `up` / `down` / `left` / `right`.
     fn focus_direction(&self, dir: &str) -> Result<(), String>;
+    /// Move a window to `workspace`. The close chain's silo teleport
+    /// and the unhide were built and verified on what the Hyprland
+    /// adapter does here — see its note — and depend on it; new callers
+    /// that mean "this window, and the view stays" want
+    /// [`move_window_silent`](Self::move_window_silent).
     fn move_window(&self, address: &str, workspace: &str) -> Result<(), String>;
+    /// Move the window at `address` — that one, whatever is active — to
+    /// `workspace`, with the view staying where it is.
+    fn move_window_silent(&self, address: &str, workspace: &str) -> Result<(), String>;
     /// Register every rule the daemon needs at runtime — the
     /// placeholder's invisibility, the hidden-window rule — and keep
     /// them registered after the compositor wipes runtime state.
