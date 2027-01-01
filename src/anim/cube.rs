@@ -135,13 +135,6 @@ pub enum Stage {
     Done,
 }
 
-/// Which way a drag goes: decided by the hand's first real move.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Axis {
-    Horizontal,
-    Vertical,
-}
-
 pub struct CubeCore {
     /// Every workspace, in ring order: the die's first faces, in that
     /// order.
@@ -166,10 +159,6 @@ pub struct CubeCore {
     /// How far the hand has moved since the button went down: a click
     /// is not a drag.
     travelled: f32,
-    /// The hand's motion since the press, by axis, and the axis it
-    /// locked to.
-    moved: (f32, f32),
-    axis: Option<Axis>,
     pub stage: Stage,
     pub last_event: Instant,
     /// When the last click was, for the one after it.
@@ -240,8 +229,6 @@ impl CubeCore {
             params,
             holding,
             travelled: 0.0,
-            moved: (0.0, 0.0),
-            axis: None,
             stage: Stage::Entering { t0: now },
             last_event: now,
             last_click: None,
@@ -320,8 +307,6 @@ impl CubeCore {
         if matches!(self.stage, Stage::Up | Stage::Snapping { .. } | Stage::Reforming { .. }) {
             self.holding = true;
             self.travelled = 0.0;
-            self.moved = (0.0, 0.0);
-            self.axis = None;
         }
     }
 
@@ -347,24 +332,17 @@ impl CubeCore {
         if !self.hand_may_turn() {
             return;
         }
-        self.moved.0 += dx;
-        self.moved.1 += dy;
-        // The drag is a spin or a roll, by which way the hand first
-        // really moved; it stays that for the press.
-        if self.axis.is_none() {
-            let (mx, my) = (self.moved.0.abs(), self.moved.1.abs());
-            if mx.max(my) > CLICK_SLACK {
-                self.axis = Some(if mx >= my { Axis::Horizontal } else { Axis::Vertical });
-            }
-        }
-        // A quarter turn for `px_per_face` pixels, about the screen's
-        // own axis. Pulled right, the left neighbour swings in; pulled
-        // down, the top rolls toward the viewer.
-        let per_px = HALF / self.params.px_per_face;
-        match self.axis {
-            Some(Axis::Horizontal) => self.q = Quat::from_axis_angle([0.0, 1.0, 0.0], dx * per_px).then(self.q),
-            Some(Axis::Vertical) => self.q = Quat::from_axis_angle([1.0, 0.0, 0.0], dy * per_px).then(self.q),
-            None => {}
+        // A trackball: the solid turns about the axis across the hand's
+        // motion in the screen — a pull to the right about the vertical
+        // (the left neighbour swings in), a pull down about the
+        // horizontal (the top rolls toward the viewer), a diagonal pull
+        // about the diagonal — a quarter turn for `px_per_face`
+        // pixels. The prism locked a drag to one axis; a die is turned
+        // every way at once. (Brian, 2027-01-01: "one workspace per
+        // face works BUT can't actually rotate the object.")
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 0.0 {
+            self.q = Quat::from_axis_angle([dy / len, dx / len, 0.0], len * HALF / self.params.px_per_face).then(self.q);
         }
     }
 
@@ -475,8 +453,7 @@ impl CubeCore {
             .or_else(|| self.faces.get(gone.min(self.faces.len().saturating_sub(1))).map(|f| f.ws.clone()))
             .and_then(|w| self.faces.iter().position(|f| f.ws == w))
             .unwrap_or(0);
-        self.axis = None;
-        self.moved = (0.0, 0.0);
+        self.travelled = 0.0;
         let on_the_way_out = !matches!(self.stage, Stage::Entering { .. } | Stage::Up | Stage::Snapping { leave: false, .. });
         if on_the_way_out || was_there == 2 {
             // The orientation of the old die's face is nobody's now.
@@ -744,10 +721,8 @@ mod tests {
         assert!((a - b).abs() < 1e-3, "{what}: {a} vs {b}");
     }
 
-    fn v_near(a: [f32; 3], b: [f32; 3], what: &str) {
-        for i in 0..3 {
-            assert!((a[i] - b[i]).abs() < 1e-3, "{what}[{i}]: {a:?} vs {b:?}");
-        }
+    fn length_of(a: [f32; 3]) -> f32 {
+        dot(a, a).sqrt()
     }
 
     /// The shader's forward projection of a body point: the solid's
@@ -837,23 +812,68 @@ mod tests {
     // ---- the hand ---------------------------------------------------------
 
     #[test]
-    fn a_drag_locks_to_the_axis_the_hand_first_moved_in() {
+    fn a_drag_already_holding_turns_from_its_first_real_motion() {
+        // The bind's drag: the button went down before the cube was
+        // up, so the core is born holding it, and the motions turn the
+        // solid from the first — no press needed.
+        let now = Instant::now();
+        let mut c = CubeCore::new(faces(6), 0, CubeParams::default(), 1.6, None, [1920, 1200], true, now);
+        assert!(c.holding && matches!(c.stage, Stage::Entering { .. }));
+        c.advance(now + Duration::from_secs(2));
+        assert_eq!(c.stage, Stage::Up);
+        let rest = c.q;
+        c.motion(4.0, 1.0, now + Duration::from_secs(2));
+        assert_ne!(c.q, rest, "a real move turns it: {:?} → {:?}", rest, c.q);
+        c.motion(40.0, 0.0, now + Duration::from_secs(2));
+        // A pull to the right is the left neighbour's way.
+        assert!(c.off(3) < 1.5, "toward the left neighbour: off(3) = {}", c.off(3));
+        c.motion(200.0, 0.0, now + Duration::from_secs(3));
+        assert!(c.off(0) > 0.9 && c.off(3) < 0.9, "and on: the left neighbour coming in");
+    }
+
+    #[test]
+    fn a_drag_is_a_trackball() {
         let mut c = up(6);
         let now = Instant::now();
         c.press(now);
-        c.motion(20.0, 3.0, now);
-        assert_eq!(c.axis, Some(Axis::Horizontal));
-        // A long spin with a drifting hand: the top stays where it was
-        // (a turn about the vertical leaves the vertical alone), and
-        // the front face turns.
+        // Straight across: the top stays where it was (a turn about the
+        // vertical leaves the vertical alone), and the front face turns.
         let front = c.q.rotate(c.die.faces[0].normal);
         let top = c.q.rotate(c.die.faces[4].normal);
+        c.motion(20.0, 0.5, now);
         for _ in 0..20 {
-            c.motion(30.0, 4.0, now);
+            c.motion(30.0, 0.0, now);
         }
-        v_near(c.q.rotate(c.die.faces[4].normal), top, "a spin does not roll");
+        // (The hand's first touch had a hair of down in it, and a
+        // trackball is honest about that: a fraction of a degree.)
+        assert!(length_of(sub(c.q.rotate(c.die.faces[4].normal), top)) < 0.01, "a spin does not roll: {top:?} → {:?}", c.q.rotate(c.die.faces[4].normal));
         let now_front = c.q.rotate(c.die.faces[0].normal);
         assert!(dot(front, now_front) < 0.0, "and it turned past a right angle: {front:?} → {now_front:?}");
+        // Straight down: only the top comes toward the viewer.
+        let mut c = up(6);
+        c.press(now);
+        let side = c.q.rotate(c.die.faces[3].normal);
+        for _ in 0..12 {
+            c.motion(0.0, 30.0, now);
+        }
+        assert!(length_of(sub(c.q.rotate(c.die.faces[3].normal), side)) < 1e-4, "a roll does not spin");
+        assert_eq!(c.front(), Some(4), "onto the top");
+        // Diagonal: both at once. About the screen's diagonal the top
+        // and the left neighbour come forward together — their shared
+        // edge swinging toward the viewer — and the face it started on
+        // goes back.
+        let mut c = up(6);
+        c.press(now);
+        for _ in 0..9 {
+            c.motion(20.0, 20.0, now);
+        }
+        // (`off` is the whole turn back to a face's rest — the tilt and
+        // the twist about its normal together — so a face reads further
+        // off than its normal alone is from facing the camera.)
+        let (top, left) = (c.off(4), c.off(3));
+        assert!(top < 1.3 && left < 1.3, "both have come forward from a right angle: top {top}, left {left}");
+        assert!(c.off(0) > 1.0, "and the face it started on has gone back: {}", c.off(0));
+        assert!((top - left).abs() < 1e-4, "by the same amount: it is one turn, not a spin then a roll");
     }
 
     #[test]
@@ -870,8 +890,7 @@ mod tests {
         let mut c = up(6);
         let now = Instant::now();
         c.press(now);
-        c.motion(2.0, 20.0, now);
-        assert_eq!(c.axis, Some(Axis::Vertical));
+        c.motion(0.0, 20.0, now);
         c.motion(0.0, 340.0, now);
         assert_eq!(c.front(), Some(4), "a quarter turn down: the top");
         // A hair past the half turn: exactly on its edge, the top and

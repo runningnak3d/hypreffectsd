@@ -648,6 +648,9 @@ pub(crate) struct OverlayState {
     /// A close playing on a face, per face (`FaceClose`); empty unless
     /// a cube is up.
     face_closes: Vec<FaceClose>,
+    /// When the hand's doings were last logged, while it drags: the
+    /// journal is the only witness to a drag that does not turn.
+    hand_log: Option<Instant>,
     /// The pointer, when the compositor offered a seat. It is listened
     /// to only while `pointer_held`: the overlay's input region is empty
     /// otherwise, so clicks fall through to the desktop.
@@ -939,6 +942,7 @@ impl OverlayState {
             cube: None,
             cube_plan: None,
             face_closes: Vec::new(),
+            hand_log: None,
             pointer: None,
             conn,
             region_none,
@@ -3183,17 +3187,32 @@ impl OverlayState {
                 }
                 self.pointer_last = Some((x, y));
                 if let Some(core) = &cube {
-                    core.borrow_mut().motion(dx, dy, now);
+                    let mut c = core.borrow_mut();
+                    c.motion(dx, dy, now);
+                    // What the hand did and what the solid is — a few
+                    // lines a drag. A drag that turns nothing leaves its
+                    // reason here.
+                    if (dx != 0.0 || dy != 0.0)
+                        && self.hand_log.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(700))
+                    {
+                        self.hand_log = Some(now);
+                        log::info!(
+                            "cube: the hand moves ({dx:.0}, {dy:.0}) — holding {}, the solid at q=({:.3} {:.3} {:.3} {:.3}), {:?}",
+                            c.holding, c.q.v[0], c.q.v[1], c.q.v[2], c.q.w, c.stage
+                        );
+                    }
                 }
             }
             wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } if button == LEFT => {
                 if let Some(core) = &cube {
                     core.borrow_mut().press(now);
+                    log::info!("cube: the button goes down on the cube");
                 }
             }
             wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } if button == LEFT => {
                 if let Some(core) = &cube {
                     core.borrow_mut().release(now);
+                    log::info!("cube: the button comes up");
                 }
             }
             wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(wl_pointer::Axis::HorizontalScroll), discrete, .. } => {
