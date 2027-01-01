@@ -229,7 +229,7 @@ last frame leaves — and answers the old one's client "superseded".
 | morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
 | drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
 | workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
-| the cube | `anim/cube.rs`, `anim/die.rs`, `live.rs` | `shaders/cube.wgsl` — a die, a workspace to a face (the d4, d6, d8, d10, d12), each image morphed to fit it, seen from a corner; live faces; hyprimate's look |
+| the cube | `anim/cube.rs`, `anim/die.rs`, `live.rs` | `shaders/cube.wgsl` — the soccer-ball family, a die with its corners cut off: a workspace to each big face, morphed to fit it, seen from a cut corner; live faces; hyprimate's look |
 
 Which effect an action runs is the user's half (`src/config.rs`): each
 action has an `effects` list and a `pick` — `random` (never the
@@ -437,63 +437,68 @@ the pointer. `CubeCore` (`anim/cube.rs`) is the state, shared
 (`Rc<RefCell<_>>`) between `CubeAnim`, which draws it, and the daemon,
 which feeds it.
 
-**The solid, made from the count — a die, a workspace to a face**
-(`anim::die`). Brian's, in order: "a cube can hold 6 workspaces or an
-octagon hold 8"; "By pentagon, I mean like a 5 sided dice, or 4 or 6,
-etc."; "that still isn't a true septagon. Can you create a true 3D
-object with each of the workspaces on the faces (morphed to fit the
-face)?"; of an N-sided drum, whose ends carried nothing: "it is still
-just a carousel"; "we are down to just 3 for a true pyramid", then
-four, "to make it easier"; and at last, whole: "I was thinking if
-there were 6 windows open, each face would be the same (think soccer
-ball)." So: **the dice that exist, every face identical** — the d4
-(tetrahedron), the d6 (cube), the d8 (octahedron), the d10 (pentagonal
-trapezohedron, built as the dual of a pentagonal antiprism), the d12
-(dodecahedron) — a workspace to a face. No solid has an odd number of
-identical faces, so **3, 5, 7, 9 and 11 take the die above them**, and
-the face left over is nobody's: it comes last in the block,
-underneath, in the die's colour. Two are a card. (Between came drums —
-every side the screen, nothing on the ends — and pyramids, a
-differently shaped face apiece. The first sentence he wrote was a die;
-the word "dice" was in the third. He confirmed the table and the
-corner view in one question: "Yes — the dice", "From a corner".)
+**The solid, made from the count — the soccer-ball family** (`anim::die`).
+Brian's, in order: "a cube can hold 6 workspaces or an octagon hold 8";
+"By pentagon, I mean like a 5 sided dice, or 4 or 6, etc."; "that still
+isn't a true septagon. Can you create a true 3D object with each of
+the workspaces on the faces (morphed to fit the face)?"; of a drum:
+"it is still just a carousel"; "we are down to just 3 for a true
+pyramid"; "each face would be the same (think soccer ball)"; and of
+the dice that made: "still triangles when it could be octagons." At
+last, whole: **a soccer ball is an icosahedron with its corners cut
+off.** So each workspace lies on one **big face** of a die with every
+corner cut a third of the way along its edges (`truncate`): every big
+face the same polygon, and the little faces where the corners were —
+triangles where three edges met, squares where four — are the
+**seams**, the die's colour and nobody's. A tetrahedron cut so has four
+hexagons, a cube six octagons, an octahedron eight hexagons, a
+dodecahedron twelve decagons. **3, 5, 7 and 9–11 take the solid above
+them**, and the big faces left over are nobody's too: the last of them,
+down or at the back. Two are a card. (Between came drums — every side
+the screen, nothing on the ends — pyramids, a differently shaped face
+apiece, and the plain dice. Each next step was confirmed in one
+question; the fourth misreading was where asking should have begun.)
 
-A die is given by its vertices alone. Its faces are the planes through
-three of them that every other vertex lies behind — true of a face of
-any convex solid and of nothing else — ordered around their outward
-normal, and listed around from the front (then the top, then the
-bottom): the first face of every die is front and upright at its rest.
-Each face carries its workspace as an image: a centre (where the
-perpendicular from the solid's centre meets the face) and two
-half-axes, `up` a unit — the screen's half-height — and `right` the
-aspect long (`DieFace`). **The cube is a true cube**: six square faces,
-the screen stretched onto each as onto its neighbours.
+A die is given by its parent's vertices alone: cut, centred, and its
+faces are the planes through three of them that every other vertex lies
+behind — true of a face of any convex solid and of nothing else —
+ordered around their outward normal. They are listed **big faces
+first** — around from the front, then the top, then the bottom
+(`order_key`, to a ten-thousandth and without minus zero: a normal found
+through cross products carries both) — so the first face is the side
+nearest the front, the ones left over are the last, and the seams come
+after them all. Each face carries its workspace as an image (`DieFace`).
+The block holds thirty-two faces (`CUBE_MAX_FACES`: twelve decagons and
+twenty seams); the texture array twelve (`CUBE_MAX_WORKSPACES`), which
+is also the most workspaces. The dodecahedron is turned with **a face
+front**, its rings about the front and the back: turned "a face on top"
+by a direction that was really a vertex's, a face had come to the front
+by luck.
 
 **The corner view** (`Die::corner`, `CubeCore::seat`, `CubeCore::view`).
-While the cube is up the camera sits over a corner of the die — as a
-die on a table, the face it would land on and its identical neighbours
-around it: the isometric cube, the d4's three triangles, the d8's
-four, the d10's crown, the d12's three pentagons. The corner is a
-rotation in the *camera's* frame, from looking at the face in front
-square-on to looking over its top-right vertex, taken in proportion as
-the cube rises (`out`, and `corner`, 0..1) — so flat it is nothing and
-the face is the screen, pixel for pixel. It is the camera's, not the
-die's: the hand turns the die under a camera that stays. (The order of
-the two turns matters, and a seat about the x-axis hid it: the same
-turn in the die's frame put the camera 24° off every cube face but the
-front and the back.) One corner serves every face: where an image
-upright by the world leaves no vertex under the camera, the image is
-turned on its face by the least turn that puts one there (`aimed`) —
-a few degrees on a dodecahedron's faces, half a turn on a d10's
-underside, whose poles sit further out than its ring, as a die's faces
-are printed however it is held. Each is upright in its own view, and
-flat each is the screen all the same. A die is scaled until, seen from
-its corner at the camera's nearest while up (a half-height further
-back than the screen's depth, which no zoom goes below), its widest
-vertex is just inside the top of the view (`fit`): whole in view at
-any zoom, and as large as that allows.
+While the cube is up the camera sits **over a cut corner** — the centre
+of a seam at the first face's top-right — with the big faces around it:
+the isometric cube with a dark triangle at its middle, three hexagons
+around a seam on a cut tetrahedron. The corner is a rotation in the
+*camera's* frame, from looking at the face in front square-on to looking
+over that seam, taken in proportion as the cube rises (`out`, and
+`corner`, 0..1) — so flat it is nothing and the face is the screen,
+pixel for pixel. It is the camera's, not the die's: the hand turns the
+die under a camera that stays. (The order of the two turns matters, and
+a seat about the x-axis hid it: the same turn in the die's frame put the
+camera 24° off every cube face but the front and the back.) One corner
+serves every big face: where an image upright by the world leaves no
+seam under the camera, the image is turned on its face by the least
+turn that puts one there (`aimed`), as a die's faces are printed however
+it is held; each is upright in its own view, and flat each is the
+screen all the same. A die is scaled until, seen from its corner at the
+camera's nearest while up — a half-height further back than the first
+face's plane, which no zoom goes below, and measured as the camera
+measures it, to the faces and not to the seams, which stand further out
+— its widest vertex is just inside the top of the view (`fit`): whole in
+view at any zoom, and as large as that allows.
 
-**The morph.** A triangle or a pentagon cannot hold a screen — "it is
+**The morph.** A hexagon or an octagon cannot hold a screen — "it is
 OK if the real screen doesn't fit", he said — so the image is stretched
 onto the face, whole and uncropped, by one rule for every face
 whatever its shape (`DieFace::place`, its inverse `DieFace::body`; the shader's
@@ -536,10 +541,10 @@ vertical, down about the horizontal, diagonal about the diagonal. (The
 prism locked a drag to one axis; "one workspace per face works BUT
 can't actually rotate the object" was that lock meeting a hand that
 drags diagonally.) The wheel turns to the next workspace's face the
-shortest way — never to a face that is nobody's. The camera's distance
+shortest way — never to a seam or a face that is nobody's. The camera's distance
 is the farthest face's while the hand turns it — no face pops toward
-the camera — and eases to the landed face's own; the dice are regular,
-every face as far from the centre, so for them it never moves.
+the camera — and eases to the landed face's own; a die's big faces
+are all as far from its centre, so among them it never moves.
 
 The readings are in the paragraph above; what they left in the code is
 this. The texture array holds twelve, and `begin_cube` refuses more.

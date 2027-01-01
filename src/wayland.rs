@@ -4591,13 +4591,13 @@ fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
         api::respond(&stream, &api::err_response("the cube needs two workspaces on this monitor"));
         return;
     }
-    if ring.len() > crate::gpu::CUBE_MAX_FACES {
+    if ring.len() > crate::gpu::CUBE_MAX_WORKSPACES {
         api::respond(
             &stream,
             &api::err_response(&format!(
                 "{} workspaces is more faces than the cube has ({}); close some",
                 ring.len(),
-                crate::gpu::CUBE_MAX_FACES
+                crate::gpu::CUBE_MAX_WORKSPACES
             )),
         );
         return;

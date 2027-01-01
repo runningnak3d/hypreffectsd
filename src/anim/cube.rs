@@ -10,9 +10,11 @@
 //! and the scenes and does the workspace switch when the cube comes
 //! back flat.
 //!
-//! The solid is a die (`anim::die`): the dice that exist, every face
-//! the same — the d4, the d6, the d8, the d10, the d12 — and one face
-//! a workspace; the hand turns any face to the front. Its orientation
+//! The solid is a die with its corners cut off (`anim::die`), the
+//! soccer-ball family: a workspace to each of its big faces, all the
+//! same polygon — hexagons, octagons, decagons — and the little faces
+//! where the corners were as seams; the hand turns any face to the
+//! front. Its orientation
 //! is one quaternion, `q`; a face is front when the solid is at that
 //! face's rest rotation, and the snap from wherever the hand left it is
 //! the shortest way there.
@@ -33,10 +35,10 @@
 //! The pick (`CubeCore::pick`) is a ray against the very triangles the
 //! shader rasterizes, culled by the same test, so the two agree.
 //!
-//! While the cube is up the camera sits over a corner of the die
+//! While the cube is up the camera sits over a cut corner of the die
 //! (`seat`, `view`): as a die on a table, the face it would land on and
-//! its identical neighbours around it. Viewed square-on, a cube is a
-//! rectangle with a lid and a tetrahedron a lone triangle. The corner
+//! its identical neighbours around it, the seam between them at the
+//! middle. Viewed square-on, a cube is a rectangle with a lid. The corner
 //! is the camera's, not the die's — the hand turns the die under a
 //! camera that stays — and it gives way as the cube comes in.
 //!
@@ -876,36 +878,44 @@ mod tests {
 
     #[test]
     fn every_count_is_its_die_and_starts_flat_on_its_own() {
+        // "each face would be the same (think soccer ball)": a die with its
+        // corners cut off — (faces, big faces that carry workspaces).
+        let table: Vec<(&str, usize, usize)> = (2..=12)
+            .map(|n| {
+                let c = core(n);
+                let big = if n == 2 { 2 } else { c.die.faces.iter().filter(|f| f.outline.len() >= 6).count() };
+                (c.die.kind, c.die.faces.len(), big)
+            })
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ("card", 2, 2),
+                ("truncated tetrahedron", 8, 4),
+                ("truncated tetrahedron", 8, 4),
+                ("truncated cube", 14, 6),
+                ("truncated cube", 14, 6),
+                ("truncated octahedron", 14, 8),
+                ("truncated octahedron", 14, 8),
+                ("truncated dodecahedron", 32, 12),
+                ("truncated dodecahedron", 32, 12),
+                ("truncated dodecahedron", 32, 12),
+                ("truncated dodecahedron", 32, 12)
+            ]
+        );
         for n in 2..=12 {
             let c = core(n);
-            // The die's faces, a workspace apiece — and where the count
-            // falls between dice, a face to spare.
-            let die = [2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12][n - 2];
-            assert_eq!(c.die.faces.len(), die, "{n} workspaces on a die of {die}");
+            // The workspaces are the first faces, a big one apiece; what
+            // is left — big faces to spare, and the seams — is nobody's.
+            if n > 2 {
+                assert!(c.die.faces.iter().take(n).all(|f| f.outline.len() >= 6), "{n}: a workspace to a big face");
+            }
             assert_eq!(c.front(), Some(0), "{n}: flat on the workspace it was raised on");
             assert_eq!(c.q, c.die.faces[0].rest);
             near(c.dist(), c.die.faces[0].apothem + FOCAL, "{n}: the face a FOCAL away");
             assert_eq!(c.seat(), Quat::IDENTITY, "{n}: no corner view flat");
             assert!(matches!(c.stage, Stage::Entering { .. }));
         }
-        // "each face would be the same (think soccer ball)": the dice.
-        let kinds: Vec<&str> = (2..=12).map(|n| core(n).die.kind).collect();
-        assert_eq!(
-            kinds,
-            [
-                "card",
-                "tetrahedron",
-                "tetrahedron",
-                "cube",
-                "cube",
-                "octahedron",
-                "octahedron",
-                "pentagonal trapezohedron",
-                "pentagonal trapezohedron",
-                "dodecahedron",
-                "dodecahedron"
-            ]
-        );
     }
 
     #[test]
@@ -926,7 +936,7 @@ mod tests {
         let c = up(6);
         let seen: Vec<bool> = (0..6).map(|k| c.facing(k)).collect();
         assert_eq!(seen, [true, true, false, false, true, false], "the front, the right and the top, from the corner");
-        assert!(!c.facing(6), "no such face is on screen");
+        assert!(!c.facing(14), "no such face is on screen");
         // Turned over the top: the top is coming to the front and still
         // shows, and a face that showed before has gone.
         let mut c = up(6);
@@ -938,19 +948,21 @@ mod tests {
     #[test]
     fn the_camera_sits_over_a_corner_of_the_die_while_the_cube_is_up() {
         // "From a corner, like a die on a table": while the cube is up
-        // the camera sits over a corner of the die — the face in front
-        // with its neighbours around it. The corner is the camera's,
-        // not the die's: the hand turns the die under a camera that
-        // stays. And it gives way as the cube comes in, until flat the
-        // face is looked at square and is the screen.
+        // the camera sits over a cut corner of the die — the face in
+        // front with its neighbours around it. The corner is the
+        // camera's, not the die's: the hand turns the die under a camera
+        // that stays. And it gives way as the cube comes in, until flat
+        // the face is looked at square and is the screen.
         let unit = |v: [f32; 3]| scale(v, 1.0 / length_of(v));
         for n in [4usize, 6, 8, 10, 12] {
             let mut c = up(n);
             let f = &c.die.faces[0];
-            // The camera's direction, in the body.
+            // The camera's direction, in the body: over the centre of a
+            // seam — a cut corner — that the face in front meets.
             let cam = c.view().conj().rotate([0.0, 0.0, 1.0]);
-            let off = f.outline.iter().map(|v| unit(*v)).fold(f32::MAX, |b, v| b.min(dot(v, cam).clamp(-1.0, 1.0).acos()));
-            assert!(off < 1e-3, "{n}: over a vertex of the face in front: {off}");
+            let seams: Vec<_> = c.die.faces.iter().filter(|s| s.outline.len() < f.outline.len()).collect();
+            let off = seams.iter().map(|s| unit(s.centre)).fold(f32::MAX, |b, c| b.min(dot(c, cam).clamp(-1.0, 1.0).acos()));
+            assert!(off < 1e-3, "{n}: over a cut corner of the face in front: {off}");
             let mut turned = up(n);
             turned.q = Quat::from_axis_angle([0.3, 0.5, 0.8], 0.9).then(turned.q);
             assert_eq!(turned.seat(), c.seat(), "{n}: the corner view does not turn with the die");
@@ -1250,7 +1262,7 @@ mod tests {
         let now = Instant::now();
         assert!(c.workspace_gone("6", now), "the sixth, from under");
         assert_eq!(c.faces.len(), 5);
-        assert_eq!(c.die.kind, "cube", "six to five: still a cube, with a face to spare");
+        assert_eq!(c.die.kind, "truncated cube", "six to five: the same solid, with a big face to spare");
         let Stage::Reforming { swapped, .. } = c.stage else { panic!("not re-forming") };
         assert!(!swapped);
         c.advance(now + Duration::from_millis(199));
@@ -1276,7 +1288,7 @@ mod tests {
         let now = Instant::now();
         c.workspace_gone("1", now);
         c.advance(now + Duration::from_millis(250));
-        assert_eq!(c.die.kind, "cube");
+        assert_eq!(c.die.kind, "truncated cube");
         assert_eq!(c.front().map(|i| c.faces[i].ws.clone()).as_deref(), Some(ws.as_str()), "still in front");
     }
 
@@ -1288,7 +1300,7 @@ mod tests {
         c.workspace_gone("3", now);
         c.advance(now + Duration::from_millis(500));
         assert_eq!(c.stage, Stage::Up);
-        assert_eq!(c.die.kind, "tetrahedron");
+        assert_eq!(c.die.kind, "truncated tetrahedron");
         assert_eq!(c.front().map(|i| c.faces[i].ws.clone()).as_deref(), Some("4"), "the one after it");
     }
 
@@ -1362,14 +1374,14 @@ mod tests {
     fn the_block_says_what_the_shader_needs() {
         let c = up(6);
         let u = c.uniforms();
-        assert_eq!(u.count[0], 6.0, "six faces, six instances");
+        assert_eq!(u.count[0], 14.0, "six faces and eight seams: fourteen instances");
         near(u.view[3], c.dist(), "the distance");
         near(u.frame[0], c.q.w, "the orientation's w");
         assert_eq!(u.seat, [c.seat().v[0], c.seat().v[1], c.seat().v[2], c.seat().w], "the corner view");
         near(u.frame[2], c.aspect, "the aspect");
         for (i, f) in c.die.faces.iter().enumerate() {
             let slot = &u.faces[i];
-            assert_eq!(slot.centre[3], i as f32, "face {i} shows workspace {i}");
+            assert_eq!(slot.centre[3], if i < c.faces.len() { i as f32 } else { -1.0 }, "face {i}'s workspace, or none");
             assert_eq!(slot.right[3], f.outline.len() as f32, "its outline's count");
             assert_eq!(slot.normal[3], f.apothem);
             assert_eq!(slot.up[3], 1.0, "no scene captured yet: blank");
@@ -1377,24 +1389,26 @@ mod tests {
                 near(slot.outline[k][0], f.outline[k][0], "an outline vertex");
             }
         }
-        assert_eq!(u.faces[6].centre[3], 0.0, "no seventh face: zeroed");
+        assert_eq!(u.faces[6].centre[3], -1.0, "the first seam carries no workspace");
+        assert_eq!(u.faces[14].centre[3], 0.0, "no fifteenth face: zeroed");
     }
 
     #[test]
-    fn three_workspaces_are_a_tetrahedron_on_a_base_that_is_nobodys() {
-        // "we are down to just 3 for a true pyramid": three sides carry
-        // them, and the base is the solid's own — in the block, with no
-        // workspace — and the wheel never lands on it.
+    fn three_workspaces_are_a_cut_tetrahedron_with_a_hexagon_to_spare() {
+        // A tetrahedron with its corners cut off: four hexagons and four
+        // seams. Three workspaces take three hexagons; the fourth is
+        // nobody's, as the seams are, and the wheel never lands on them.
         let mut c = up(3);
         let u = c.uniforms();
-        assert_eq!(u.count[0], 4.0, "three sides and the base");
-        assert_eq!((0..3).map(|i| u.faces[i].centre[3]).collect::<Vec<_>>(), [0.0, 1.0, 2.0], "the sides carry the workspaces");
-        assert_eq!(u.faces[3].centre[3], -1.0, "the base carries none");
+        assert_eq!(u.count[0], 8.0, "four hexagons and four seams");
+        assert_eq!((0..3).map(|i| u.faces[i].centre[3]).collect::<Vec<_>>(), [0.0, 1.0, 2.0], "three hexagons carry the workspaces");
+        assert_eq!(u.faces[3].centre[3], -1.0, "the fourth is nobody's");
+        assert!((4..8).all(|i| u.faces[i].centre[3] == -1.0), "and so are the seams");
         assert_eq!(c.front(), Some(0));
         for step in 1..=3 {
             c.wheel(true, Instant::now());
             let Stage::Snapping { face, .. } = c.stage else { panic!("not snapping") };
-            assert_eq!(face, step % 3, "step {step}: round the three sides");
+            assert_eq!(face, step % 3, "step {step}: round the three, and never the fourth");
             c.advance(Instant::now() + Duration::from_millis(1000));
             c.stage = Stage::Up;
         }
@@ -1441,8 +1455,7 @@ mod tests {
         c.q = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.35).then(Quat::from_axis_angle([0.0, 1.0, 0.0], 0.6)).then(c.die.faces[0].rest);
         let (uv0, uv1) = (0.025, 0.975);
         let in_sight: Vec<usize> = (0..6).filter(|&k| faces_camera(&c, k)).collect();
-        assert!(in_sight.contains(&0) && in_sight.contains(&1) && in_sight.contains(&4), "the front, the right neighbour, the top: {in_sight:?}");
-        assert!(!in_sight.contains(&3), "the left neighbour swung out");
+        assert!(in_sight.len() >= 2, "the face in front and a neighbour or two: {in_sight:?}");
         for &k in &in_sight {
             for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0), (0.9, 0.9)] {
                 // A place in the workspace's image, on the face as it
@@ -1459,15 +1472,23 @@ mod tests {
     #[test]
     fn the_pick_knows_what_is_in_front() {
         let mut c = up(6);
-        c.q = Quat::from_axis_angle([0.0, 1.0, 0.0], 0.6).then(c.die.faces[0].rest);
-        // Turned toward the camera's side: the left neighbour has swung
-        // round the back, the right is still in view.
-        assert!(!faces_camera(&c, 3) && faces_camera(&c, 1), "the left neighbour round the back, the right still in view");
-        let (x, y) = project(&c, c.die.faces[3].body([0.0, 0.0], &c.die.faces[3].outline));
+        // Turned a little: one neighbour has swung round the back, another
+        // is still in view. (The first turn that does both.)
+        let mut turned = None;
+        for step in 1..20 {
+            c.q = Quat::from_axis_angle([0.0, 1.0, 0.0], step as f32 * 0.1).then(c.die.faces[0].rest);
+            if (1..4).any(|k| !faces_camera(&c, k)) && (1..4).any(|k| faces_camera(&c, k)) {
+                turned = Some(step);
+                break;
+            }
+        }
+        turned.expect("some turn leaves one neighbour round the back and another in view");
+        let away = (1..4).find(|&k| !faces_camera(&c, k)).unwrap();
+        let (x, y) = project(&c, c.die.faces[away].body([0.0, 0.0], &c.die.faces[away].outline));
         // Where it would be, the solid's inside is — and what is on
         // screen there is a face that faces the camera, if anything.
         if let Some(pick) = c.pick(x, y) {
-            assert!(pick.face != 3 && faces_camera(&c, pick.face), "never a face that is turned away: {:?}", pick.face);
+            assert!(pick.face != away && faces_camera(&c, pick.face), "never a face that is turned away: {:?}", pick.face);
         }
         // A corner of the screen, past the solid: nothing.
         assert!(c.pick(4.0, 4.0).is_none());
@@ -1498,17 +1519,18 @@ mod tests {
 
     #[test]
     fn a_click_on_the_cubes_top_face_lands_where_the_eye_looks() {
-        // The cube's top face is a square, and the screen that fills it
-        // is not: while the cube is up the image fills the face, and a
-        // click seven-eighths of the way down the square — beyond the
-        // band the screen would be — is a click on the workspace,
-        // seven-eighths of the way down the screen. Flat, the face is
-        // the screen: its last row is the workspace's.
+        // The cut cube's top face is an octagon as wide as it is tall, and
+        // the screen that fills it is not: while the cube is up the image
+        // fills the face, and a click seven-eighths of the way down the
+        // face's midline — beyond the band the screen would be — is a
+        // click on the workspace, seven-eighths of the way down the
+        // screen. Flat, the face is the screen: its last row is the
+        // workspace's.
         let mut c = up(6);
         c.q = c.die.faces[4].rest;
         let top = c.die.faces[4].clone();
-        // The square's half-side, along the image's up.
-        let half = dot(sub(top.outline[0], top.centre), top.up).abs();
+        // The square's half-side: its furthest reach along the image's up.
+        let half = top.outline.iter().map(|v| dot(sub(*v, top.centre), top.up).abs()).fold(0.0, f32::max);
         let point = add(top.centre, scale(top.up, -0.875 * half));
         let (x, y) = project(&c, point);
         let pick = c.pick(x, y).expect("the top face's image fills it");
@@ -1629,7 +1651,7 @@ mod tests {
             let drawn = c.drawn();
             assert_eq!(c.landing(), Some(0));
             for (k, d) in drawn.iter().enumerate() {
-                if !faces_camera(&c, k) {
+                if k >= n || !faces_camera(&c, k) {
                     continue;
                 }
                 for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0)] {

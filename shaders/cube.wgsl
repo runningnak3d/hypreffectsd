@@ -62,7 +62,7 @@ struct Face {
     normal: vec4<f32>,
     // xyz an outline vertex as the face is drawn this frame (the CPU
     // relaxes the one the cube is leaving or landing on); w spare
-    outline: array<vec4<f32>, 12>,
+    outline: array<vec4<f32>, 14>
 };
 
 struct Uni {
@@ -79,7 +79,7 @@ struct Uni {
     band: vec4<f32>,
     // how many faces the block holds; the rest spare
     count: vec4<f32>,
-    faces: array<Face, 12>,
+    faces: array<Face, 32>,
 };
 @group(0) @binding(0) var<uniform> uni: Uni;
 @group(0) @binding(1) var samp: sampler;

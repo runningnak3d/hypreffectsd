@@ -396,17 +396,17 @@ impl Config {
             blur = 0.0\n\n\
             [cube]\n\
             # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
-            # on the faces of a die, every face the same — four a\n\
-            # tetrahedron, six a cube, eight an octahedron, ten a\n\
-            # pentagonal trapezohedron, twelve a dodecahedron, and\n\
-            # between them the die above with a face to spare — each\n\
-            # face its workspace stretched to fit it, any face turnable\n\
-            # to the front. SUPER+Q in cube space closes the window\n\
+            # on the big faces of a die with its corners cut off, as a\n\
+            # soccer ball is — four hexagons, six octagons, eight\n\
+            # hexagons, twelve decagons, and between them the solid above\n\
+            # with a face to spare; the little faces where the corners\n\
+            # were are blank — each big face its workspace stretched to\n\
+            # fit it, any face turnable to the front. SUPER+Q in cube space closes the window\n\
             # under the pointer, on its face, and a workspace that\n\
             # empties goes: the solid re-forms around what is left. The\n\
             # faces are the workspaces with something on them (and the\n\
             # one you are on). zoom: how far back the camera goes, 0..1.\n\
-            # corner: how far toward the corner of the die the camera\n\
+            # corner: how far toward the cut corner of the die the camera\n\
             # sits while the cube is up, 0..1 — over the corner, as a die\n\
             # on a table, the face it would land on and its neighbours\n\
             # around it; square-on, a cube is a rectangle with a lid.\n\

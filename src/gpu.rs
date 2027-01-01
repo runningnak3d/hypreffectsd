@@ -146,8 +146,14 @@ pub struct RotationUniforms {
     pub hx_c: [f32; 4],
 }
 
-/// The most faces a cube has: one binding in the shader's texture array.
-pub const CUBE_MAX_FACES: usize = 12;
+/// The most workspaces a cube has: one binding in the shader's texture
+/// array, and a device limit (`max_binding_array_elements_per_shader_stage`).
+pub const CUBE_MAX_WORKSPACES: usize = 12;
+
+/// The most faces a die is drawn with, in the block: a dodecahedron
+/// with its corners cut off is twelve decagons and twenty seams. Only
+/// the faces that carry a workspace take a texture.
+pub const CUBE_MAX_FACES: usize = 32;
 
 /// The most vertices a die's face is drawn with — the one number, so
 /// the block and the outlines cannot disagree.
@@ -442,7 +448,7 @@ pub unsafe fn create_gpu(
     }))
     .map_err(|e| format!("wgpu device request failed: {e}"))?;
     if device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-        && device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_FACES as u32
+        && device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_WORKSPACES as u32
     {
         log::info!("texture arrays: the cube can be drawn");
     } else {
@@ -700,7 +706,7 @@ fn cube_requirements(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu::Limits) 
             max_binding_array_elements_per_shader_stage: adapter
                 .limits()
                 .max_binding_array_elements_per_shader_stage
-                .min(CUBE_MAX_FACES as u32),
+                .min(CUBE_MAX_WORKSPACES as u32),
             ..wgpu::Limits::default()
         },
     )
@@ -751,7 +757,7 @@ fn cube_pipeline(
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
-            count: std::num::NonZeroU32::new(CUBE_MAX_FACES as u32),
+            count: std::num::NonZeroU32::new(CUBE_MAX_WORKSPACES as u32),
         }],
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -922,7 +928,7 @@ impl Gpu {
     /// a device feature; a compositor's GPU driver may not offer it).
     pub fn cube_capable(&self) -> bool {
         self.device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-            && self.device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_FACES as u32
+            && self.device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_WORKSPACES as u32
     }
 
     /// The 1×1 black texture a blank face shows, made once.
@@ -2022,7 +2028,7 @@ impl Gpu {
                     DrawOp::Cube(cube) => {
                         let CubeAssets { pipe, view, faces_layout } = self.cube_assets();
                         let blank = self.blank_view();
-                        let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
+                        let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_WORKSPACES)
                             .map(|i| {
                                 cube.faces
                                     .get(i)
@@ -2603,22 +2609,29 @@ mod shader_tests {
 
 #[cfg(test)]
 mod cube_block {
-    use super::{CUBE_MAX_FACES, CUBE_MAX_VERTICES};
+    use super::{CUBE_MAX_FACES, CUBE_MAX_WORKSPACES, CUBE_MAX_VERTICES};
 
     /// The shader's block is written in literals; the Rust block's is
     /// written in constants. They are one block: a slot added to one
     /// and not the other is a pipeline that will not validate — on a
     /// screen, "RenderPipeline … is invalid" every frame. (The headless
     /// GPU test catches it too, in a paragraph; this says it in a line.)
+    /// The count in the shader after `after`: the size of an array.
+    fn slots(shader: &str, after: &str) -> u32 {
+        let at = shader.find(after).unwrap_or_else(|| panic!("the shader has no {after}"));
+        let digits: String = shader[at + after.len()..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or_else(|_| panic!("no count after {after}"))
+    }
+
     #[test]
     fn the_shaders_block_is_the_rust_blocks_size() {
         let shader = include_str!("../shaders/cube.wgsl");
-        for (what, literal) in [
-            ("a face's outline slots", format!("outline: array<vec4<f32>, {CUBE_MAX_VERTICES}>,")),
-            ("the faces", format!("faces: array<Face, {CUBE_MAX_FACES}>,")),
-            ("the texture array", format!("binding_array<texture_2d<f32>, {CUBE_MAX_FACES}>")),
+        for (what, after, want) in [
+            ("a face's outline slots", "outline: array<vec4<f32>, ", CUBE_MAX_VERTICES as u32),
+            ("the faces", "faces: array<Face, ", CUBE_MAX_FACES as u32),
+            ("the texture array", "binding_array<texture_2d<f32>, ", CUBE_MAX_WORKSPACES as u32),
         ] {
-            assert!(shader.contains(&literal), "{what}: the shader says something other than {literal}");
+            assert_eq!(slots(shader, after), want, "{what}: the shader says something other than {want}");
         }
         // And the block's own vectors, before the faces: view, frame,
         // seat, band, count.
@@ -2673,7 +2686,7 @@ mod cube_fan {
 mod cube_gpu {
     use wgpu::util::DeviceExt as _;
 
-    use super::{backends_from_env, cube_pipeline, cube_requirements, CUBE_FAN_VERTICES, CUBE_MAX_FACES, CUBE_UNIFORM_SIZE};
+    use super::{backends_from_env, cube_pipeline, cube_requirements, CUBE_FAN_VERTICES, CUBE_MAX_WORKSPACES, CUBE_UNIFORM_SIZE};
     use crate::anim::cube::{CubeCore, CubeParams, Face, Stage};
     use crate::anim::die::Quat;
     use crate::gpu::CubeUniforms;
@@ -2683,17 +2696,25 @@ mod cube_gpu {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends_from_env();
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .ok()?;
+        else {
+            // A skipped test proves nothing: say so, and why.
+            eprintln!("no GPU here that can draw the cube: no adapter offered; skipped");
+            return None;
+        };
         let (features, limits) = cube_requirements(&adapter);
         if !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
-            || limits.max_binding_array_elements_per_shader_stage < CUBE_MAX_FACES as u32
+            || limits.max_binding_array_elements_per_shader_stage < CUBE_MAX_WORKSPACES as u32
         {
+            eprintln!(
+                "no GPU here that can draw the cube: binding arrays {features:?}, {} a stage where the cube needs {CUBE_MAX_WORKSPACES}; skipped",
+                limits.max_binding_array_elements_per_shader_stage
+            );
             return None;
         }
         let info = adapter.get_info();
@@ -2726,7 +2747,7 @@ mod cube_gpu {
         corner: f32,
         out: f32,
     ) -> Vec<u8> {
-        let textures: Vec<wgpu::Texture> = (0..CUBE_MAX_FACES)
+        let textures: Vec<wgpu::Texture> = (0..CUBE_MAX_WORKSPACES)
             .map(|_| {
                 device.create_texture_with_data(
                     queue,
@@ -2909,12 +2930,23 @@ mod cube_gpu {
         let (assets, uniforms) = cube_pipeline(&device, &sampler, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
 
-        // Every die, at rest on a face, from its corner: "like a die on
-        // a table" — the face it would land on and its identical
-        // neighbours around it, every face its workspace's image, and
-        // none of the die's colour on screen (the face to spare that an
-        // odd count leaves is underneath).
-        for (n, name) in [(3, "a d4, a face to spare"), (4, "a d4"), (5, "a d6, a face to spare"), (6, "a d6"), (7, "a d8, a face to spare"), (8, "a d8"), (9, "a d10, a face to spare"), (10, "a d10"), (11, "a d12, a face to spare"), (12, "a d12")] {
+        // Every solid of the family, at rest on a face, from its corner:
+        // "like a die on a table" — the face it would land on and its
+        // identical neighbours around it, every big face its
+        // workspace's image, and the cut corners between them in the
+        // die's colour: the one it sits over at the middle of the view.
+        for (n, name) in [
+            (3, "a tetrahedron, cut: four hexagons, one to spare"),
+            (4, "a tetrahedron, cut: four hexagons"),
+            (5, "a cube, cut: six octagons, one to spare"),
+            (6, "a cube, cut: six octagons"),
+            (7, "an octahedron, cut: eight hexagons, one to spare"),
+            (8, "an octahedron, cut: eight hexagons"),
+            (9, "a dodecahedron, cut: twelve decagons, three to spare"),
+            (10, "a dodecahedron, cut: twelve decagons, two to spare"),
+            (11, "a dodecahedron, cut: twelve decagons, one to spare"),
+            (12, "a dodecahedron, cut: twelve decagons"),
+        ] {
             let up = frame(&device, &queue, &assets, &uniforms, n, Quat::IDENTITY, 1.0, 1.0);
             let all = px(&up).collect::<Vec<_>>();
             eprintln!("{name}:\n{}", map(&up));
@@ -2923,13 +2955,17 @@ mod cube_gpu {
             let (red, die) = counted(&all);
             let rows = row_widths(&all);
             let widest = rows.iter().max().copied().unwrap_or(0);
-            assert!(red > 100 && red < W as usize * W as usize, "{name}: its faces show their scenes ({red} red pixels)");
-            assert_eq!(die, 0, "{name}: no face on screen is the die's colour");
-            assert!(rows[W as usize / 2] > 8, "{name}: the die is on the axis, not swung aside: {} pixels on the middle row", rows[W as usize / 2]);
+            assert!(red > 100 && red < W as usize * W as usize, "{name}: its big faces show their scenes ({red} red pixels)");
+            assert!(die > 4 && die < red, "{name}: its cut corners show, and less of them than of the faces ({die} against {red})");
+            assert!(rows[W as usize / 2] > 8, "{name}: the solid is on the axis, not swung aside: {} pixels on the middle row", rows[W as usize / 2]);
             assert!(widest < W as usize, "{name}: and whole in view: its widest row {widest} of {W}");
+            // The cut corner the camera sits over: the die's colour, at
+            // the middle of the view.
+            let middle = all[(W as usize / 2) * W as usize + W as usize / 2];
+            assert!(middle.3 == 255 && middle.0 > 12 && middle.0 > middle.2 + 4 && middle.2 < 90, "{name}: a cut corner at the middle of the view: {middle:?}");
         }
 
-        // Flat on a face — a d4's triangle, a d6's square — the face is
+        // Flat on a face — a hexagon, an octagon, a decagon — the face is
         // the screen, pixel for pixel: every pixel of the frame. (The
         // cube leaves from the real screen and lands on it.)
         for n in [4, 6, 12] {
@@ -2944,9 +2980,9 @@ mod cube_gpu {
         let up_red = px(&up).filter(|p| is_red(*p)).count();
         let half = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 1.0, 0.5);
         let all = px(&half).collect::<Vec<_>>();
-        eprintln!("a d6, half-way in:\n{}", map(&half));
+        eprintln!("a cube, cut, half-way in:\n{}", map(&half));
         let (red, die) = counted(&all);
-        assert_eq!(die, 0, "no face on screen is the die's colour");
+        assert!(die > 0 && die < red, "its cut corners still show, and less of them than of the faces ({die} against {red})");
         assert!(red > up_red && red < W as usize * W as usize, "between the die and the screen: {red} red pixels, from {up_red}");
     }
 }

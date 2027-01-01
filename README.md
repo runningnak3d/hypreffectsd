@@ -364,19 +364,19 @@ in, so a long spin doesn't wander upward as your hand drifts, and a
 release snaps the shortest way to the nearest face.
 
 **The shape is made from the count.** *Each face the same — think
-soccer ball.* Your workspaces go on the faces of **the dice that
-exist**: four a **tetrahedron**, six a **cube**, eight an
-**octahedron**, ten a **d10**, twelve a **dodecahedron**. No solid has
-five, seven, nine or eleven identical faces, so those counts take the
-die just above them with one face to spare (three stand on a d4 whose
-base is blank). Each face is its workspace **stretched to fit it**
-(*morphed to fit the face*): whole, nothing cropped. And at the two
+soccer ball.* A soccer ball is an icosahedron with its corners cut off;
+your workspaces go on the big faces of the same cut, made to the dice: a
+tetrahedron cut so is **four hexagons**, a cube **six octagons**, an
+octahedron **eight hexagons**, a dodecahedron **twelve decagons**. The
+little faces where the corners were are the seams — blank. Where your
+count falls between (3, 5, 7, 9, 10, 11), you get the solid just above
+with a big face to spare. Each face is its workspace **stretched to fit
+it** (*morphed to fit the face*): whole, nothing cropped. And at the two
 instants that matter — the cube leaving your screen and landing on it
-— the face it is on *is* your screen, pixel for pixel, whatever shape
-it then settles into. The faces are the workspaces *with something on
-them* (and the one you're on, empty or not — the cube starts flat on
-what's on screen); every face is a capture of its workspace, taken as
-the cube is raised.
+— the face it is on *is* your screen, pixel for pixel. The faces are
+the workspaces *with something on them* (and the one you're on, empty or
+not — the cube starts flat on what's on screen); every face is a
+capture of its workspace, taken as the cube is raised.
 
 **And the faces are live.** While the cube is up, the faces on screen
 show their windows as they are now — a terminal scrolling on another
@@ -391,14 +391,13 @@ the frozen kind. What it cannot do: a window that moves or closes
 leaves what was under it at raise time showing until the cube lands —
 the wallpaper under a window is nowhere to be captured from.
 
-While the cube is up **the camera sits over a corner of the die**
+While the cube is up **the camera sits over a cut corner of the die**
 (`corner`, 1.0 by default: all the way), as a die on a table — the
-face it would land on with its identical neighbours around it: the
-isometric cube, the d4's three triangles, the d10's crown. Viewed
-square-on a cube is a rectangle with a lid and a tetrahedron a lone
-triangle; from the corner each reads as the solid it is. The view
-gives way as the cube comes in: flat, the face is looked at square and
-is the screen, pixel for pixel.
+face it would land on with its identical neighbours around it, and the
+seam where the corner was at the middle of the view. Viewed square-on a
+cube is a rectangle with a lid; from a corner each solid reads as the
+ball it is. The view gives way as the cube comes in: flat, the face is
+looked at square and is the screen, pixel for pixel.
 
 **The wheel** turns it one side and it stays up — notch after notch, a
 notch that lands mid-turn carrying on from where the turn was going —
