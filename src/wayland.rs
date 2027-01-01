@@ -3532,13 +3532,12 @@ impl OverlayState {
             return Ok("nothing-under-pointer");
         };
         let face = &c.faces[pick.face];
-        let (ws, base, live) = (face.ws.clone(), face.texture.clone(), face.live.clone());
+        let (ws, base) = (face.ws.clone(), face.texture.clone());
         let Some(base) = base else {
             log::info!("cube close: {ws}'s face has no scene to close on");
             return Ok("nothing-under-pointer");
         };
         drop(c);
-        let full = [0.0, 0.0, bw, bh];
         // The point on the workspace, in the compositor's logical px.
         let (px, py) = (pick.u * bw / scale, pick.v * bh / scale);
         let windows = self.compositor.windows_on_workspace(&ws)?;
@@ -3569,25 +3568,6 @@ impl OverlayState {
         };
         let Some(gpu) = self.gpu.as_mut() else {
             return Err("overlay GPU not ready".into());
-        };
-        // A live face: the effect plays on what is on it now — its live
-        // layer, its windows as they are, laid over the scene it was
-        // raised with.
-        let base = match live {
-            Some(live) => {
-                let now = gpu.new_target(bw as u32, bh as u32);
-                let ops = [
-                    DrawOp::Texture { texture: &base, rect: full, alpha: 1.0 },
-                    DrawOp::Texture { texture: &live, rect: full, alpha: 1.0 },
-                ];
-                if gpu.render_to_texture(&now, &ops).is_ok() {
-                    now
-                } else {
-                    log::warn!("cube close: could not lay {ws}'s live layer down; closing on the scene it was raised with");
-                    base
-                }
-            }
-            None => base,
         };
         let Some(window) = gpu.crop(&base, part) else {
             return Err("could not crop the window out of its face".into());
@@ -4627,7 +4607,7 @@ fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
         return;
     };
     let current = ring.iter().position(|(_, n)| Some(n.as_str()) == on.as_deref()).unwrap_or(0);
-    let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None, live: None }).collect();
+    let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None }).collect();
     let todo: VecDeque<usize> = (0..faces.len()).filter(|i| *i != current).collect();
     let n = faces.len();
     let mut plan = CubePlan { faces, current, drag, todo, capturing: None, notify: stream };

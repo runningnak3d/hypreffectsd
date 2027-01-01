@@ -515,13 +515,32 @@ while the face keeps changing, backing off to 400 ms when a frame
 comes back with no damage. The frame's `damage` is what the compositor
 changed since the last; it is coalesced and written (`Gpu::write_region`,
 straight from the shared memory) into the face's *live layer*, a
-texture of the face's own, and the shader lays it over the scene with
-straight alpha (`mix(scene, live, live.a)`; group 2 is the array of
-live layers, a transparent 1×1 for a face without one). The scene
-under it is the raise-time capture, which keeps the wallpaper the
-live layer cannot have. A close asked on a live face composites the
-layer into the picture the effect plays on, and sets the layer aside
-till the effect is over. The limit is the scene's: the wallpaper under
+texture of the face's own — and the daemon lays the layer over the
+face's scene into one of two further textures of the face's own,
+alternating, and the cube draws *that* (`live_frame_ready`). The
+cube's shader still reads one array of twelve scenes, exactly as it
+did before faces were live.
+
+(Why the daemon composites rather than the shader: the first version
+gave the shader a second array — the live layers, group 2 — and the
+cube was dead from 13:14 that afternoon until Brian said so.
+`max_binding_array_elements_per_shader_stage` counts every array a
+*stage* reads, not each array; two arrays of twelve asked for
+twenty-four where the limit is twelve, the pipeline layout failed
+validation, every frame after it logged "RenderPipeline … is
+invalid", and nothing drew. I had written that morning that each
+binding-array rule costs a run, and shipped a new array without one.
+So now `gpu.rs` has `the_cubes_pipeline_validates_on_this_gpu`: a
+test that asks this machine's GPU, with no window, for the cube's
+layouts, shader, pipeline, a full array of faces and one frame's draw
+— and was shown to fail, in the journal's own words, with the
+afternoon's layout in it.)
+
+The scene under the layer is the raise-time capture, which keeps the
+wallpaper the live layer cannot have. A close asked on a live face
+plays its effect on the face's picture, which already has the layer
+in it; nothing is composited on that face till the effect is over,
+and the face the close left is what the layer goes over after. The limit is the scene's: the wallpaper under
 a window is nowhere to be captured from, so a window that moves or
 closes leaves what was under it at raise time showing until the cube
 lands. Brian, verbatim: "Is it possible to have the screen updating

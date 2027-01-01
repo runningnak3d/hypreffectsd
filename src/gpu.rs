@@ -216,9 +216,6 @@ struct CubeAssets {
 /// it is drawn in.
 pub struct CubeDraw<'a> {
     pub faces: Vec<Option<&'a wgpu::Texture>>,
-    /// A face's live layer: its workspace's windows as they are now, on
-    /// a transparent ground (`live.rs`), laid over the face's scene.
-    pub live: Vec<Option<&'a wgpu::Texture>>,
     pub uniforms: Box<CubeUniforms>,
     pub band: Option<(u32, u32)>,
 }
@@ -368,9 +365,6 @@ pub struct Gpu {
     cube: Option<CubeAssets>,
     cube_buffer: Option<wgpu::Buffer>,
     blank: Option<(wgpu::Texture, wgpu::TextureView)>,
-    /// The same, transparent: what a face with no live layer is
-    /// composited with.
-    clear: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 struct ClothAssets {
@@ -427,21 +421,13 @@ pub unsafe fn create_gpu(
     let info = adapter.get_info();
     log::info!("wgpu adapter: {} ({:?})", info.name, info.backend);
 
+    let (required_features, required_limits) = cube_requirements(&adapter);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("hypreffectsd"),
         // The cube binds an array of twelve textures and indexes it per
         // face: device features, and the shader says so too.
-        required_features: adapter.features()
-            & (wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING),
-        // … and the cube's twelve textures are a device *limit*, which
-        // defaults to none: asked for here, as far as the adapter goes.
-        required_limits: wgpu::Limits {
-            max_binding_array_elements_per_shader_stage: adapter
-                .limits()
-                .max_binding_array_elements_per_shader_stage
-                .min(CUBE_MAX_FACES as u32),
-            ..wgpu::Limits::default()
-        },
+        required_features,
+        required_limits,
         default_queue: wgpu::QueueDescriptor { label: Some("hypreffectsd") },
         ..Default::default()
     }))
@@ -688,9 +674,137 @@ pub unsafe fn create_gpu(
         cube: None,
         cube_buffer: None,
         blank: None,
-        clear: None,
     })
 }
+
+/// What the cube asks of a device: the features it needs, and the one
+/// limit that is the cube's own — as far as the adapter goes.
+fn cube_requirements(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu::Limits) {
+    (
+        // The cube binds an array of twelve textures and indexes it per
+        // face: device features, and the shader says so too.
+        adapter.features()
+            & (wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING),
+        // … and the cube's twelve textures are a device *limit*, which
+        // defaults to none.
+        wgpu::Limits {
+            max_binding_array_elements_per_shader_stage: adapter
+                .limits()
+                .max_binding_array_elements_per_shader_stage
+                .min(CUBE_MAX_FACES as u32),
+            ..wgpu::Limits::default()
+        },
+    )
+}
+
+/// The cube's two layouts, its pipeline, its uniform buffer and its
+/// view group: everything the cube asks a device for, asked without a
+/// surface. `Gpu::cube_assets` keeps them; the test below asks a
+/// headless device for the same — so a pipeline that will not validate
+/// fails there, not on a screen. (On 2027-01-01 a second texture array
+/// in the shader made this layout ask for twenty-four binding-array
+/// elements where the limit is twelve; every frame after it said
+/// "RenderPipeline … is invalid", and the cube was dead for an
+/// afternoon. Nothing had asked a device before he did.)
+fn cube_pipeline(
+    device: &wgpu::Device,
+    sampler: &wgpu::Sampler,
+    format: wgpu::TextureFormat,
+) -> (CubeAssets, wgpu::Buffer) {
+    let view_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("hypreffectsd-cube-view-layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(CUBE_UNIFORM_SIZE),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let faces_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("hypreffectsd-cube-faces-layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: std::num::NonZeroU32::new(CUBE_MAX_FACES as u32),
+        }],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("hypreffectsd-cube-shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
+    });
+    // Two groups, and one binding array of twelve in the fragment
+    // stage: `max_binding_array_elements_per_shader_stage` counts every
+    // array a stage reads, and twelve is the default.
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("hypreffectsd-cube-pipeline-layout"),
+        bind_group_layouts: &[Some(&view_layout), Some(&faces_layout)],
+        immediate_size: 0,
+    });
+    let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("hypreffectsd-cube-pipe"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hypreffectsd-cube-uniforms"),
+        size: CUBE_UNIFORM_SIZE,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let view = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hypreffectsd-cube-view"),
+        layout: &view_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (CubeAssets { pipe, view, faces_layout }, uniforms)
+}
+
 
 impl Gpu {
     /// Build (once) the rotation's pipeline and its layout (the host's
@@ -784,97 +898,7 @@ impl Gpu {
         if let Some(assets) = &self.cube {
             return assets.clone();
         }
-        let view_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hypreffectsd-cube-view-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(CUBE_UNIFORM_SIZE),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let faces_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hypreffectsd-cube-faces-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: std::num::NonZeroU32::new(CUBE_MAX_FACES as u32),
-            }],
-        });
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hypreffectsd-cube-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
-        });
-        // Group 2 is the live layers: the same shape of array as the
-        // faces, on the same layout.
-        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("hypreffectsd-cube-pipeline-layout"),
-            bind_group_layouts: &[Some(&view_layout), Some(&faces_layout), Some(&faces_layout)],
-            immediate_size: 0,
-        });
-        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("hypreffectsd-cube-pipe"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hypreffectsd-cube-uniforms"),
-            size: CUBE_UNIFORM_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let view = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hypreffectsd-cube-view"),
-            layout: &view_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        let assets = CubeAssets { pipe, view, faces_layout };
+        let (assets, uniforms) = cube_pipeline(&self.device, &self.sampler, self.format);
         self.cube = Some(assets.clone());
         self.cube_buffer = Some(uniforms);
         assets
@@ -900,17 +924,6 @@ impl Gpu {
         let texture = self.upload_texture(1, 1, &[0, 0, 0, 0xff]);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.blank = Some((texture, view.clone()));
-        view
-    }
-
-    /// A 1×1 texture with nothing in it, not even alpha.
-    fn clear_view(&mut self) -> wgpu::TextureView {
-        if let Some((_, view)) = &self.clear {
-            return view.clone();
-        }
-        let texture = self.upload_texture(1, 1, &[0, 0, 0, 0]);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.clear = Some((texture, view.clone()));
         view
     }
 
@@ -2000,7 +2013,6 @@ impl Gpu {
                     DrawOp::Cube(cube) => {
                         let CubeAssets { pipe, view, faces_layout } = self.cube_assets();
                         let blank = self.blank_view();
-                        let clear = self.clear_view();
                         let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
                             .map(|i| {
                                 cube.faces
@@ -2019,29 +2031,9 @@ impl Gpu {
                             }],
                         });
                         self.queue.write_buffer(&self.cube_uniforms(), 0, bytemuck::bytes_of(cube.uniforms.as_ref()));
-                        // The live layers, group 2: a face without one
-                        // composites with nothing.
-                        let live_views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
-                            .map(|i| {
-                                cube.live
-                                    .get(i)
-                                    .and_then(|t| *t)
-                                    .map_or_else(|| clear.clone(), |t| t.create_view(&wgpu::TextureViewDescriptor::default()))
-                            })
-                            .collect();
-                        let live_refs: Vec<&wgpu::TextureView> = live_views.iter().collect();
-                        let live = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("hypreffectsd-cube-live"),
-                            layout: &faces_layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureViewArray(&live_refs),
-                            }],
-                        });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &view, &[]);
                         pass.set_bind_group(1, &faces, &[]);
-                        pass.set_bind_group(2, &live, &[]);
                         // The bars stay the compositor's own, live, underneath.
                         if let Some((y0, y1)) = cube.band {
                             pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));
@@ -2636,3 +2628,173 @@ mod cube_fan {
     }
 }
 
+
+#[cfg(test)]
+mod cube_gpu {
+    use wgpu::util::DeviceExt as _;
+
+    use super::{
+        backends_from_env, cube_pipeline, cube_requirements, CubeUniforms, CUBE_FAN_VERTICES, CUBE_MAX_FACES,
+        CUBE_UNIFORM_SIZE, FaceUniforms,
+    };
+
+    /// One plain face of the block: a quad front-on, a square's worth
+    /// of outline, showing texture 0.
+    fn a_face() -> FaceUniforms {
+        FaceUniforms {
+            centre: [0.0, 0.0, 1.6, 0.0],
+            right: [1.6, 0.0, 0.0, 4.0],
+            up: [0.0, 1.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0, 1.6],
+            outline: [
+                [-1.6, -1.0, 1.6, 0.0],
+                [1.6, -1.0, 1.6, 0.0],
+                [1.6, 1.0, 1.6, 0.0],
+                [-1.6, 1.0, 1.6, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+            ],
+        }
+    }
+
+    /// The cube's pipeline, its layouts, a full array of faces and one
+    /// draw — on this machine's GPU, with no window. Everything the
+    /// cube asks a device for, asked where a validation error fails a
+    /// test instead of a screen. (On 2027-01-01 a second texture array
+    /// in the shader made the layout ask for twenty-four binding-array
+    /// elements where the limit is twelve; the cube was dead for an
+    /// afternoon, and nothing had asked a device before Brian did.)
+    /// From the device on, a validation error is a panic: no handler
+    /// has installed a gentler one here.
+    #[test]
+    fn the_cubes_pipeline_validates_on_this_gpu() {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends_from_env();
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }));
+        let Ok(adapter) = adapter else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let (features, limits) = cube_requirements(&adapter);
+        if !features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
+            || limits.max_binding_array_elements_per_shader_stage < CUBE_MAX_FACES as u32
+        {
+            eprintln!("this GPU cannot bind an array of {CUBE_MAX_FACES}: skipped");
+            return;
+        }
+        let info = adapter.get_info();
+        eprintln!("the cube's pipeline, on {} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("hypreffectsd-cube-test"),
+            required_features: features,
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .expect("a device");
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hypreffectsd-cube-test-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (assets, uniforms) = cube_pipeline(&device, &sampler, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
+
+        // The faces' array, full: twelve textures, as a frame binds it.
+        let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
+            .map(|_| {
+                device
+                    .create_texture_with_data(
+                        &queue,
+                        &wgpu::TextureDescriptor {
+                            label: None,
+                            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Bgra8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        &[0u8; 4 * 16],
+                    )
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .collect();
+        let refs: Vec<&wgpu::TextureView> = views.iter().collect();
+        let faces = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hypreffectsd-cube-test-faces"),
+            layout: &assets.faces_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureViewArray(&refs),
+            }],
+        });
+
+        // A block a cube of six would carry, at rest; and one frame's
+        // draw into a texture, the background first, as `render_into`
+        // does it.
+        let block = CubeUniforms {
+            view: [0.0, 0.0, 0.0, 5.0],
+            frame: [1.0, 0.35, 1.6, 1.0],
+            band: [1.0, 0.0, 0.0, 1.0],
+            count: [6.0, 0.0, 0.0, 0.0],
+            faces: [a_face(); CUBE_MAX_FACES],
+        };
+        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&block));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&assets.pipe);
+            pass.set_bind_group(0, &assets.view, &[]);
+            pass.set_bind_group(1, &faces, &[]);
+            let fan = 0..CUBE_FAN_VERTICES;
+            pass.draw(fan.clone(), 6..7);
+            pass.draw(fan, 0..6);
+        }
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .expect("the GPU finished the frame");
+    }
+}

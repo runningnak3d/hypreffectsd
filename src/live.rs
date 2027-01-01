@@ -61,6 +61,15 @@ use super::toplevel_export::hyprland_toplevel_export_frame_v1::{self as tex_fram
 use super::{CaptureBufferData, CaptureManagerData, OverlayState};
 use crate::gpu::DrawOp;
 
+/// How long before another try after a frame failed.
+const RETRY: Duration = Duration::from_millis(250);
+
+/// A frame that has not come back in this long is given up on: a copy
+/// should land within a frame or two. (The first live drag stalled on
+/// a flag that was never cleared for the next frame — this is the net
+/// under that class of mistake, for the faces too.)
+const FRAME_STALL: Duration = Duration::from_millis(500);
+
 /// How often a face that is changing is asked for a frame.
 const FAST: Duration = Duration::from_millis(33);
 
@@ -91,6 +100,7 @@ impl LiveFaces {
     }
 }
 
+/// A face's live session, and what it keeps.
 struct LiveFace {
     /// Kept: a session does not outlive its source.
     _source: ExtImageCaptureSourceV1,
@@ -103,17 +113,33 @@ struct LiveFace {
     pool: Option<RawPool>,
     buffer: Option<wayland_client::protocol::wl_buffer::WlBuffer>,
     stride: u32,
-    /// The frame in flight; a session has one at a time.
+    /// The frame in flight; a session has one at a time — and when it
+    /// was asked for, for the net.
     frame: Option<ExtImageCopyCaptureFrameV1>,
+    asked: Option<Instant>,
     /// What the compositor says changed in it.
     damage: Vec<(i32, i32, i32, i32)>,
-    /// The workspace's windows, transparent elsewhere.
-    texture: Option<wgpu::Texture>,
+    /// The workspace's windows as they are now, transparent elsewhere:
+    /// the live layer, straight from the capture.
+    layer: Option<wgpu::Texture>,
+    /// What the layer goes over: the face as it was when this session
+    /// took it — the capture it was raised with, or the face a close
+    /// left behind.
+    scene: Option<wgpu::Texture>,
+    /// The layer laid over the scene, twice over: one is the face's
+    /// picture while the other is being made. (`out[front]` is the
+    /// face's.)
+    out: [Option<wgpu::Texture>; 2],
+    front: usize,
     /// The next frame is the buffer's first: all of it is wanted.
     whole: bool,
     last: Instant,
     period: Duration,
     hidden_since: Option<Instant>,
+    /// Whether a close was painting this face at the last tick: when
+    /// it stops, the face has a new picture for the layer to go over.
+    was_closing: bool,
+    failures: u8,
     frames: u64,
 }
 
@@ -129,14 +155,30 @@ impl LiveFace {
             buffer: None,
             stride: 0,
             frame: None,
+            asked: None,
             damage: Vec::new(),
-            texture: None,
+            layer: None,
+            scene: None,
+            out: [None, None],
+            front: 0,
             whole: true,
             last: Instant::now() - SLOW,
             period: SLOW,
             hidden_since: None,
+            was_closing: false,
+            failures: 0,
             frames: 0,
         }
+    }
+
+    /// Whether the frame in flight has taken too long.
+    fn stalled(&self, now: Instant) -> bool {
+        self.frame.is_some() && self.asked.is_some_and(|t| now.duration_since(t) > FRAME_STALL)
+    }
+
+    /// The picture the cube draws for this face right now.
+    fn picture(&self) -> Option<&wgpu::Texture> {
+        self.out[self.front].as_ref()
     }
 }
 
@@ -205,32 +247,63 @@ impl Dispatch2<ExtImageCopyCaptureFrameV1, OverlayState> for LiveFrameData {
 
 impl OverlayState {
     /// Once a cube frame: the faces on screen get a session, and a
-    /// frame when one is due; a session whose face has left the screen
-    /// goes after a while; and the core learns each face's live layer —
-    /// none, while a close is painting that face.
+    /// frame when one is due; a frame that does not come back is given
+    /// up on; a session whose face has left the screen goes after a
+    /// while; and a face a close has finished with gives its session
+    /// the picture the close left.
     pub(crate) fn live_tick(&mut self) {
         let Some(core) = self.cube.clone() else { return };
         let now = Instant::now();
-        let on_screen: Vec<String> = {
+        let (on_screen, pictures): (Vec<String>, HashMap<String, Option<wgpu::Texture>>) = {
             let c = core.borrow();
-            (0..c.faces.len()).filter(|&k| c.facing(k)).map(|k| c.faces[k].ws.clone()).collect()
+            let on_screen: Vec<String> =
+                (0..c.faces.len()).filter(|&k| c.facing(k)).map(|k| c.faces[k].ws.clone()).collect();
+            let pictures = c.faces.iter().map(|f| (f.ws.clone(), f.texture.clone())).collect();
+            (on_screen, pictures)
         };
         let names: HashSet<&str> = on_screen.iter().map(String::as_str).collect();
         // A face a close is painting shows the effect, not its windows:
-        // its live layer is set aside, and no frames are spent on it.
+        // no frames are spent on it, and nothing of it is composited.
         let closing: HashSet<String> = self.face_closes.iter().map(|c| c.ws.clone()).collect();
         let mut asked = false;
         for ws in &names {
             if !self.live.by_ws.contains_key(*ws) && !self.live.failed.contains(*ws) {
-                self.live_begin(ws);
+                self.live_begin(ws, pictures.get(*ws).and_then(Option::as_ref));
                 asked = true;
             }
         }
+        let mut gone: Vec<String> = Vec::new();
         for ws in &names {
-            if closing.contains(*ws) {
+            let Some(f) = self.live.by_ws.get_mut(*ws) else { continue };
+            // A close just ended on this face: its picture is new.
+            let now_closing = closing.contains(*ws);
+            if f.was_closing && !now_closing {
+                f.scene = pictures.get(*ws).and_then(Option::as_ref).cloned();
+            }
+            f.was_closing = now_closing;
+            if f.stalled(now) {
+                // Asked for, and half a second later not back.
+                if let Some(frame) = f.frame.take() {
+                    frame.destroy();
+                }
+                f.failures += 1;
+                f.last = now;
+                f.period = SLOW;
+                if f.failures >= 3 {
+                    gone.push((*ws).to_string());
+                }
                 continue;
             }
-            asked |= self.live_ask(ws, now);
+            if now_closing {
+                continue;
+            }
+            if f.info.is_some() && f.frame.is_none() && now.duration_since(f.last) >= f.period {
+                self.live_ask(ws, now);
+                asked = true;
+            }
+        }
+        for ws in gone {
+            self.live_fail(&ws, "three frames did not come back");
         }
         // The sessions and the frames go out with this cube frame, not
         // with the next event.
@@ -246,24 +319,19 @@ impl OverlayState {
                 now.duration_since(since) < LINGER
             }
         });
-        let mut c = core.borrow_mut();
-        for face in c.faces.iter_mut() {
-            face.live = if closing.contains(&face.ws) {
-                None
-            } else {
-                self.live.by_ws.get(&face.ws).and_then(|f| f.texture.clone())
-            };
-        }
     }
 
     /// A session for a workspace's windows: `windows_only`, which has
-    /// no layer-shell surface in it, the overlay included.
-    fn live_begin(&mut self, ws: &str) {
+    /// no layer-shell surface in it, the overlay included. The face's
+    /// picture as it is now is what the live layer will go over.
+    fn live_begin(&mut self, ws: &str, picture: Option<&wgpu::Texture>) {
         let fail = |this: &mut Self, why: &str| {
             log::info!("cube: live — {ws} stays as raised: {why}");
             this.live.failed.insert(ws.to_string());
         };
-        let (Some(source_manager), Some(copy_manager)) = (self.ws_source_manager.as_ref(), self.copy_capture_manager.as_ref()) else {
+        let (Some(source_manager), Some(copy_manager)) =
+            (self.ws_source_manager.as_ref(), self.copy_capture_manager.as_ref())
+        else {
             return fail(self, "this compositor has no workspace capture source");
         };
         let Some((handle, _)) = self.ext_workspaces.iter().find(|(_, n)| n.as_deref() == Some(ws)) else {
@@ -275,19 +343,20 @@ impl OverlayState {
         let qh = self.qh.clone();
         let source = source_manager.create_source(handle, CaptureMode::WindowsOnly, &qh, CaptureManagerData);
         let session = copy_manager.create_session(&source, CopyOptions::empty(), &qh, LiveSessionData(ws.to_string()));
-        self.live.by_ws.insert(ws.to_string(), LiveFace::new(source, session));
+        let mut face = LiveFace::new(source, session);
+        face.scene = picture.cloned();
+        self.live.by_ws.insert(ws.to_string(), face);
     }
 
     /// The session has said its size and its formats (it says so again
-    /// if they change): the buffer is made to fit, and the first frame
-    /// is due now.
+    /// if they change): the buffer is made to fit, the layer is made,
+    /// and the first frame is due now.
     fn live_opened(&mut self, ws: &str, qh: &QueueHandle<Self>) {
         let said = self.live.by_ws.get(ws).filter(|f| f.argb).and_then(|f| f.size);
         let Some((width, height)) = said else {
             return self.live_fail(ws, "the session said done without a size and an alpha format");
         };
-        // `self.shm`, `self.gpu` and `self.live` are disjoint fields,
-        // all borrowed below.
+        // `self.gpu` and `self.live` are disjoint fields, both borrowed below.
         let Some(gpu) = self.gpu.as_mut() else {
             return self.live_fail(ws, "the overlay has no GPU yet");
         };
@@ -301,8 +370,6 @@ impl OverlayState {
                 None => RawPool::new(len, &self.shm).map_err(|e| e.to_string()),
             };
             let Ok(pool) = pool else {
-                // (`f` and `gpu` are spent here, so the whole of self is
-                // the session's to take again.)
                 return self.live_fail(ws, "could not make the shared-memory pool");
             };
             f.buffer = None;
@@ -321,24 +388,21 @@ impl OverlayState {
                 qh,
             ));
         }
-        if fresh || f.texture.is_none() {
-            f.texture = Some(gpu.new_target(width, height));
+        if fresh || f.layer.is_none() {
+            f.layer = Some(gpu.new_target(width, height));
+            // A new layer has nothing in it yet: the next frame is all of it.
+            f.whole = true;
         }
         f.info = Some((width, height));
-        f.whole = true;
         f.last = Instant::now() - f.period;
         log::info!("cube: live — watching {ws}'s windows ({width}×{height})");
     }
 
-    /// A frame, when none is in flight and one is due. Whether one was
-    /// asked for.
-    fn live_ask(&mut self, ws: &str, now: Instant) -> bool {
-        if !self.live.by_ws.get(ws).is_some_and(|f| f.info.is_some() && f.frame.is_none() && now.duration_since(f.last) >= f.period) {
-            return false;
-        }
+    /// A frame, when none is in flight and one is due.
+    fn live_ask(&mut self, ws: &str, now: Instant) {
         let qh = self.qh.clone();
-        let Some(f) = self.live.by_ws.get_mut(ws) else { return false };
-        let Some((width, height)) = f.info else { return false };
+        let Some(f) = self.live.by_ws.get_mut(ws) else { return };
+        let Some((width, height)) = f.info else { return };
         let frame = f.session.create_frame(&qh, LiveFrameData(ws.to_string()));
         // A buffer's first capture is the whole buffer, the protocol
         // insists; after that the compositor updates what changed since
@@ -349,12 +413,13 @@ impl OverlayState {
         }
         frame.capture();
         f.frame = Some(frame);
+        f.asked = Some(now);
         f.damage.clear();
-        true
     }
 
     /// The frame is ready: what the compositor says changed goes into
-    /// the live layer, and the face is asked sooner or later accordingly.
+    /// the live layer; the layer is laid over the scene into the face's
+    /// next picture; and the face is asked sooner or later accordingly.
     fn live_frame_ready(&mut self, ws: &str) {
         let now = Instant::now();
         let Some(f) = self.live.by_ws.get_mut(ws) else { return };
@@ -365,7 +430,10 @@ impl OverlayState {
         let rects: Vec<(u32, u32, u32, u32)> = if whole {
             vec![(0, 0, width, height)]
         } else {
-            std::mem::take(&mut f.damage).into_iter().filter_map(|(x, y, w, h)| clipped(x, y, w, h, width, height)).collect()
+            std::mem::take(&mut f.damage)
+                .into_iter()
+                .filter_map(|(x, y, w, h)| clipped(x, y, w, h, width, height))
+                .collect()
         };
         if rects.is_empty() {
             // Nothing changed: ask less often, up to a point.
@@ -375,22 +443,58 @@ impl OverlayState {
         }
         let uploads = coalesce(rects, width, height);
         let regions = uploads.len();
-        let Some(texture) = f.texture.as_ref() else { return };
-        let stride = f.stride;
-        let Some(pool) = f.pool.as_mut() else { return };
-        let mmap = pool.mmap();
-        let bytes: &[u8] = &mmap[..];
-        let Some(gpu) = self.gpu.as_mut() else { return };
-        for region in uploads {
-            gpu.write_region(texture, region.into(), stride, bytes);
+        let closing = self.face_closes.iter().any(|c| c.ws == ws);
+        let composited = {
+            let Some(layer) = f.layer.as_ref() else { return };
+            let stride = f.stride;
+            let Some(pool) = f.pool.as_mut() else { return };
+            let mmap = pool.mmap();
+            let bytes: &[u8] = &mmap[..];
+            let Some(gpu) = self.gpu.as_mut() else { return };
+            for region in uploads {
+                gpu.write_region(layer, region.into(), stride, bytes);
+            }
+            // A close is painting this face: the effect is its picture
+            // until the close is over; the layer waits. (A face with no
+            // scene has nothing for the layer to go over.)
+            match (closing, f.scene.as_ref()) {
+                (false, Some(scene)) => {
+                    let back = 1 - f.front;
+                    if f.out[back].is_none() {
+                        f.out[back] = Some(gpu.new_target(width, height));
+                    }
+                    let target = f.out[back].as_ref().expect("made just above");
+                    let full = [0.0, 0.0, width as f32, height as f32];
+                    let ops = [
+                        DrawOp::Texture { texture: scene, rect: full, alpha: 1.0 },
+                        DrawOp::Texture { texture: layer, rect: full, alpha: 1.0 },
+                    ];
+                    gpu.render_to_texture(target, &ops).is_ok()
+                }
+                _ => false,
+            }
+        };
+        if composited {
+            f.front = 1 - f.front;
         }
         f.period = FAST;
         f.last = now;
         f.frames += 1;
+        if composited && let Some(picture) = f.picture().cloned() {
+            let core = self.cube.clone();
+            if let Some(core) = core
+                && let Some(face) = core.borrow_mut().faces.iter_mut().find(|face| face.ws == ws)
+            {
+                face.texture = Some(picture);
+            }
+        }
+        if f.frames == 1 {
+            log::info!("cube: live — {ws}'s windows are coming ({width}×{height})");
+        }
         log::debug!("cube: live — {ws}, frame {}, {} region(s)", f.frames, regions);
     }
 
-    /// The session is no good: it goes, and the face stays as raised.
+    /// The session is no good: it goes, and the face stays as it is.
     fn live_fail(&mut self, ws: &str, why: &str) {
         if self.live.by_ws.remove(ws).is_some() {
             log::info!("cube: live — {ws} stays as raised: {why}");
@@ -617,16 +721,6 @@ pub(crate) struct LiveWindowData;
 
 /// How often a dragged window is asked for a frame: thirty a second.
 const FRAME: Duration = Duration::from_millis(33);
-
-/// How long before another try after a frame failed.
-const RETRY: Duration = Duration::from_millis(250);
-
-/// A frame of a dragged window that has not come back in this long is
-/// given up on: the copy is of the window as it is, and should land
-/// within a frame or two. (The first live drag stalled on a flag that
-/// was never cleared for the next frame — this is the net under that
-/// class of mistake.)
-const FRAME_STALL: Duration = Duration::from_millis(500);
 
 /// What is true of the frame in flight, and of nothing longer.
 #[derive(Default)]

@@ -114,12 +114,10 @@ pub struct Face {
     #[allow(dead_code)]
     pub id: i64,
     pub ws: String,
-    /// The face's scene as it was raised: its workspace, wallpaper and
-    /// all.
+    /// What the cube draws for the face: its scene as it was raised —
+    /// its workspace, wallpaper and all — with, while a live session
+    /// has it (`live.rs`), its windows as they are now laid over it.
     pub texture: Option<wgpu::Texture>,
-    /// The face's live layer, while it has one (`live.rs`): the
-    /// workspace's windows as they are now, on a transparent ground.
-    pub live: Option<wgpu::Texture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -671,14 +669,12 @@ pub type SharedCube = Rc<RefCell<CubeCore>>;
 pub struct CubeAnim {
     pub core: SharedCube,
     textures: Vec<Option<wgpu::Texture>>,
-    live: Vec<Option<wgpu::Texture>>,
 }
 
 impl CubeAnim {
     pub fn new(core: SharedCube) -> Self {
         let textures = core.borrow().faces.iter().map(|f| f.texture.clone()).collect();
-        let live = core.borrow().faces.iter().map(|f| f.live.clone()).collect();
-        CubeAnim { core, textures, live }
+        CubeAnim { core, textures }
     }
 }
 
@@ -698,7 +694,7 @@ impl Animation for CubeAnim {
     }
 
     fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, _elapsed: Duration) -> bool {
-        let (uniforms, textures, live, band) = {
+        let (uniforms, textures, band) = {
             let mut core = self.core.borrow_mut();
             if !core.advance(Instant::now()) {
                 return false;
@@ -706,20 +702,16 @@ impl Animation for CubeAnim {
             (
                 core.uniforms(),
                 core.faces.iter().map(|f| f.texture.clone()).collect(),
-                core.faces.iter().map(|f| f.live.clone()).collect(),
                 core.band,
             )
         };
-        // The shader's texture arrays are one texture a workspace, in
-        // ring order: the scene, and the live layer over it. The block
-        // is a few kilobytes — a die's worth of faces — and boxed, so
-        // the frame's list of ops stays small.
+        // The shader's texture array is one texture a workspace, in
+        // ring order. The block is a few kilobytes — a die's worth of
+        // faces — and boxed, so the frame's list of ops stays small.
         self.textures = textures;
-        self.live = live;
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Cube(CubeDraw {
             faces: self.textures.iter().map(|t| t.as_ref()).collect(),
-            live: self.live.iter().map(|t| t.as_ref()).collect(),
             uniforms: Box::new(uniforms),
             band,
         }));
@@ -732,7 +724,7 @@ mod tests {
     use super::*;
 
     fn faces(n: usize) -> Vec<Face> {
-        (1..=n as i64).map(|id| Face { id, ws: id.to_string(), texture: None, live: None }).collect()
+        (1..=n as i64).map(|id| Face { id, ws: id.to_string(), texture: None }).collect()
     }
 
     fn core(n: usize) -> CubeCore {
