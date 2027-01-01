@@ -354,45 +354,60 @@ outside the compositor cannot take.
 
 ## The cube: the workspaces in the hand
 
-**`SUPER+SHIFT + left-drag`** — hold, drag, let go. The old Compiz cube.
-The press raises the monitor's workspaces as the faces of a prism
-around a vertical axis, the drag turns it (pull right and the neighbour
-on the left comes in), a vertical drag tips it to show its caps, and
-letting go snaps it to the nearest face and zooms back in *there*: the
-switch happens under it, exactly as a routed transition's does. **The
-wheel turns it one face and it stays up** — notch after notch, a notch
-that lands mid-turn carrying on from where the turn was going — until
-a click says "this one" and it goes back in there — or click and
-*drag* after a notch, and the hand takes the cube over from wherever
-the turn is. A bare `hypreffectsd
-cube` raises it to be dragged with a plain left button; asked again
-while up, it lets go where it is.
+**`SUPER+SHIFT + left-drag`** — hold, drag, let go. The old Compiz cube,
+and then some. The press puts the monitor's workspaces on the faces of
+a solid and pulls back from the screen. A horizontal drag spins it
+around the sides (pull right and the neighbour on the left comes in);
+a vertical drag **rolls** it — onto its top, or under to its bottom —
+and those are workspaces too. Each drag locks to the axis your hand
+first moved in, so a long spin doesn't wander upward as your hand
+drifts.
+
+Up to six workspaces make a **cube**: four around, the fifth on top,
+the sixth underneath. Seven and eight make a heptagon and an octagon;
+nine and ten, their prisms. Every face is a capture of its workspace,
+taken as the cube is raised.
+
+**The wheel** turns it one side and it stays up — notch after notch, a
+notch that lands mid-turn carrying on from where the turn was going —
+and it never takes the cube out of your hand: button down, spin the
+wheel, keep dragging. **A single click never commits.** A drag's
+release snaps to the nearest face and the cube stays; **a double-click
+selects** the face in front, and the cube zooms back in *there* — the
+switch happens under it, exactly as a routed transition's does. After a
+notch you can click and drag: the hand takes over from wherever the
+turn is, the moment it has really moved. A bare `hypreffectsd cube`
+raises it to be dragged with a plain left button; asked again while up,
+it selects the face in front, as a double-click does.
 
 The look is hyprimate's cube's — its focal length, the bluish light on
-a face, the colours of its caps, `zoom` and `tilt` as parameters — but
-hyprimate's cube is a quarter turn between two faces on a timer; the
-ring of every workspace and the grab are this daemon's own
-(`shaders/cube.wgsl` has the geometry). Every face is a capture of its
-workspace taken as the cube is raised — the overlay is opaque once the
-cube is up, and it would be in any capture taken after — so a cube over
-N workspaces takes about 35 + 30·(N−1) ms to appear. The flat state is
-the screen pixel for pixel, which is what makes the zoom out and back
-in seamless.
+a face, the colours of its caps, `zoom` as a parameter — but hyprimate's
+cube is a quarter turn between two faces on a timer; the solid and the
+grab are this daemon's own (`shaders/cube.wgsl` has the geometry). One
+honest wrinkle of it: a screen is wider than it is tall, so the top
+and bottom faces are the cube's square footprint with the workspace
+painted 1:1 across the band the screen will be — when you roll flat
+onto one, that band *is* the screen, pixel for pixel, and the dark
+strips beside it show only while you look at it from an angle.
+
+Every face is captured before the first frame — the overlay is opaque
+once the cube is up, and it would be in any capture taken after — so a
+cube over N workspaces takes about 35 + 30·(N−1) ms to appear.
 
 The pointer is the daemon's only while the cube is up, and it goes back
-on every road out: the release, the wheel's step, a second `cube`,
-`stop`, thirty seconds without a hand, the daemon dying.
+on every road out: the double-click, a second `cube`, `stop`, thirty
+seconds without a hand, the daemon dying.
 
 ```toml
 [cube]
 zoom = 0.5          # how far back the camera goes, 0..1
-tilt = 30.0         # degrees a vertical drag may tip it
-px_per_face = 360.0 # a horizontal drag this long turns it one face
+px_per_face = 360.0 # a drag this long turns it one side, or rolls it a quarter turn
 enter_ms = 350      # the zoom out, and back in
 snap_ms = 300       # the turn to a face once the hand lets go
 hold_ms = 250       # flat on the new face while the compositor's own
                     # workspace animation finishes underneath
-idle_s = 30         # no hand this long, and it lets go (a click takes it down sooner)
+idle_s = 30         # no hand this long, and it selects the face in front
+double_click_ms = 400 # two clicks closer than this select
 ```
 
 `tools/rig-cube.sh` exercises it with the compositor moving the pointer.
@@ -548,7 +563,7 @@ hypreffectsd preview drag-cloth   # the drag cloth on a scripted path; nothing i
 hypreffectsd preview smoke        # hyprimate's smoke over the focused window; nothing is closed
 hypreffectsd workspace m+1         # a workspace switch with its transition (also: m-1, previous_per_monitor, 3)
 hypreffectsd workspace --move 3    # move the focused window there, and follow
-hypreffectsd cube [--drag]         # the interactive cube; --drag: the press is already holding it
+hypreffectsd cube [--drag]         # the interactive cube; --drag: the press is already holding it; again: select
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,

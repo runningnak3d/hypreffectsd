@@ -178,8 +178,10 @@ struct CubeAssets {
     faces_layout: wgpu::BindGroupLayout,
 }
 
-/// One frame of the cube: a texture per face in ring order (`None`:
-/// blank), the block, and the band between the bars it is drawn in.
+/// One frame of the cube: a texture per face — the sides in ring order,
+/// then the top, then the bottom (`None`: blank) — the block (whose
+/// `params.x` says how many are sides; the shader counts from it), and
+/// the band between the bars it is drawn in.
 pub struct CubeDraw<'a> {
     pub faces: Vec<Option<&'a wgpu::Texture>>,
     pub uniforms: CubeUniforms,
@@ -1870,7 +1872,13 @@ impl Gpu {
                         if let Some((y0, y1)) = cube.band {
                             pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));
                         }
-                        let n = cube.faces.len().max(1) as u32;
+                        // The shader counts instances from the solid's
+                        // sides (`params.x`), not from the textures: a
+                        // cube with caps has fewer sides than faces, and
+                        // every instance past 3·sides is the background —
+                        // opaque, full-screen, and drawn over everything
+                        // before it if the two counts disagree (they did).
+                        let n = (cube.uniforms.params[0] as u32).max(1);
                         // No depth buffer: painter's order. The background
                         // is the last instance, so it goes down first.
                         pass.draw(0..6, 3 * n..3 * n + 1);

@@ -174,25 +174,28 @@ impl Default for RotationParams {
     }
 }
 
-/// The interactive cube: how far back, how far it tilts, how a drag
-/// maps to a turn, and its timings.
+/// The interactive cube: how far back, how a drag maps to a turn, and
+/// its timings.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CubeParamsConfig {
     /// How far back the camera goes when the cube is up, 0..1.
     pub zoom: f64,
-    /// How far a vertical drag may tilt it, in degrees.
-    pub tilt: f64,
-    /// Pixels of a horizontal drag that turn the cube one face.
+    /// Pixels of a drag that turn the cube one side, or roll it a
+    /// quarter turn onto its top or bottom.
     pub px_per_face: f64,
     pub enter_ms: u64,
     pub snap_ms: u64,
     /// How long the cube stays flat on the new face after the switch:
     /// the compositor's own workspace animation plays underneath.
     pub hold_ms: u64,
-    /// Seconds without input before the cube lets go by itself — long,
-    /// so the wheel can keep it up to be looked at between notches.
+    /// Seconds without input before the cube selects the face in front
+    /// by itself — long, so the wheel can keep it up to be looked at
+    /// between notches.
     pub idle_s: u64,
+    /// Two clicks closer together than this, ms, select the face in
+    /// front. One click never does.
+    pub double_click_ms: u64,
 }
 
 impl Default for CubeParamsConfig {
@@ -200,12 +203,12 @@ impl Default for CubeParamsConfig {
         let p = crate::anim::cube::CubeParams::default();
         CubeParamsConfig {
             zoom: p.zoom as f64,
-            tilt: p.tilt_deg as f64,
             px_per_face: p.px_per_face as f64,
             enter_ms: p.enter_ms,
             snap_ms: p.snap_ms,
             hold_ms: p.hold_ms,
             idle_s: p.idle_s,
+            double_click_ms: p.double_click_ms,
         }
     }
 }
@@ -214,12 +217,12 @@ impl From<CubeParamsConfig> for crate::anim::cube::CubeParams {
     fn from(c: CubeParamsConfig) -> Self {
         crate::anim::cube::CubeParams {
             zoom: c.zoom as f32,
-            tilt_deg: c.tilt as f32,
             px_per_face: c.px_per_face as f32,
             enter_ms: c.enter_ms,
             snap_ms: c.snap_ms,
             hold_ms: c.hold_ms,
             idle_s: c.idle_s,
+            double_click_ms: c.double_click_ms,
         }
     }
 }
@@ -370,19 +373,23 @@ impl Config {
             gap_color = [0.0, 0.0, 0.0]\n\
             blur = 0.0\n\n\
             [cube]\n\
-            # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
-            # as the faces of a prism, turned by the hand. zoom: how far\n\
-            # back the camera goes, 0..1. tilt: degrees a vertical drag\n\
-            # may tip it. px_per_face: a horizontal drag that long turns\n\
-            # it one face. idle_s: seconds without input before it lets\n\
-            # go by itself (the wheel keeps it up; a click takes it down).\n\
+            # The interactive cube (SUPER+SHIFT+left drag): the workspaces
+            # on the faces of a solid, turned by the hand — a spin around\n\
+            # the sides, a roll onto the top or the bottom (up to six\n\
+            # workspaces: four around, the fifth on top, the sixth under;\n\
+            # more: a prism of that many sides). zoom: how far back the\n\
+            # camera goes, 0..1. px_per_face: a drag that long turns it\n\
+            # one side, or rolls it a quarter turn. The wheel steps and\n\
+            # the cube stays up; a drag's release snaps to the nearest\n\
+            # face and stays; a double-click selects. idle_s: seconds\n\
+            # without input before it selects the face in front by itself.\n\
             zoom = 0.5\n\
-            tilt = 30.0\n\
             px_per_face = 360.0\n\
             enter_ms = 350\n\
             snap_ms = 300\n\
             hold_ms = 250\n\
-            idle_s = 8\n"
+            idle_s = 30\n\
+            double_click_ms = 400\n"
         )
     }
 

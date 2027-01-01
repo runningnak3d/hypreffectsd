@@ -223,7 +223,7 @@ last frame leaves — and answers the old one's client "superseded".
 | morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
 | drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
 | workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
-| the cube | `anim/cube.rs` | `shaders/cube.wgsl` — original geometry, hyprimate's look |
+| the cube | `anim/cube.rs` | `shaders/cube.wgsl` — a solid: sides, a top, a bottom; hyprimate's look |
 
 Which effect an action runs is the user's half (`src/config.rs`): each
 action has an `effects` list and a `pick` — `random` (never the
@@ -431,35 +431,51 @@ the pointer. `CubeCore` (`anim/cube.rs`) is the state, shared
 (`Rc<RefCell<_>>`) between `CubeAnim`, which draws it, and the daemon,
 which feeds it.
 
+**The solid.** Up to six workspaces are a cube: four sides around a
+vertical axis, the fifth on top, the sixth underneath; more make a
+prism of that many sides (7 to 10; the texture array holds twelve).
+The camera orbits the centre — `yaw` around the axis, unbounded, side
+`k` front at `k·step`; `pitch` above or below it, ±90°, where the top
+or the bottom is front-on — and its radius eases from the sides'
+apothem to 1 as it rolls, so that *every* face is the screen pixel for
+pixel when it is flat: side front-on at `apothem + FOCAL`, cap at
+`1 + FOCAL`. A cap is the cube's square footprint with the workspace
+painted 1:1 across its middle band (`cap_rgb` in the shader); the top's
+image is upright at a whole turn from home, the bottom's likewise, so
+rolling onto a cap from any side snaps the yaw back to upright too.
+
 1. **Every scene first.** The view by screencopy, then each other
    workspace of the focused monitor (`Compositor::workspace_ring`) by
-   its own capture, one after another (`CubePlan`, `AfterCapture::CubeFace`)
-   — all while the overlay is still transparent, because the overlay is
-   in a workspace capture whenever it is opaque. A face that cannot be
-   captured stays blank.
+   its own capture, one after another (`CubePlan`,
+   `AfterCapture::CubeFace`) — all while the overlay is still
+   transparent, because the overlay is in a workspace capture whenever
+   it is opaque. A face that cannot be captured stays blank.
 2. **Up, and the pointer taken.** The cube zooms out from the flat
    screen (`out` 0 → 1); `set_pointer_grab(true)` and one frame.
-3. **The hand.** Motion with a button down turns it (`motion`: the yaw
-   falls as the hand goes right, so the left-hand neighbour comes in;
-   the pitch is bounded by `tilt`). The release snaps to the nearest
-   face and leaves; the wheel turns a face and the cube *stays up*, notch
-   after notch (a notch that lands mid-turn carries on from where the
-   turn was going), and a click — a release during a wheel's turn marks
-   that turn to leave — is what ends the ride; a drag during a wheel's
-   turn takes the cube over the moment the hand has moved past a
-   click's jitter; thirty seconds without a hand (`tick_cube`) and it
-   lets go. Entered with `--drag`,
-   a button is already down: the first motion only records where.
+3. **The hand.** A press holds it. A drag locks to the axis the hand
+   first really moved in (`Axis`: a spin turns the yaw, a roll the
+   pitch), so a long spin with a drifting hand does not wander upward.
+   The wheel turns one side and the cube stays up, a notch that lands
+   mid-turn carrying on from the turn's destination, and it never
+   drops a held button; from a cap it comes back to the ring. A drag's
+   release snaps to the nearest face (`target()`: the nearest side, or
+   past 45° of roll the cap at its upright yaw) and *stays up*; a
+   single click is counted toward a double-click, which — like a
+   second `cube` and thirty idle seconds (`tick_cube`) — `let_go`s:
+   snap to the face in front (`destination()`: a turn in flight keeps
+   where it was going, so a click mid-turn means the side the wheel
+   chose), then back in. A press during a wheel's turn holds the cube,
+   and the hand takes over the moment it has moved past a click's
+   jitter (`CLICK_SLACK`).
 4. **Flat on its choice.** `Stage::Settled`: the daemon does the switch
-   if the face is not the one it came from (`tick_cube`), holds
-   `hold_ms` for the compositor's own workspace animation, and ends —
-   `end_anim` gives the pointer back before the idle frame.
+   if the face is not the one it came from, holds `hold_ms` for the
+   compositor's own workspace animation, and ends — `end_anim` gives
+   the pointer back before the idle frame.
 
-The flat state maps a face to the screen pixel for pixel: the camera
-sits `apothem + FOCAL` back, where the shader's clip arithmetic is the
-identity — that is the seamless zoom out and back in. A cube that
-lands on the face it came from needs no switch, and still ends (the
-first version never called `switched` on that road, and sat there).
+A cube that lands on the face it came from needs no switch, and still
+ends (the first version never called `switched` on that road, and sat
+there). The rigs' first runs also found: a cube up must come down
+before *any* capture (`begin_capture` does), or it is in the picture.
 
 ## The socket API
 

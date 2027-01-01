@@ -3179,8 +3179,8 @@ impl OverlayState {
             if matches!(c.stage, Stage::Up)
                 && now.duration_since(c.last_event) >= Duration::from_secs(c.params.idle_s)
             {
-                log::info!("cube: no hand for {} s — letting go", c.params.idle_s);
-                c.release(now);
+                log::info!("cube: no hand for {} s — selecting the face in front", c.params.idle_s);
+                c.let_go(now);
             }
             (c.stage == Stage::Settled, c.take_switch())
         };
@@ -4128,10 +4128,10 @@ fn sink() -> UnixStream {
 /// screencopy, the other workspaces by their own capture, one after
 /// another, while the overlay is still transparent — and then the cube
 /// starts and the pointer is taken. Asked again while a cube is up, it
-/// lets go where it is.
+/// selects the face in front, as a double-click does.
 fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
     if let Some(core) = state.cube.clone() {
-        core.borrow_mut().release(Instant::now());
+        core.borrow_mut().let_go(Instant::now());
         api::respond(&stream, &api::ok_response("cube-letting-go"));
         return;
     }
