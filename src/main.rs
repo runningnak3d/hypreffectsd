@@ -255,15 +255,30 @@ fn main() -> ExitCode {
             // keybind must still switch when the daemon is down, or
             // when it cannot (a compositor without the effect): one
             // try, then the compositor's own focus.
-            let Some(target) = args.get(1) else {
-                eprintln!("usage: hypreffectsd workspace <m+1|m-1|previous_per_monitor|N|name>");
+            // `--move`: the focused window goes to the destination and
+            // the view follows (SUPER+SHIFT+N).
+            let (follow, rest) = match args.get(1).map(String::as_str) {
+                Some("--move") => (true, &args[2..]),
+                _ => (false, &args[1..]),
+            };
+            let Some(target) = rest.first() else {
+                eprintln!("usage: hypreffectsd workspace [--move] <m+1|m-1|previous_per_monitor|N|name>");
                 return ExitCode::FAILURE;
             };
-            let req = json!({"cmd": "workspace", "target": target});
+            let mut req = json!({"cmd": "workspace", "target": target});
+            if follow {
+                req["move"] = json!(true);
+            }
             if let Some(code) = api::try_client(&req) {
                 return ExitCode::from(code as u8);
             }
             eprintln!("hypreffectsd: not running — switching the plain way");
+            if follow {
+                // The window goes first, as the bind means it to.
+                if let Ok(w) = adapter().focused_window() {
+                    let _ = adapter().move_window(&w.address, target);
+                }
+            }
             let ok = adapter().focus_workspace(target).is_ok();
             ExitCode::from(!ok as u8)
         }

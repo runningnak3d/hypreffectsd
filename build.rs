@@ -10,12 +10,18 @@
 
 #[path = "build/bmw.rs"]
 mod bmw;
+#[path = "build/smoke.rs"]
+mod smoke;
+#[path = "build/rotation.rs"]
+mod rotation;
 
 fn main() {
     // The Burn-My-Windows port: OUT_DIR/bmw.rs + one WGSL module per
     // effect, compiled from the vendored GLSL (see build/bmw.rs).
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     bmw::build(&out_dir);
+    smoke::build(&out_dir);
+    rotation::build(&out_dir);
 
     println!("cargo:rerun-if-changed=shaders");
 

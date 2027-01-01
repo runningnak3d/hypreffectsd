@@ -27,6 +27,38 @@ pub const DEFAULT_SLIDE_MS: u64 = 350;
 /// hyprimate's rotation length (the setting Brian had for it).
 pub const DEFAULT_ROTATION_MS: u64 = 600;
 
+/// How long a holding sheet waits for its transition before the chain
+/// gives up on it (the view still switches).
+pub const HOLD_BACKSTOP: Duration = Duration::from_secs(1);
+
+/// The old view, up as a sheet and waiting: the move-and-follow chain
+/// puts it up before the compositor moves the window, so the reflow the
+/// window leaves behind is never on screen, and the transition replaces
+/// it once the destination's scene is in. Nothing replaces it within
+/// `HOLD_BACKSTOP` and the chain is abandoned (see `hold_switch`).
+pub struct HoldAnim {
+    texture: wgpu::Texture,
+    rect: [f32; 4],
+}
+
+impl HoldAnim {
+    pub fn new(texture: wgpu::Texture, rect: [f32; 4]) -> Self {
+        HoldAnim { texture, rect }
+    }
+}
+
+impl Animation for HoldAnim {
+    fn duration(&self) -> Duration {
+        HOLD_BACKSTOP
+    }
+
+    fn frame<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, _elapsed: Duration) -> bool {
+        ops.push(DrawOp::Clear([0.0; 4]));
+        ops.push(DrawOp::Texture { texture: &self.texture, rect: self.rect, alpha: 1.0 });
+        true
+    }
+}
+
 /// hyprimate's rotation: the old view swings out as the new swings in,
 /// both walls of one prism whose axis is two screens below it
 /// (`resources/hyprimate/rotation.frag`). Needs the destination's

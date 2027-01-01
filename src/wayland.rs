@@ -439,7 +439,15 @@ enum AfterCapture {
     /// The old view leaves the screen (see `begin_workspace`). With
     /// `source`, this capture is the destination's scene for an effect
     /// that needs it, and `source` is the old view's texture.
-    Workspace { target: String, from: String, effect: String, source: Option<u64> },
+    Workspace {
+        target: String,
+        from: String,
+        effect: String,
+        source: Option<u64>,
+        /// A move-and-follow on its first pass: the window that goes to
+        /// the destination under the old view's sheet.
+        moving: Option<String>,
+    },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
     /// A morph action: hide the windows, let the compositor move them,
@@ -475,6 +483,9 @@ pub(crate) struct OverlayState {
     ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
     /// Every workspace the compositor told us of, by display name.
     ext_workspaces: Vec<(ExtWorkspaceHandleV1, Option<String>)>,
+    /// A holding sheet is up for a move-and-follow, and this is where
+    /// the view must still go if nothing replaces the sheet.
+    hold_switch: Option<String>,
     /// What the capture session in flight has said of its buffer.
     capture_session_size: Option<(u32, u32)>,
     capture_session_format: Option<wl_shm::Format>,
@@ -745,6 +756,7 @@ impl OverlayState {
             copy_capture_manager,
             ext_workspace_manager,
             ext_workspaces: Vec::new(),
+            hold_switch: None,
             capture_session_size: None,
             capture_session_format: None,
             surface,
@@ -1243,6 +1255,8 @@ impl OverlayState {
     // more present for the swapchain to absorb.
     fn end_anim(&mut self, clear: bool) -> Option<UnixStream> {
         self.anim = None;
+        // Whoever abandons a holding sheet reads `hold_switch` first.
+        self.hold_switch = None;
         let storm_ws = self.storm_ws.take();
         self.storm_ws_emptied = false;
         self.run_pending_unhide();
@@ -1675,10 +1689,14 @@ impl OverlayState {
                     self.drag = Drag::Watch(None);
                 }
             }
-            Some(AfterCapture::Workspace { target, from, effect, source }) => {
-                if let Err(e) = self.begin_workspace(&pending, &target, &from, &effect, source) {
+            Some(AfterCapture::Workspace { target, from, effect, source, moving }) => {
+                if let Err(e) = self.begin_workspace(&pending, &target, &from, &effect, source, moving) {
                     log::warn!("workspace: {e}");
                     self.textures.remove(&pending.tex_id);
+                    // A sheet put up for the move comes down: the view
+                    // is about to switch the plain way.
+                    self.hold_switch = None;
+                    drop(self.stop_anim());
                     // A routed switch switches, whatever became of its
                     // transition.
                     if let Err(e2) = self.compositor.focus_workspace(&target) {
@@ -1710,6 +1728,12 @@ impl OverlayState {
             b.destroy();
         }
         self.after_capture = None;
+        // A move-and-follow's sheet, waiting on this capture: abandoned,
+        // and the view still follows the window.
+        if let Some(target) = self.hold_switch.take() {
+            drop(self.stop_anim());
+            let _ = self.compositor.focus_workspace(&target);
+        }
     }
 
     // -- lifecycle chains (close / stash / open) --------------------------
@@ -2478,6 +2502,7 @@ impl OverlayState {
 
     /// The capture of the view has landed: it goes up as a sheet, the
     /// switch happens under it, and the sheet leaves the screen.
+    #[allow(clippy::too_many_arguments)]
     fn begin_workspace(
         &mut self,
         pending: &PendingCapture,
@@ -2485,6 +2510,7 @@ impl OverlayState {
         from: &str,
         effect: &str,
         source: Option<u64>,
+        moving: Option<String>,
     ) -> Result<(), String> {
         let texture = self
             .textures
@@ -2493,6 +2519,26 @@ impl OverlayState {
             .ok_or("capture tex missing")?;
         let (bw, bh) = self.buffer_size();
         let rect = [0.0, 0.0, bw as f32, bh as f32];
+        // A move-and-follow, first pass: the old view goes up as a sheet
+        // now, window in it, and the window leaves under the sheet — the
+        // reflow it leaves behind is never on screen. The sheet waits for
+        // the transition to replace it (`hold_switch` is the way out).
+        if let (Some(address), None) = (moving, source) {
+            let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+            self.hold_switch = Some(target.to_string());
+            self.begin_anim(
+                Box::new(crate::anim::workspace::HoldAnim::new(texture.clone(), rect)),
+                notify,
+            )?;
+            match workspace_target_name(target, from) {
+                Some(dest) => {
+                    if let Err(e) = self.compositor.move_window(&address, &dest) {
+                        log::warn!("workspace: the window did not move ({e}); switching anyway");
+                    }
+                }
+                None => log::info!("workspace: {target} names no workspace to move the window to; switching alone"),
+            }
+        }
         // The direction, where the target says it; else learned after
         // the switch.
         let dir = Arc::new(AtomicI32::new(workspace_direction(target, from, None)));
@@ -2516,6 +2562,7 @@ impl OverlayState {
                     from: from.to_string(),
                     effect: effect.to_string(),
                     source: Some(pending.tex_id),
+                    moving: None,
                 };
                 if self.begin_workspace_capture(&name, notify).is_ok() && self.pending.is_some() {
                     self.after_capture = Some(plan);
@@ -2607,6 +2654,18 @@ impl OverlayState {
             .fold(bh as f32, f32::min);
         let (y0, y1) = (top.round().clamp(0.0, bh as f32) as u32, bottom.round().clamp(0.0, bh as f32) as u32);
         (y1 > y0).then_some((y0, y1))
+    }
+
+    /// The switch with no transition — every fallback's road: the
+    /// window that follows (if any) goes first, silently, then the view.
+    fn switch_plain(&mut self, target: &str, moving: Option<&str>) -> Result<(), String> {
+        let from = self.compositor.view_workspace().unwrap_or_default();
+        if let (Some(address), Some(dest)) = (moving, workspace_target_name(target, &from))
+            && let Err(e) = self.compositor.move_window(address, &dest)
+        {
+            log::warn!("workspace: the window did not move ({e}); switching anyway");
+        }
+        self.compositor.focus_workspace(target)
     }
 
     /// Preview: a close effect over the window, nothing closed. The
@@ -3176,12 +3235,17 @@ pub fn run_session(
         state.run_pending_unhide();
 
         // Animation finished? (Its lifecycle tail runs in stop_anim.)
-        if state
-            .anim_deadline()
-            .is_some_and(|deadline| deadline <= Instant::now())
-            && let Some(s) = state.stop_anim()
-        {
-            api::respond(&s, &api::done_response());
+        if state.anim_deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            // A holding sheet nobody replaced in time (the destination's
+            // scene never came) is abandoned: the view still follows
+            // the window.
+            if let Some(target) = state.hold_switch.take() {
+                log::warn!("workspace: the sheet for {target} was not replaced in time — switching the plain way");
+                drop(state.stop_anim());
+                let _ = state.compositor.focus_workspace(&target);
+            } else if let Some(s) = state.stop_anim() {
+                api::respond(&s, &api::done_response());
+            }
         }
 
         // Capture stalled?
@@ -3365,14 +3429,26 @@ fn workspace_direction(target: &str, from: &str, to: Option<&str>) -> i32 {
 
 /// A workspace switch, routed: capture the view, then switch under the
 /// sheet. The transition is the daemon's to lose — the switch is not.
-fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String) {
+fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String, follow: bool) {
+    // A move-and-follow: the focused window goes to the destination
+    // before the view does. Learned now, before anything moves.
+    let moving = match follow {
+        true => match state.compositor.focused_window() {
+            Ok(w) => Some(w.address),
+            Err(e) => {
+                log::warn!("workspace: no window to move ({e}); switching alone");
+                None
+            }
+        },
+        false => None,
+    };
     // A transition still young: switch, and let the sheet in flight
     // stand for this one too (the scroll wheel).
     if let Some(t) = state.workspace_started
         && t.elapsed() < Duration::from_millis(250)
     {
         log::info!("workspace: {target} asked for in flight — switching without a transition");
-        match state.compositor.focus_workspace(&target) {
+        match state.switch_plain(&target, moving.as_deref()) {
             Ok(()) => api::respond(&stream, &api::ok_response("switched-in-flight")),
             Err(e) => api::respond(&stream, &api::err_response(&e)),
         }
@@ -3386,13 +3462,13 @@ fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String)
         Ok(w) => w,
         Err(e) => {
             // Nothing to learn the direction from; still switch.
-            let _ = state.compositor.focus_workspace(&target);
+            let _ = state.switch_plain(&target, moving.as_deref());
             api::respond(&stream, &api::err_response(&e));
             return;
         }
     };
     let Some(rect) = state.output_rect else {
-        let _ = state.compositor.focus_workspace(&target);
+        let _ = state.switch_plain(&target, moving.as_deref());
         api::respond(&stream, &api::ok_response("switched-no-output"));
         return;
     };
@@ -3411,10 +3487,10 @@ fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String)
                 "slide".to_string()
             }
         };
-        state.after_capture = Some(AfterCapture::Workspace { target, from, effect, source: None });
+        state.after_capture = Some(AfterCapture::Workspace { target, from, effect, source: None, moving });
     } else {
         // The client was answered; the switch still happens.
-        let _ = state.compositor.focus_workspace(&target);
+        let _ = state.switch_plain(&target, moving.as_deref());
     }
 }
 
@@ -3493,7 +3569,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 log::warn!("puddle rejected: {e}");
             }
         }
-        api::Request::Workspace { target } => route_workspace(state, stream, target),
+        api::Request::Workspace { target, follow } => route_workspace(state, stream, target, follow),
         api::Request::Capture { rect, toplevel, workspace } => {
             if let Some(name) = workspace {
                 if let Err(e) = state.begin_workspace_capture(&name, stream) {

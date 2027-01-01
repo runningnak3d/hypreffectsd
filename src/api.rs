@@ -173,7 +173,13 @@ pub enum Request {
     /// switch under the sheet, animate the old view out. `target` is
     /// what the keybind would have focused (`m+1`, `m-1`,
     /// `previous_per_monitor`, a number, a name).
-    Workspace { target: String },
+    Workspace {
+        target: String,
+        /// A move-and-follow (`workspace --move`): the focused window
+        /// goes to the destination first, under the old view's sheet.
+        #[serde(default, rename = "move")]
+        follow: bool,
+    },
     /// Morph: float/unfloat the focused window under a glide.
     Float {
         #[serde(default)]
