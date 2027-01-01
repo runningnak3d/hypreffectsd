@@ -202,10 +202,11 @@ impl CubeCore {
         matches!(self.stage, Stage::Entering { .. } | Stage::Up)
     }
 
-    /// A button went down on the cube.
+    /// A button went down on the cube. During a wheel's turn too: the
+    /// hand may take over from where the wheel was going.
     pub fn press(&mut self, now: Instant) {
         self.last_event = now;
-        if self.stage == Stage::Up {
+        if self.stage == Stage::Up || matches!(self.stage, Stage::Snapping { .. }) {
             self.holding = true;
         }
     }
@@ -223,27 +224,42 @@ impl CubeCore {
         self.pitch = (self.pitch + dy * per_px).clamp(-self.tilt_max(), self.tilt_max());
     }
 
-    /// The hand let go: to the nearest face, and back in.
+    /// The hand let go. From rest, or while still zooming out: to the
+    /// nearest face, and back in. While a wheel's turn is in flight:
+    /// finish the turn, then back in — a click is how the wheel's ride
+    /// ends.
     pub fn release(&mut self, now: Instant) {
         self.last_event = now;
-        if !self.hand_may_turn() {
-            return;
-        }
         self.holding = false;
-        let step = self.step();
-        self.snap_to((self.yaw / step).round() * step, now, true);
+        match self.stage {
+            Stage::Entering { .. } | Stage::Up => {
+                let step = self.step();
+                self.snap_to((self.yaw / step).round() * step, now, true);
+            }
+            Stage::Snapping { .. } => {
+                let Stage::Snapping { ref mut leave, .. } = self.stage else { unreachable!() };
+                *leave = true;
+            }
+            _ => {}
+        }
     }
 
-    /// The wheel: one face on (`next`) or back, and back in.
+    /// The wheel: one face on (`next`) or back, and the cube stays up —
+    /// notch after notch — until a click lets it go. A notch that lands
+    /// while a turn is still in flight carries on from where that turn
+    /// was going, so a quick flick of the wheel is not eaten by the
+    /// snap.
     pub fn wheel(&mut self, next: bool, now: Instant) {
         self.last_event = now;
-        if !self.hand_may_turn() {
-            return;
-        }
-        self.holding = false;
         let step = self.step();
-        let base = (self.yaw / step).round() * step;
-        self.snap_to(if next { base + step } else { base - step }, now, true);
+        let base = match self.stage {
+            Stage::Entering { .. } | Stage::Up => (self.yaw / step).round() * step,
+            Stage::Snapping { to_yaw, leave: false, .. } => to_yaw,
+            _ => return,
+        };
+        // The wheel ends a drag: the button's release then lets go.
+        self.holding = false;
+        self.snap_to(if next { base + step } else { base - step }, now, false);
     }
 
     fn snap_to(&mut self, to_yaw: f32, now: Instant, leave: bool) {
@@ -449,13 +465,44 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_steps_from_the_face_it_rests_on() {
+    fn the_wheel_steps_from_the_face_it_rests_on_and_stays_up() {
         let mut c = core(4, 0.0);
         c.stage = Stage::Up;
         let now = Instant::now();
         c.wheel(true, now);
-        let Stage::Snapping { to_yaw, .. } = c.stage else { panic!("not snapping") };
+        let Stage::Snapping { to_yaw, leave, .. } = c.stage else { panic!("not snapping") };
         assert!((to_yaw - c.step()).abs() < 1e-4, "wheel down is the next workspace");
+        assert!(!leave, "and the cube stays up for the next notch, or a click");
+    }
+
+    #[test]
+    fn a_flick_of_the_wheel_is_not_eaten_by_the_snap() {
+        let mut c = core(4, 0.0);
+        c.stage = Stage::Up;
+        let now = Instant::now();
+        c.wheel(true, now);
+        c.wheel(true, now + Duration::from_millis(40));
+        let Stage::Snapping { to_yaw, .. } = c.stage else { panic!("not snapping") };
+        assert!((to_yaw - 2.0 * c.step()).abs() < 1e-4, "two notches in flight are two faces");
+    }
+
+    #[test]
+    fn a_click_ends_the_wheels_ride() {
+        let mut c = core(4, 0.0);
+        c.stage = Stage::Up;
+        let now = Instant::now();
+        c.wheel(true, now);
+        c.press(now + Duration::from_millis(50));
+        c.release(now + Duration::from_millis(80));
+        let Stage::Snapping { to_yaw, leave, .. } = c.stage else { panic!("not snapping") };
+        assert!(leave, "the turn finishes, and then the cube goes back in");
+        assert!((to_yaw - c.step()).abs() < 1e-4, "on the face the wheel chose");
+        // The turn lands; the cube leaves.
+        assert!(c.advance(now + Duration::from_millis(400)));
+        assert!(matches!(c.stage, Stage::Leaving { .. }));
+        assert!(c.advance(now + Duration::from_millis(900)));
+        assert_eq!(c.stage, Stage::Settled);
+        assert_eq!(c.take_switch().as_deref(), Some("2"), "the next workspace");
     }
 
     #[test]

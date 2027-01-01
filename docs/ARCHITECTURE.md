@@ -442,8 +442,11 @@ which feeds it.
 3. **The hand.** Motion with a button down turns it (`motion`: the yaw
    falls as the hand goes right, so the left-hand neighbour comes in;
    the pitch is bounded by `tilt`). The release snaps to the nearest
-   face and leaves; the wheel steps a face and leaves; eight seconds
-   without a hand (`tick_cube`) and it lets go. Entered with `--drag`,
+   face and leaves; the wheel turns a face and the cube *stays up*, notch
+   after notch (a notch that lands mid-turn carries on from where the
+   turn was going), and a click — a release during a wheel's turn marks
+   that turn to leave — is what ends the ride; eight seconds without a
+   hand (`tick_cube`) and it lets go. Entered with `--drag`,
    a button is already down: the first motion only records where.
 4. **Flat on its choice.** `Stage::Settled`: the daemon does the switch
    if the face is not the one it came from (`tick_cube`), holds

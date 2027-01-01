@@ -359,10 +359,12 @@ The press raises the monitor's workspaces as the faces of a prism
 around a vertical axis, the drag turns it (pull right and the neighbour
 on the left comes in), a vertical drag tips it to show its caps, and
 letting go snaps it to the nearest face and zooms back in *there*: the
-switch happens under it, exactly as a routed transition's does. The
-wheel steps one face. A bare `hypreffectsd cube` raises it to be
-dragged with a plain left button; asked again while up, it lets go
-where it is.
+switch happens under it, exactly as a routed transition's does. **The
+wheel turns it one face and it stays up** — notch after notch, a notch
+that lands mid-turn carrying on from where the turn was going — until
+a click says "this one" and it goes back in there. A bare `hypreffectsd
+cube` raises it to be dragged with a plain left button; asked again
+while up, it lets go where it is.
 
 The look is hyprimate's cube's — its focal length, the bluish light on
 a face, the colours of its caps, `zoom` and `tilt` as parameters — but
