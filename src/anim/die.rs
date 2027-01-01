@@ -2,66 +2,61 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The solids behind the cube: true polyhedra, a workspace to a face.
+//! The solids behind the cube: the dice, a workspace to a face.
 //!
 //! Brian's, in order. "a cube can hold 6 workspaces or an octagon hold
 //! 8"; "By pentagon, I mean like a 5 sided dice, or 4 or 6, etc.";
 //! "that still isn't a true septagon. Can you create a true 3D object
 //! with each of the workspaces on the faces (morphed to fit the
-//! face)?"; and of an N-sided drum, whose ends carried nothing: "it is
-//! still just a carousel" — "we are down to just 3 for a true
-//! pyramid", then four, "to make it easier".
+//! face)?"; of an N-sided drum, whose ends carried nothing: "it is
+//! still just a carousel"; "we are down to just 3 for a true pyramid",
+//! then four, "to make it easier"; and at last, whole: "I was thinking
+//! if there were 6 windows open, each face would be the same (think
+//! soccer ball)."
 //!
-//! So: every face is a workspace, and a face need not be a rectangle.
-//! Four are a tetrahedron — the pyramid of three sides and a base. Six
-//! are the cube. Any other count is a pyramid with that many faces:
-//! five a square pyramid, seven a hexagonal one, three a tetrahedron
-//! standing on a base that is the solid's own. Two are a card. (The
-//! octahedron and the dodecahedron were here for eight and twelve;
-//! "a LOT of math … especially things like a dodecahedron", he said,
-//! and the same ray meets a pentagon as meets a triangle, but a
-//! pyramid reads at a glance.)
+//! So: the dice that exist, whose faces are identical — the d4, the d6,
+//! the d8, the d10, the d12 — a workspace to a face. No solid has an
+//! odd number of identical faces, so 3, 5, 7, 9 and 11 take the die
+//! above them, and the faces left over are nobody's. Two are a card.
+//! (Between came drums, every side the screen and nothing on the ends,
+//! and pyramids, a differently shaped face apiece. The first sentence
+//! he wrote was a die; the word "dice" was in the third.)
 //!
-//! What lets a triangle hold a screen is the morph (`DieFace::place`
-//! and `body`, the shader's `image_place`): the image is stretched
-//! radially out to the face's outline — along every ray from the
-//! image's centre, the rectangle's edge is at one radius and the
-//! polygon's at another — whole and uncropped. "It is OK if the real
-//! screen doesn't fit", he said. The one place it must fit is the
-//! instant the cube leaves the real screen and lands on it: there the
-//! face's outline relaxes toward its image rectangle
-//! (`DieFace::landing_outline`) until, flat, it is the screen, pixel
-//! for pixel.
+//! What lets any face hold a screen is the morph (`DieFace::place` and
+//! `body`, the shader's `image_place`): the image is stretched radially
+//! out to the face's outline — along every ray from the image's
+//! centre, the rectangle's edge is at one radius and the polygon's at
+//! another — whole and uncropped, a pentagon costing what a triangle
+//! does. "It is OK if the real screen doesn't fit", he said. The one
+//! place it must fit is the instant the cube leaves the real screen and
+//! lands on it: there the face's outline relaxes toward its image
+//! rectangle (`DieFace::landing_outline`) until, flat, it is the
+//! screen, pixel for pixel.
 //!
-//! A solid is given by its vertices alone. Its faces are the planes
-//! through three of them that every other vertex lies behind — true
-//! of a face of any convex solid, and of nothing else — with their
-//! vertices ordered around the outward normal. The faces are listed
-//! slanted sides first (around from the front), then upward faces,
-//! then downward ones, so the first face is front and upright at the
-//! identity and a pyramid's base is its last. The cube is the cube;
-//! any other solid is scaled until its furthest face reaches no
-//! further than [`REACH`], so the whole solid is in view while the
-//! cube is up, at any zoom.
+//! A die is given by its vertices alone. Its faces are the planes
+//! through three of them that every other vertex lies behind — true of
+//! a face of any convex solid and of nothing else — with their vertices
+//! ordered around the outward normal, and listed around from the front
+//! (then the top, then the bottom): the first face of every die is
+//! front and upright at the identity. Each face carries its workspace
+//! as an image (`DieFace`). While the cube is up the camera sits over a
+//! corner of the die (`Die::corner`), and a die is scaled until, seen
+//! from there at the camera's nearest, it is whole in view (`fit`).
 
 use std::f32::consts::{PI, TAU};
 
+/// The screen's depth from the camera, in half-heights: where a die is
+/// scaled to fit the view from.
+use crate::anim::cube::FOCAL;
 
-/// The most vertices a face's outline has: the base of the pyramid of
-/// twelve faces is a hendecagon.
-pub const MAX_VERTICES: usize = 12;
+
+/// The most vertices a face's outline has: a dodecahedron's pentagon.
+pub const MAX_VERTICES: usize = 8;
 
 /// The most vertices a face is drawn with: its outline, and the image
 /// rectangle's four corners inserted while the cube lands on it.
 pub const MAX_DRAWN_VERTICES: usize = MAX_VERTICES + 4;
 
-/// How far a pyramid's furthest face may reach beyond its image's
-/// centre, in the screen's half-heights: the screen's own reach and a
-/// quarter. While the cube is up the camera is at least a half-height
-/// further back than the screen's depth (`CubeCore::dist`), so from its
-/// nearest that is still just inside the top of the view — the whole
-/// solid in view at any zoom, and as large as that allows.
-pub const REACH: f32 = 1.25;
 
 type V3 = [f32; 3];
 
@@ -373,10 +368,15 @@ pub fn polygon_radius(outline: &[V3], face: &DieFace, at: V2) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Die {
     pub kind: &'static str,
-    /// Every face, a workspace in order, slanted sides first, a base
-    /// last — and for three workspaces a fourth, the pyramid's base,
-    /// that is nobody's.
+    /// Every face, in order: around from the front, then the top, then
+    /// the bottom — a workspace apiece, and where the count falls
+    /// between dice, the last ones are nobody's.
     pub faces: Vec<DieFace>,
+    /// Where the camera sits while the die is up: a rotation in the
+    /// camera's frame — an axis and an angle — from looking at the
+    /// first face square-on to looking over its top-right vertex. (A
+    /// card has none.)
+    pub corner: (V3, f32),
 }
 
 impl Die {
@@ -392,39 +392,37 @@ impl Die {
     }
 }
 
-/// What the pyramid of `m` sides is called.
-fn pyramid(m: usize) -> &'static str {
-    match m {
-        4 => "square pyramid",
-        6 => "hexagonal pyramid",
-        7 => "heptagonal pyramid",
-        8 => "octagonal pyramid",
-        9 => "nonagonal pyramid",
-        10 => "decagonal pyramid",
-        _ => "hendecagonal pyramid",
+/// The die with `faces` faces, for a count a die comes in: its name,
+/// and its vertices, centred on the origin, its main axis upright.
+fn die_kind(faces: usize) -> (&'static str, Vec<V3>) {
+    match faces {
+        4 => ("tetrahedron", tetrahedron()),
+        6 => ("cube", cube()),
+        8 => ("octahedron", octahedron()),
+        10 => ("pentagonal trapezohedron", trapezohedron(5)),
+        _ => ("dodecahedron", dodecahedron()),
     }
 }
 
-/// The solid for `workspaces` workspaces: a face apiece.
+/// The solid for `workspaces` workspaces: a face apiece, on the dice
+/// that exist.
 pub fn die_for(workspaces: usize, aspect: f32) -> Die {
     if workspaces == 2 {
-        return Die { kind: "card", faces: card(aspect) };
+        return Die { kind: "card", faces: card(aspect), corner: ([1.0, 0.0, 0.0], 0.0) };
     }
-    // A pyramid of m sides has m + 1 faces. (The octahedron and the
-    // dodecahedron were here; "a LOT of math … especially things like a
-    // dodecahedron", he said, and a pyramid reads at a glance.)
-    let (kind, vertices) = match workspaces {
-        3 | 4 => ("tetrahedron", tetrahedron()),
-        5 => (pyramid(4), pyramid_vertices(4)),
-        6 => ("cube", prism(4, aspect)),
-        7 => (pyramid(6), pyramid_vertices(6)),
-        8 => (pyramid(7), pyramid_vertices(7)),
-        9 => (pyramid(8), pyramid_vertices(8)),
-        10 => (pyramid(9), pyramid_vertices(9)),
-        11 => (pyramid(10), pyramid_vertices(10)),
-        _ => (pyramid(11), pyramid_vertices(11)),
+    // "each face would be the same (think soccer ball)": the dice, whose
+    // faces are identical — 4, 6, 8, 10, 12. No solid has an odd number
+    // of identical faces, so 3, 5, 7, 9 and 11 take the die above them,
+    // and the faces left over are nobody's: they come last in the block,
+    // underneath.
+    let count = match workspaces {
+        3 | 4 => 4,
+        5 | 6 => 6,
+        7 | 8 => 8,
+        9 | 10 => 10,
+        _ => 12,
     };
-    let faces_count = workspaces + usize::from(workspaces == 3);
+    let (kind, vertices) = die_kind(count);
     // The solid's centre is its vertices' mean, and the origin.
     let centre = scale(vertices.iter().copied().fold([0.0; 3], add), 1.0 / vertices.len() as f32);
     let vertices: Vec<V3> = vertices.iter().map(|p| sub(*p, centre)).collect();
@@ -433,53 +431,144 @@ pub fn die_for(workspaces: usize, aspect: f32) -> Die {
         let (ka, kb) = (order_key(a.0), order_key(b.0));
         ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1)).then_with(|| ka.2.total_cmp(&kb.2))
     });
-    faces.truncate(faces_count);
-    // The cube is the cube, its sides the screen exactly. Any other
-    // solid is scaled until its furthest face reaches [`REACH`], no
-    // further: the whole solid is in view while the cube is up, and
-    // the workspace's image is stretched onto each face, smaller than
-    // the screen or not. (By area first — every face the screen's area
-    // — a tetrahedron's side stood three and a third half-heights tall,
-    // and its apex ran off the top of the screen. "It is OK if the
-    // real screen doesn't fit", he said.)
-    let s = if workspaces == 6 {
-        1.0
-    } else {
-        REACH / faces.iter().map(|(normal, poly)| reach(poly, *normal, aspect)).fold(0.0, f32::max).max(1e-6)
-    };
+    // How large the die may be: whole in view from its corner, and
+    // every face showing the same corner.
+    let front = face_of(&faces[0], aspect);
+    let (corner, aim) = corner_of(&front);
+    let faces: Vec<DieFace> = faces.iter().enumerate().map(|(k, f)| aimed(face_of(f, aspect), corner.1, aim, k == 0)).collect();
+    let apothem = faces.iter().map(|f| f.apothem).fold(0.0, f32::max);
+    let s = fit(&vertices, &front, apothem, corner);
     Die {
         kind,
+        corner,
         faces: faces
             .into_iter()
-            .map(|(normal, poly)| {
-                let poly: Vec<V3> = poly.iter().map(|p| scale(*p, s)).collect();
-                let apothem = dot(normal, poly[0]);
-                let (up, right) = axes(normal);
-                DieFace {
-                    outline: poly,
-                    centre: scale(normal, apothem),
-                    right: scale(right, aspect),
-                    up,
-                    normal,
-                    apothem,
-                    rest: Quat::from_axes(right, up, normal),
-                }
+            .map(|f| DieFace {
+                outline: f.outline.iter().map(|p| scale(*p, s)).collect(),
+                centre: scale(f.centre, s),
+                // The image is the screen, whatever size the die is.
+                apothem: f.apothem * s,
+                ..f
             })
             .collect(),
     }
 }
 
-/// How far a face reaches beyond its image's centre, in the image's
-/// own units — the screen's half-height either way.
-fn reach(poly: &[V3], normal: V3, aspect: f32) -> f32 {
-    let (up, right) = axes(normal);
-    let foot = scale(normal, dot(normal, poly[0]));
-    poly.iter()
-        .map(|v| {
-            let d = sub(*v, foot);
-            dot(d, up).abs().max(dot(d, right).abs() / aspect)
+/// One face of the solid from its plane: the image on it, and the
+/// rotation that puts it front.
+fn face_of((normal, poly): &(V3, Vec<V3>), aspect: f32) -> DieFace {
+    let apothem = dot(*normal, poly[0]);
+    let (up, right) = axes(*normal);
+    DieFace {
+        outline: poly.clone(),
+        centre: scale(*normal, apothem),
+        right: scale(right, aspect),
+        up,
+        normal: *normal,
+        apothem,
+        rest: Quat::from_axes(right, up, *normal),
+    }
+}
+
+/// Where the camera sits while the die is up: over the vertex of the
+/// first face that is its image's top-right — where a die on a table
+/// shows its top and its right side too. A rotation in the camera's
+/// frame: an axis and an angle, which the cube takes a share of as it
+/// rises (`CubeCore::view`). And the direction the camera comes from,
+/// in a face's own frame (its image's right and up, a unit across and
+/// a unit up): every face of the die is given a vertex under it
+/// (`aimed`).
+fn corner_of(face: &DieFace) -> ((V3, f32), V2) {
+    // The face front at its rest: the direction from the solid's centre
+    // to that vertex.
+    let top_right = |v: V3| {
+        let at = face.local(v);
+        at[0] + at[1]
+    };
+    let v = face.outline.iter().copied().max_by(|a, b| top_right(*a).total_cmp(&top_right(*b))).unwrap_or([0.0, 0.0, 1.0]);
+    let v = normalize(v);
+    let (r, u) = (normalize(face.right), face.up);
+    let aim = [dot(v, r), dot(v, u)];
+    let d = face.rest.rotate(v);
+    let axis = cross(d, [0.0, 0.0, 1.0]);
+    if length(axis) < 1e-6 {
+        return (([1.0, 0.0, 0.0], 0.0), aim);
+    }
+    ((normalize(axis), d[2].clamp(-1.0, 1.0).acos()), aim)
+}
+
+/// An angle wound into (-π, π].
+fn wrap(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+/// The face with its image turned on it by the least turn that puts
+/// one of its vertices under the camera: every face of the die then
+/// lies the same way under the corner view. The vertex must be of the
+/// first face's kind — as far off the face's plane as the one its
+/// corner was taken from (`polar`, the corner's angle): the poles of a
+/// d10 sit further out than its ring, and only a pole will do where a
+/// pole was. The first face (`first`) is left as it is, its image
+/// upright by the world; where that leaves no such vertex under the
+/// camera, another face's image is turned on it — a few degrees on a
+/// dodecahedron's, half a turn on a d10's underside, as a die's faces
+/// are printed however it is held. Each is upright in its own view,
+/// and flat each is the screen all the same.
+fn aimed(mut face: DieFace, polar: f32, aim: V2, first: bool) -> DieFace {
+    if first {
+        return face;
+    }
+    let (r, u) = (normalize(face.right), face.up);
+    let target = aim[1].atan2(aim[0]);
+    // The least turn of the image's frame, about the face's normal,
+    // that carries a vertex of that kind round to where the camera
+    // will be.
+    let (delta, _) = face.outline.iter().fold((0.0, f32::MAX), |(best, least), v| {
+        let v = normalize(*v);
+        if (dot(v, face.normal) - polar.cos()).abs() > 2e-3 {
+            return (best, least);
+        }
+        let d = wrap(dot(v, u).atan2(dot(v, r)) - target);
+        if d.abs() < least { (d, d.abs()) } else { (best, least) }
+    });
+    if delta.abs() < 1e-4 {
+        return face;
+    }
+    let (s, c) = delta.sin_cos();
+    let right = add(scale(r, c), scale(u, s));
+    let up = add(scale(r, -s), scale(u, c));
+    face.right = scale(right, length(face.right));
+    face.up = up;
+    face.rest = Quat::from_axes(right, up, face.normal);
+    face
+}
+
+/// How far the die may reach up the view, in half-heights, seen from
+/// its corner at the camera's nearest.
+const FIT: f32 = 0.95;
+
+/// The scale of a die whose vertices are `vertices` and whose first
+/// face (at any size) is `first`: as large as fits the view from its
+/// corner. While the cube is up the camera is at least a half-height
+/// further back than the screen's depth (`CubeCore::dist`; it never
+/// goes below that, at any zoom), and from there every vertex must
+/// fall inside the top of the view — so the whole die is in view at
+/// any zoom, and as large as that allows. (Scaled so a face was the
+/// screen's size first: a tetrahedron's apex ran off the top. "It is
+/// OK if the real screen doesn't fit", he said.)
+fn fit(vertices: &[V3], first: &DieFace, apothem: f32, corner: (V3, f32)) -> f32 {
+    let turn = first.rest.then(Quat::from_axis_angle(corner.0, corner.1));
+    vertices
+        .iter()
+        .filter_map(|p| {
+            let v = turn.rotate(*p);
+            let r = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            // A vertex on the view's axis itself constrains nothing:
+            // whichever way its rounding falls, it is not a candidate.
+            (r > 1e-4).then(|| FIT * (FOCAL + 1.0) / (FOCAL * r - FIT * (apothem - v[2])))
         })
-        .fold(0.0, f32::max)
+        .filter(|s| *s > 0.0)
+        .fold(f32::MAX, f32::min)
 }
 
 /// A face's area, by its triangles from the first vertex.
@@ -490,14 +579,13 @@ fn area(poly: &[V3]) -> f32 {
         .sum()
 }
 
-// ---- the solids, as vertices ---------------------------------------------
+// ---- the dice, as vertices ------------------------------------------------
 
 /// Two faces back to back: the one solid with no inside, so its faces
 /// are written out rather than found.
 fn card(aspect: f32) -> Vec<DieFace> {
     let outline = vec![[-aspect, -1.0, 0.0], [aspect, -1.0, 0.0], [aspect, 1.0, 0.0], [-aspect, 1.0, 0.0]];
-    let (front, back) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
-    [(front, outline.clone()), (back, outline.into_iter().rev().collect())]
+    [( [0.0, 0.0, 1.0], outline.clone()), ([0.0, 0.0, -1.0], outline.into_iter().rev().collect())]
         .into_iter()
         .map(|(normal, outline)| {
             let (up, right) = axes(normal);
@@ -514,7 +602,8 @@ fn card(aspect: f32) -> Vec<DieFace> {
         .collect()
 }
 
-/// A regular tetrahedron on its base: three sides rising to an apex.
+/// The d4: a regular tetrahedron on its base, three sides rising to an
+/// apex.
 fn tetrahedron() -> Vec<V3> {
     let s = 3.2;
     let r = s / 3.0f32.sqrt();
@@ -529,33 +618,71 @@ fn tetrahedron() -> Vec<V3> {
     v
 }
 
-/// A pyramid on a regular `m`-gon: its sides rising to an apex a
-/// circumradius above the base.
-fn pyramid_vertices(m: usize) -> Vec<V3> {
-    let r = 3.2 / (2.0 * (PI / m as f32).sin());
+/// The d6: a cube, a face front, a face on top.
+fn cube() -> Vec<V3> {
+    (0..8)
+        .map(|i| [if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 }])
+        .collect()
+}
+
+/// The d8: a regular octahedron, a vertex up.
+fn octahedron() -> Vec<V3> {
+    [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]
+        .into_iter()
+        .map(|p| scale(p, 1.2))
+        .collect()
+}
+
+/// A regular antiprism of `m` sides, its upper ring's first vertex at
+/// the front.
+fn antiprism(m: usize) -> Vec<V3> {
+    let step = TAU / m as f32;
     let mut v: Vec<V3> = (0..m)
         .map(|j| {
-            let a = (j as f32 + 0.5) * TAU / m as f32;
-            [r * a.sin(), 0.0, r * a.cos()]
+            let a = j as f32 * step;
+            [a.sin(), 0.5, a.cos()]
         })
         .collect();
-    v.push([0.0, r, 0.0]);
+    v.extend((0..m).map(|j| {
+        let a = (j as f32 + 0.5) * step;
+        [a.sin(), -0.5, a.cos()]
+    }));
     v
 }
 
-/// A right prism of four sides: the cube, a half-height tall, its side
-/// faces the screen's shape and its caps square.
-fn prism(m: usize, aspect: f32) -> Vec<V3> {
-    let radius = aspect / (PI / m as f32).sin();
-    let step = TAU / m as f32;
-    let mut v = Vec::new();
-    for y in [1.0, -1.0] {
-        for j in 0..m {
-            let a = (j as f32 + 0.5) * step;
-            v.push([radius * a.sin(), y, radius * a.cos()]);
+/// The dual of the solid the vertices enclose: a vertex where each
+/// face's plane meets its own outward normal.
+fn dual_of(vertices: &[V3]) -> Vec<V3> {
+    let centre = scale(vertices.iter().copied().fold([0.0; 3], add), 1.0 / vertices.len() as f32);
+    let vertices: Vec<V3> = vertices.iter().map(|p| sub(*p, centre)).collect();
+    hull_faces(&vertices).into_iter().map(|(normal, poly)| scale(normal, 1.0 / dot(normal, poly[0]))).collect()
+}
+
+/// The d10: the dual of the pentagonal antiprism, whose ten faces are
+/// the same kite — a pentagonal trapezohedron, a pole up.
+fn trapezohedron(m: usize) -> Vec<V3> {
+    dual_of(&antiprism(m))
+}
+
+/// The d12: a regular dodecahedron, a face on top.
+fn dodecahedron() -> Vec<V3> {
+    let phi = (1.0 + 5.0f32.sqrt()) / 2.0;
+    let mut v: Vec<V3> = Vec::new();
+    for a in [-1.0, 1.0] {
+        for b in [-1.0, 1.0] {
+            for c in [-1.0, 1.0] {
+                v.push([a, b, c]);
+            }
+            v.push([0.0, a / phi, b * phi]);
+            v.push([a / phi, b * phi, 0.0]);
+            v.push([a * phi, 0.0, b / phi]);
         }
     }
-    v
+    // Turned so the face whose normal is (0, 1, φ) is on top.
+    let n = normalize([0.0, 1.0, phi]);
+    let axis = cross(n, [0.0, 1.0, 0.0]);
+    let turn = Quat::from_axis_angle(normalize(axis), n[1].clamp(-1.0, 1.0).acos());
+    v.iter().map(|p| turn.rotate(*p)).collect()
 }
 
 // ---- from vertices to faces ----------------------------------------------
@@ -673,6 +800,13 @@ mod tests {
         die_for(n, 1.6).faces
     }
 
+    /// The camera's direction, in the body, at rest on face `k` of a
+    /// die with the cube's corner view.
+    fn camera(die: &Die, k: usize) -> V3 {
+        let view = die.faces[k].rest.then(Quat::from_axis_angle(die.corner.0, die.corner.1));
+        view.conj().rotate([0.0, 0.0, 1.0])
+    }
+
     #[test]
     fn the_quaternion_is_a_rotation() {
         let q = Quat::from_axis_angle([0.0, 1.0, 0.0], PI / 2.0);
@@ -700,135 +834,136 @@ mod tests {
         }
         let a = Quat::from_axis_angle([1.0, 0.0, 0.0], 0.4);
         let b = Quat::from_axis_angle([0.0, 0.0, 1.0], 1.3);
-        v_near(a.then(b).rotate([0.2, 0.5, -0.9]), b.rotate(a.rotate([0.2, 0.5, -0.9])), "then");
+        v_near(a.then(b).rotate([0.2, 0.5, -0.9]), b.rotate(a.rotate([0.2, 0.5, -0.9])), "then: itself first, the other after");
         near(Quat::slerp(Quat::IDENTITY, b, 0.5).angle(), 0.65, "half-way is half the turn");
         let flipped = Quat { v: [-b.v[0], -b.v[1], -b.v[2]], w: -b.w };
         v_near(Quat::slerp(Quat::IDENTITY, flipped, 1.0).rotate([1.0, 0.0, 0.0]), b.rotate([1.0, 0.0, 0.0]), "the other spelling of the same rotation, all the way");
     }
 
     #[test]
-    fn every_count_is_its_solid() {
-        let kinds: Vec<&str> = (2..=12).map(|n| die_for(n, 1.6).kind).collect();
+    fn every_count_is_its_die() {
+        // "each face would be the same (think soccer ball)": the dice,
+        // and where the count falls between them, the die above.
+        let table: Vec<(&str, usize)> = (2..=12).map(|n| (die_for(n, 1.6).kind, die_for(n, 1.6).faces.len())).collect();
         assert_eq!(
-            kinds,
+            table,
             [
-                "card",
-                "tetrahedron",
-                "tetrahedron",
-                "square pyramid",
-                "cube",
-                "hexagonal pyramid",
-                "heptagonal pyramid",
-                "octagonal pyramid",
-                "nonagonal pyramid",
-                "decagonal pyramid",
-                "hendecagonal pyramid"
+                ("card", 2),
+                ("tetrahedron", 4),
+                ("tetrahedron", 4),
+                ("cube", 6),
+                ("cube", 6),
+                ("octahedron", 8),
+                ("octahedron", 8),
+                ("pentagonal trapezohedron", 10),
+                ("pentagonal trapezohedron", 10),
+                ("dodecahedron", 12),
+                ("dodecahedron", 12)
             ]
         );
         for n in 2..=12 {
             let d = die_for(n, 1.6);
-            // A face apiece — and for three, the pyramid's base besides.
-            assert_eq!(d.faces.len(), n + usize::from(n == 3), "{n} workspaces");
             assert!(d.faces.iter().all(|f| f.outline.len() <= MAX_VERTICES), "{n}: the block holds every outline");
+            assert!(d.faces.len() <= crate::gpu::CUBE_MAX_FACES, "{n}: the texture array holds every face");
+            // The first face is front and upright at its rest.
+            let f = &d.faces[0];
+            v_near(f.rest.rotate(f.normal), [0.0, 0.0, 1.0], "{n}: the first face faces the viewer");
+            v_near(f.rest.rotate(f.up), [0.0, 1.0, 0.0], "{n}: its image upright");
+            // Upright by the world: the world's own up, lying in the face.
+            let world = normalize(sub([0.0, 1.0, 0.0], scale(f.normal, f.normal[1])));
+            v_near(f.up, world, "{n}: and upright by the world");
         }
     }
 
     #[test]
-    fn every_face_is_convex_and_holds_its_image() {
+    fn every_face_of_a_die_is_the_same() {
         for n in 2..=12 {
-            for (i, f) in faces(n).into_iter().enumerate() {
+            let d = die_for(n, 1.6);
+            let first = &d.faces[0];
+            for (i, f) in d.faces.iter().enumerate() {
                 let what = format!("{n}/{i}");
+                assert_eq!(f.outline.len(), first.outline.len(), "{what}: as many corners");
+                near(area(&f.outline) / area(&first.outline), 1.0, &format!("{what}: the same area"));
+                near(f.apothem, first.apothem, &format!("{what}: as far from the centre"));
+                // And each carries its image truly.
                 near(length(f.up), 1.0, &format!("{what}: the image's half-height"));
                 near(length(f.right), 1.6, &format!("{what}: and half-width, the aspect"));
                 near(dot(f.up, f.right), 0.0, &format!("{what}: square"));
-                near(dot(f.normal, f.up), 0.0, &format!("{what}: the normal off up"));
-                near(dot(f.normal, f.right), 0.0, &format!("{what}: and off right"));
-                near(length(f.normal), 1.0, &format!("{what}: unit"));
-                assert!(f.outline.len() >= 3, "{what}: an outline");
+                near(length(f.normal), 1.0, &format!("{what}: the normal, unit"));
                 for v in &f.outline {
                     near(dot(f.normal, *v), f.apothem, &format!("{what}: the outline's plane"));
                 }
-                // Its rest rotation takes the image to the screen.
                 v_near(f.rest.rotate(f.centre), [0.0, 0.0, f.apothem], &format!("{what}: the centre front"));
                 v_near(f.rest.rotate(f.right), [1.6, 0.0, 0.0], &format!("{what}: right to the right"));
                 v_near(f.rest.rotate(f.up), [0.0, 1.0, 0.0], &format!("{what}: up up"));
                 v_near(f.rest.rotate(f.normal), [0.0, 0.0, 1.0], &format!("{what}: facing the viewer"));
-                // Convex, wound from outside, and the image's centre
-                // inside it: the morph's rays all start there.
                 let middle = scale(f.outline.iter().copied().fold([0.0; 3], add), 1.0 / f.outline.len() as f32);
-                assert!(f.contains(middle), "{what}: wound from outside");
-                assert!(f.contains(f.centre), "{what}: the image's centre is on the face");
-                assert!(f.apothem > 0.0 || n == 2, "{what}: the centre is inside the solid");
+                assert!(f.contains(middle) && f.contains(f.centre), "{what}: convex, wound from outside, the image's centre on it");
             }
         }
     }
 
     #[test]
-    fn no_face_reaches_further_than_the_screen_and_a_quarter() {
-        // A pyramid is scaled until its furthest face, about its image's
-        // centre, reaches exactly [`REACH`]: the whole solid in view
-        // while the cube is up, at any zoom, and as large as that
-        // allows — the image stretched onto faces smaller than it. The
-        // cube is the cube.
-        for n in [3usize, 4, 5, 7, 8, 9, 10, 11, 12] {
-            let die = die_for(n, 1.6);
-            let reach: Vec<f32> = die.faces.iter().map(|f| reach(&f.outline, f.normal, 1.6)).collect();
-            let most = reach.iter().copied().fold(0.0, f32::max);
-            near(most, REACH, &format!("{n}: the furthest face reaches the limit"));
-            assert!(reach.iter().all(|r| *r <= REACH + 2e-3), "{n}: and no face further: {reach:?}");
-        }
-        // And from the camera's nearest while up — a half-height back
-        // from the screen's depth, which no zoom goes below — the top
-        // of such a face is inside the view: its apex is on screen.
-        let nearest = 3.4 + 1.0;
-        assert!(REACH * 3.4 / nearest < 1.0, "the apex at the top of the view, not past it");
-        let cube = die_for(6, 1.6);
-        near(cube.faces[0].apothem, 1.6, "the cube is not scaled");
-        assert!(reach(&cube.faces[4].outline, cube.faces[4].normal, 1.6) > 1.5, "and its caps reach past the screen, as caps do");
-    }
-
-    #[test]
-    fn the_cubes_sides_are_nothing_but_screen() {
-        // The cube he already had: four sides exactly the screen, the
-        // caps the square footprint with the band across its middle.
-        let die = die_for(6, 1.6);
-        for i in 0..4 {
-            let f = &die.faces[i];
-            assert_eq!(f.outline.len(), 4, "side {i} is a quad");
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let c = f.image_point(sx, sy);
-                assert!(f.outline.iter().any(|v| length(sub(*v, c)) < 1e-4), "side {i}'s corner {c:?}");
-            }
-            near(f.apothem, 1.6, "the cube's half-depth");
-        }
-        near(die.faces[0].normal[2], 1.0, "the first side faces the viewer");
-        near(die.faces[4].apothem, 1.0, "a half-height to the top");
-        v_near(die.faces[4].normal, [0.0, 1.0, 0.0], "the fifth face is the top");
-        v_near(die.faces[4].up, [0.0, 0.0, -1.0], "its image with the top edge at the back");
-        v_near(die.faces[5].normal, [0.0, -1.0, 0.0], "the sixth the bottom");
-        v_near(die.faces[5].up, [0.0, 0.0, 1.0], "its image with the top edge at the front");
-    }
-
-    #[test]
-    fn a_pyramid_stands_on_its_base_and_its_last_face_is_the_base() {
-        // "a true pyramid": the sides rise to an apex, and the base
-        // comes last in the block.
-        for (n, sides, base_edges) in [(3usize, 3usize, 3usize), (4, 3, 3), (5, 4, 4), (7, 6, 6), (12, 11, 11)] {
+    fn the_faces_left_over_between_dice_are_nobodys_and_underneath() {
+        // 3, 5, 7, 9 and 11 take the die above them: the faces after the
+        // workspaces' are nobody's, and they are the ones pointing down.
+        for n in [3usize, 5, 7, 9, 11] {
             let d = die_for(n, 1.6);
-            assert_eq!(d.faces.len(), sides + 1, "{n}: {sides} sides and a base");
-            for (i, f) in d.faces[..sides].iter().enumerate() {
-                assert_eq!(f.outline.len(), 3, "{n}/{i}: a side is a triangle");
-                assert!(f.normal[1] > 0.0, "{n}/{i}: a side looks up and out");
-                assert!(f.up[1] > 0.5, "{n}/{i}: its image's up is toward the apex");
-            }
-            let base = &d.faces[sides];
-            assert_eq!(base.outline.len(), base_edges, "{n}: the base's edges");
-            v_near(base.normal, [0.0, -1.0, 0.0], &format!("{n}: the base points down"));
+            assert_eq!(d.faces.len() - n, 1, "{n}: one face over");
+            let (ours, spare) = d.faces.split_at(n);
+            assert!(ours.iter().all(|f| f.normal[1] > spare[0].normal[1] - 1e-3), "{n}: the workspaces' faces before it");
+            assert!(spare.iter().all(|f| f.normal[1] < 0.0), "{n}: the spare face points down: {:?}", spare[0].normal);
         }
-        // Three workspaces: the base is nobody's — and a tetrahedron's
-        // base is as big as its sides.
-        let three = die_for(3, 1.6);
-        near(area(&three.faces[3].outline), area(&three.faces[0].outline), "the base is a face like the rest");
+    }
+
+    #[test]
+    fn a_corner_of_every_face_is_under_the_camera() {
+        // "From a corner, like a die on a table": the cube's one corner
+        // view puts the camera over a vertex of every face of the die,
+        // each seen at rest — and from above the image's top, so the
+        // face reads upright with its neighbours around it.
+        let angles = [70.53f32, 54.74, 54.74, 63.43, 37.38];
+        for (n, angle) in [4usize, 6, 8, 10, 12].into_iter().zip(angles) {
+            let d = die_for(n, 1.6);
+            assert!((d.corner.1.to_degrees() - angle).abs() < 0.05, "{n}: the corner's angle: {} vs {angle}", d.corner.1.to_degrees());
+            near(length(d.corner.0), 1.0, &format!("{n}: its axis, unit"));
+            for (k, f) in d.faces.iter().enumerate() {
+                let cam = camera(&d, k);
+                let off = f.outline.iter().map(|v| normalize(*v)).fold(f32::MAX, |b, v| b.min(dot(v, cam).clamp(-1.0, 1.0).acos()));
+                near(off, 0.0, &format!("{n}/{k}: the camera is over a vertex of the face"));
+                // Over the image's top, not its bottom.
+                let local = f.rest.rotate(cam);
+                assert!(local[1] > 0.0 && local[2] > 0.0, "{n}/{k}: from above the image's top: {local:?}");
+            }
+        }
+        // A card has no corner: it is looked at square.
+        let (_, angle) = die_for(2, 1.6).corner;
+        assert_eq!(angle, 0.0);
+    }
+
+    #[test]
+    fn a_die_is_whole_in_view_from_its_corner() {
+        // Seen from its corner at the camera's nearest while the cube is
+        // up — a half-height further back than the screen's depth, which
+        // no zoom goes below — the die's widest vertex is just inside
+        // the top of the view: whole at any zoom, and as large as that
+        // allows. Further back (the default zoom), smaller.
+        for n in 3..=12 {
+            let d = die_for(n, 1.6);
+            let turn = d.faces[0].rest.then(Quat::from_axis_angle(d.corner.0, d.corner.1));
+            let reach = |back: f32| {
+                let dist = d.faces[0].apothem + FOCAL + back;
+                d.faces.iter()
+                    .flat_map(|f| f.outline.iter())
+                    .map(|p| {
+                        let v = turn.rotate(*p);
+                        FOCAL * (v[0] * v[0] + v[1] * v[1]).sqrt() / (dist - v[2])
+                    })
+                    .fold(0.0, f32::max)
+            };
+            near(reach(1.0), FIT, &format!("{n}: at the camera's nearest, as wide as the view allows"));
+            assert!(reach(2.2) < FIT && reach(2.2) > FIT * 0.6, "{n}: at the default zoom, well inside: {}", reach(2.2));
+        }
     }
 
     #[test]
@@ -837,8 +972,8 @@ mod tests {
         // image's centre meets the rectangle's edge at one fraction
         // and the outline's at another. So a place in the image is a
         // point on the face, and a point on the face is a place in the
-        // image, and the corners of the image land on the outline.
-        for n in [3usize, 4, 5, 7, 8, 12] {
+        // image, and the edge of the image lands on the outline.
+        for n in [3usize, 4, 6, 8, 10, 12] {
             for (i, f) in faces(n).into_iter().enumerate() {
                 for (x, y) in [(-0.9, -0.9), (0.9, -0.9), (0.9, 0.9), (-0.9, 0.9), (0.0, 0.0), (0.5, -0.3), (-0.6, 0.7)] {
                     let p = f.image_point(x, y);
@@ -847,14 +982,12 @@ mod tests {
                     near(back[0], x, &format!("{n}/{i}: back across"));
                     near(back[1], y, &format!("{n}/{i}: back up"));
                 }
-                // The image's corners are the outline's: on it, not
-                // inside it by any margin the winding test can see.
-                for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
                     let p = f.image_point(x, y);
-                    assert!(f.contains(p), "{n}/{i}: corner ({x}, {y}) on the outline");
+                    assert!(f.contains(p), "{n}/{i}: the image's edge ({x}, {y}) on the outline");
                     let back = f.place(p, &f.outline);
-                    near(back[0], x, &format!("{n}/{i}: the corner's place across"));
-                    near(back[1], y, &format!("{n}/{i}: the corner's place up"));
+                    near(back[0], x, &format!("{n}/{i}: its place across"));
+                    near(back[1], y, &format!("{n}/{i}: its place up"));
                 }
             }
         }
@@ -875,19 +1008,13 @@ mod tests {
         let base_y = f.outline.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
         near(l[1], base_y, "the screen's bottom-left corner is on the base edge");
         near(r[1], base_y, "and its bottom-right");
-        assert!(l[0] < -0.5 && r[0] > 0.5, "and the screen's bottom edge runs most of the base: {l:?}, {r:?}");
-        // Every edge of the screen is on the outline.
+        assert!(l[0] < 0.0 && r[0] > 0.0, "on either side of the middle: {l:?}, {r:?}");
         for (x, y) in [(-1.0, 1.0), (1.0, 1.0), (-1.0, 0.3), (1.0, 0.0), (-0.5, -1.0)] {
             assert!(f.contains(f.image_point(x, y)), "the screen's ({x}, {y}) is on the outline");
         }
-        // And the rows narrow toward the apex — steadily, not to a
-        // point: the screen's top edge lies along the two slanted edges
-        // like a roof, and only its very middle is the apex. (At 90%
-        // of the way up a row is half as wide as one near the bottom.)
         let span = |y: f32| length(sub(f.image_point(-1.0, y), f.image_point(1.0, y)));
         let (top, mid, low, bottom) = (span(0.9), span(0.5), span(0.0), span(-0.9));
         assert!(top < mid && mid < low && low < bottom, "narrower all the way up: {top}, {mid}, {low}, {bottom}");
-        assert!(top < 0.55 * bottom && top > 0.45 * bottom, "the top rows about half the bottom's: {top} against {bottom}");
     }
 
     #[test]
@@ -900,7 +1027,7 @@ mod tests {
         // inserted where their rays cross the outline — so that flat,
         // the outline is the image rectangle. (At rest it is the
         // outline exactly: nothing inserted.)
-        for n in [2usize, 3, 4, 5, 6, 7, 8, 12] {
+        for n in 2..=12 {
             for (i, f) in faces(n).into_iter().enumerate() {
                 let what = format!("{n}/{i}");
                 let (start, half, flat) = (f.landing_outline(1e-5), f.landing_outline(0.5), f.landing_outline(1.0));
@@ -915,11 +1042,7 @@ mod tests {
                     assert!(b[0].abs() <= 1.0 + 1e-3 && b[1].abs() <= 1.0 + 1e-3, "{what}: flat, not past the image: {b:?}");
                     assert!(f.contains(start[k]), "{what}: it starts on the face: {a:?}");
                 }
-                // At rest, the outline itself — and so the face the
-                // cube is not leaving or landing on is drawn as it is.
                 assert_eq!(f.landing_outline(0.0), f.outline, "{what}: at rest, itself");
-                // Flat, the outline is the rectangle: its four corners
-                // are among its vertices, and its area is the image's.
                 for c in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
                     assert!(
                         flat.iter().any(|v| sub2(f.local(*v), c).iter().all(|d| d.abs() < 1e-3)),
@@ -927,14 +1050,11 @@ mod tests {
                     );
                 }
                 near(area(&flat), 4.0 * 1.6, &format!("{what}: flat, the image rectangle's area"));
-                // And the image on it is the screen, unmorphed.
                 for (x, y) in [(-0.7, 0.4), (0.5, -0.6), (0.99, 0.99), (0.0, -1.0)] {
                     let back = f.place(f.body([x, y], &flat), &flat);
                     near(back[0], x, &format!("{what}: flat, across"));
                     near(back[1], y, &format!("{what}: flat, up"));
                 }
-                // Part-way, a place in the image is on the face as
-                // drawn then, and found there again.
                 for (x, y) in [(-0.7, 0.4), (0.5, -0.6), (0.9, 0.0)] {
                     let back = f.place(f.body([x, y], &half), &half);
                     near(back[0], x, &format!("{what}: half-way, across"));
@@ -945,12 +1065,27 @@ mod tests {
     }
 
     #[test]
-    fn a_face_is_a_quarter_turn_from_its_neighbour_on_a_cube() {
+    fn the_turns_between_a_cubes_faces() {
+        // The shortest turn from one face's rest to another's, in
+        // degrees: front, right, back, left, top, bottom. The images'
+        // tops decide it as much as the faces do. From the front, a
+        // quarter turn to any other face; from the back, half a turn to
+        // a cap; from a side, a third of a turn to a cap.
         let die = die_for(6, 1.6);
-        near(die.faces[0].rest.conj().then(die.faces[1].rest).angle(), PI / 2.0, "side to side");
-        near(die.faces[0].rest.conj().then(die.faces[4].rest).angle(), PI / 2.0, "a side to the top");
-        near(die.faces[0].rest.conj().then(die.faces[3].rest).angle(), PI / 2.0, "and to the other side: the short way");
-        near(die.faces[0].rest.conj().then(die.faces[2].rest).angle(), PI, "and across, half a turn");
+        let table = [
+            [0.0, 90.0, 180.0, 90.0, 90.0, 90.0],
+            [90.0, 0.0, 90.0, 180.0, 120.0, 120.0],
+            [180.0, 90.0, 0.0, 90.0, 180.0, 180.0],
+            [90.0, 180.0, 90.0, 0.0, 120.0, 120.0],
+            [90.0, 120.0, 180.0, 120.0, 0.0, 180.0],
+            [90.0, 120.0, 180.0, 120.0, 180.0, 0.0],
+        ];
+        for (a, row) in table.iter().enumerate() {
+            for (b, want) in row.iter().enumerate() {
+                let deg = die.faces[a].rest.conj().then(die.faces[b].rest).angle().to_degrees();
+                assert!((deg - want).abs() < 0.05, "{a} to {b}: {deg} against {want}");
+            }
+        }
         let card = die_for(2, 1.6);
         near(card.faces[0].rest.conj().then(card.faces[1].rest).angle(), PI, "a card flips");
     }

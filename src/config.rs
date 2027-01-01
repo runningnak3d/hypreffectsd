@@ -181,10 +181,11 @@ impl Default for RotationParams {
 pub struct CubeParamsConfig {
     /// How far back the camera goes when the cube is up, 0..1.
     pub zoom: f64,
-    /// How far above the solid the camera sits while the cube is up,
-    /// in degrees. It rises with the zoom-out and gives way when you
-    /// roll onto a cap.
-    pub tilt: f64,
+    /// How far toward the corner of the die the camera sits while the
+    /// cube is up, 0..1. 1 is over the corner, as a die on a table: the
+    /// face it would land on and its neighbours around it. It rises
+    /// with the zoom-out and gives way as it lands.
+    pub corner: f64,
     /// Pixels of a drag that turn the cube one side, or roll it a
     /// quarter turn onto its top or bottom.
     pub px_per_face: f64,
@@ -212,7 +213,7 @@ impl Default for CubeParamsConfig {
         let p = crate::anim::cube::CubeParams::default();
         CubeParamsConfig {
             zoom: p.zoom as f64,
-            tilt: p.tilt_deg as f64,
+            corner: p.corner as f64,
             px_per_face: p.px_per_face as f64,
             enter_ms: p.enter_ms,
             snap_ms: p.snap_ms,
@@ -228,7 +229,7 @@ impl From<CubeParamsConfig> for crate::anim::cube::CubeParams {
     fn from(c: CubeParamsConfig) -> Self {
         crate::anim::cube::CubeParams {
             zoom: c.zoom as f32,
-            tilt_deg: c.tilt as f32,
+            corner: c.corner as f32,
             px_per_face: c.px_per_face as f32,
             enter_ms: c.enter_ms,
             snap_ms: c.snap_ms,
@@ -395,26 +396,29 @@ impl Config {
             blur = 0.0\n\n\
             [cube]\n\
             # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
-            # on the faces of a die — one a face, any face turnable to\n\
-            # the front — whose shape is made from their count: four a\n\
-            # tetrahedron, five a pyramid, six the cube, eight an\n\
-            # octahedron, and so on. SUPER+Q in cube space closes the\n\
-            # window under the pointer, on its face, and a workspace\n\
-            # that empties goes: the solid re-forms around what is left.\n\
-            # The faces are the workspaces with something on them (and\n\
-            # the one you are on). zoom: how far back the camera goes,\n\
-            # 0..1. tilt: how far above the solid it sits while the\n\
-            # cube is up, in degrees — without it a prism of screens\n\
-            # is a rotating rectangle, its shape only in its top.\n\
-            # px_per_face: a drag that long turns it one side, or rolls\n\
-            # it a quarter turn. The wheel steps and the cube stays up; a drag's\n\
-            # release snaps to the nearest face and stays; a double-click\n\
-            # selects. idle_s: seconds without input before it selects\n\
-            # the face in front by itself. live: while the cube is up,\n\
-            # the faces on screen show their windows as they are now;\n\
-            # only what changes is copied.\n\
+            # on the faces of a die, every face the same — four a\n\
+            # tetrahedron, six a cube, eight an octahedron, ten a\n\
+            # pentagonal trapezohedron, twelve a dodecahedron, and\n\
+            # between them the die above with a face to spare — each\n\
+            # face its workspace stretched to fit it, any face turnable\n\
+            # to the front. SUPER+Q in cube space closes the window\n\
+            # under the pointer, on its face, and a workspace that\n\
+            # empties goes: the solid re-forms around what is left. The\n\
+            # faces are the workspaces with something on them (and the\n\
+            # one you are on). zoom: how far back the camera goes, 0..1.\n\
+            # corner: how far toward the corner of the die the camera\n\
+            # sits while the cube is up, 0..1 — over the corner, as a die\n\
+            # on a table, the face it would land on and its neighbours\n\
+            # around it; square-on, a cube is a rectangle with a lid.\n\
+            # px_per_face: a drag that long turns it one face. The wheel\n\
+            # steps and the cube stays up; a drag's release snaps to the\n\
+            # nearest face and stays; a double-click selects. idle_s:\n\
+            # seconds without input before it selects the face in front\n\
+            # by itself. live: while the cube is up, the faces on screen\n\
+            # show their windows as they are now; only what changes is\n\
+            # copied.\n\
             zoom = 0.5\n\
-            tilt = 20.0\n\
+            corner = 1.0\n\
             px_per_face = 360.0\n\
             enter_ms = 350\n\
             snap_ms = 300\n\

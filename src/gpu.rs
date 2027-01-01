@@ -179,9 +179,12 @@ pub struct FaceUniforms {
 pub struct CubeUniforms {
     /// The orientation's x, y, z; the camera's distance.
     pub view: [f32; 4],
-    /// The orientation's w; the seat; the band's aspect; the faces'
+    /// The orientation's w; spare; the band's aspect; the faces'
     /// brightness.
     pub frame: [f32; 4],
+    /// The camera's corner view (`CubeCore::seat`): a quaternion, its
+    /// vector and its scalar.
+    pub seat: [f32; 4],
     /// The band's share of the surface's height, its centre in clip
     /// space, and the rows of a capture a face shows.
     pub band: [f32; 4],
@@ -191,7 +194,7 @@ pub struct CubeUniforms {
 }
 
 /// How many bytes the cube's block takes.
-pub const CUBE_UNIFORM_SIZE: u64 = (16 * (4 + CUBE_MAX_FACES * (4 + CUBE_MAX_VERTICES))) as u64;
+pub const CUBE_UNIFORM_SIZE: u64 = (16 * (5 + CUBE_MAX_FACES * (4 + CUBE_MAX_VERTICES))) as u64;
 
 /// The vertices a face is drawn with: its outline as triangles about
 /// the image's centre in a triangle list, three a triangle — one an
@@ -2539,7 +2542,6 @@ mod shader_tests {
     }
 
     #[test]
-    #[test]
     fn cube_shader_parses() {
         let source = include_str!("../shaders/cube.wgsl");
         let module = naga::front::wgsl::parse_str(source).expect("cube.wgsl parse error");
@@ -2597,6 +2599,31 @@ mod shader_tests {
         println!("tidal.wgsl OK");
     }
 
+}
+
+#[cfg(test)]
+mod cube_block {
+    use super::{CUBE_MAX_FACES, CUBE_MAX_VERTICES};
+
+    /// The shader's block is written in literals; the Rust block's is
+    /// written in constants. They are one block: a slot added to one
+    /// and not the other is a pipeline that will not validate — on a
+    /// screen, "RenderPipeline … is invalid" every frame. (The headless
+    /// GPU test catches it too, in a paragraph; this says it in a line.)
+    #[test]
+    fn the_shaders_block_is_the_rust_blocks_size() {
+        let shader = include_str!("../shaders/cube.wgsl");
+        for (what, literal) in [
+            ("a face's outline slots", format!("outline: array<vec4<f32>, {CUBE_MAX_VERTICES}>,")),
+            ("the faces", format!("faces: array<Face, {CUBE_MAX_FACES}>,")),
+            ("the texture array", format!("binding_array<texture_2d<f32>, {CUBE_MAX_FACES}>")),
+        ] {
+            assert!(shader.contains(&literal), "{what}: the shader says something other than {literal}");
+        }
+        // And the block's own vectors, before the faces: view, frame,
+        // seat, band, count.
+        assert_eq!(super::CUBE_UNIFORM_SIZE, 16 * (5 + CUBE_MAX_FACES * (4 + CUBE_MAX_VERTICES)) as u64);
+    }
 }
 
 #[cfg(test)]
@@ -2696,7 +2723,7 @@ mod cube_gpu {
         uniforms: &wgpu::Buffer,
         n: usize,
         turn: Quat,
-        tilt: f32,
+        corner: f32,
         out: f32,
     ) -> Vec<u8> {
         let textures: Vec<wgpu::Texture> = (0..CUBE_MAX_FACES)
@@ -2741,7 +2768,7 @@ mod cube_gpu {
                 texture: Some(textures[i].clone()),
             })
             .collect();
-        let params = CubeParams { tilt_deg: tilt, ..CubeParams::default() };
+        let params = CubeParams { corner, ..CubeParams::default() };
         let mut core = CubeCore::new(faces, 0, params, 1.6, None, [W, W], false, now);
         core.stage = if out < 1.0 { Stage::Settled } else { Stage::Up };
         core.out = out;
@@ -2882,62 +2909,44 @@ mod cube_gpu {
         let (assets, uniforms) = cube_pipeline(&device, &sampler, wgpu::TextureFormat::Bgra8Unorm);
         assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
 
-        // The cube, at rest on a side, from the seat.
-        let pixels = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 20.0, 1.0);
-        let all = px(&pixels).collect::<Vec<_>>();
-        assert_eq!(all[0].3, 255, "the background instance went down first, opaque");
-        assert!(all[0].2 < 20 && all[0].0 < 30, "and it is black, not a face: {:?}", all[0]);
-        let (red, die) = counted(&all);
-        eprintln!("the cube:\n{}", map(&pixels));
-        assert!(red > 200, "the cube's faces show their scenes ({red} red pixels)");
-        assert_eq!(die, 0, "no face on screen is the die's colour");
-        // Above the front side, from the seat: the top cap, its image
-        // filling it — red where the band would have left a dark strip.
-        let (x, y) = (W as usize / 2, W as usize / 4);
-        let top = all[y * W as usize + x];
-        assert!(top.2 > 120, "the cap's image fills the cap while the cube is up: {top:?}");
-
-        // A tetrahedron, at rest on a side, from the seat: "a true
-        // pyramid". Its front is a triangle, narrow at the apex and
-        // wide at the base — and no face on screen is the die's
-        // colour: every face is a workspace's, its image filling it.
-        let up = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 1.0);
-        let all = px(&up).collect::<Vec<_>>();
-        eprintln!("a tetrahedron:\n{}", map(&up));
-        let (red, die) = counted(&all);
-        assert!(red > 150 && red < W as usize * W as usize, "the tetrahedron's faces show their scenes ({red} red pixels)");
-        assert_eq!(die, 0, "no face on screen is the die's colour");
-        let rows = row_widths(&all);
-        let first = rows.iter().position(|r| *r > 0).expect("a face on screen");
-        let widest = rows.iter().enumerate().max_by_key(|(_, w)| **w).expect("a row").0;
-        assert!(widest > first + 12, "narrow at the top, wide at the bottom: first row {first}, widest {widest}");
-        assert!(rows[first] * 3 <= rows[widest], "an apex, not an edge: {} pixels at the top, {} at the widest", rows[first], rows[widest]);
-        assert!(rows[first..=widest].windows(2).all(|w| w[0] <= w[1] + 1), "every row as wide as the last, to the widest: {rows:?}");
-        let up_red = red;
-
-        // The same tetrahedron flat on that side: the face is the
-        // screen, pixel for pixel — every pixel of the frame. (The
-        // cube leaves from the real screen and lands on it.)
-        let flat = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 0.0);
-        let all = px(&flat).collect::<Vec<_>>();
-        let (red, die) = counted(&all);
-        eprintln!("a tetrahedron, flat:\n{}", map(&flat));
-        assert_eq!((red, die), (W as usize * W as usize, 0), "flat, the whole frame is the screen: {red} red, {die} the die's");
-
-        for (n, name, turn) in [(5, "a square pyramid", Quat::IDENTITY), (7, "a hexagonal pyramid", Quat::IDENTITY), (7, "a hexagonal pyramid, turned", Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5))] {
-            let p = frame(&device, &queue, &assets, &uniforms, n, turn, 20.0, 1.0);
-            let all = px(&p).collect::<Vec<_>>();
-            eprintln!("{name}:\n{}", map(&p));
+        // Every die, at rest on a face, from its corner: "like a die on
+        // a table" — the face it would land on and its identical
+        // neighbours around it, every face its workspace's image, and
+        // none of the die's colour on screen (the face to spare that an
+        // odd count leaves is underneath).
+        for (n, name) in [(3, "a d4, a face to spare"), (4, "a d4"), (5, "a d6, a face to spare"), (6, "a d6"), (7, "a d8, a face to spare"), (8, "a d8"), (9, "a d10, a face to spare"), (10, "a d10"), (11, "a d12, a face to spare"), (12, "a d12")] {
+            let up = frame(&device, &queue, &assets, &uniforms, n, Quat::IDENTITY, 1.0, 1.0);
+            let all = px(&up).collect::<Vec<_>>();
+            eprintln!("{name}:\n{}", map(&up));
+            assert_eq!(all[0].3, 255, "{name}: the background instance went down first, opaque");
+            assert!(all[0].2 < 20 && all[0].0 < 30, "{name}: and it is black, not a face: {:?}", all[0]);
             let (red, die) = counted(&all);
-            assert!(red > 80 && red < W as usize * W as usize, "{name}: its faces show their scenes ({red} red pixels)");
+            let rows = row_widths(&all);
+            let widest = rows.iter().max().copied().unwrap_or(0);
+            assert!(red > 100 && red < W as usize * W as usize, "{name}: its faces show their scenes ({red} red pixels)");
             assert_eq!(die, 0, "{name}: no face on screen is the die's colour");
+            assert!(rows[W as usize / 2] > 8, "{name}: the die is on the axis, not swung aside: {} pixels on the middle row", rows[W as usize / 2]);
+            assert!(widest < W as usize, "{name}: and whole in view: its widest row {widest} of {W}");
         }
+
+        // Flat on a face — a d4's triangle, a d6's square — the face is
+        // the screen, pixel for pixel: every pixel of the frame. (The
+        // cube leaves from the real screen and lands on it.)
+        for n in [4, 6, 12] {
+            let flat = frame(&device, &queue, &assets, &uniforms, n, Quat::IDENTITY, 1.0, 0.0);
+            let all = px(&flat).collect::<Vec<_>>();
+            let (red, die) = counted(&all);
+            assert_eq!((red, die), (W as usize * W as usize, 0), "a d{n}, flat: the whole frame is the screen: {red} red, {die} the die's");
+        }
+
         // On its way in, half-way: between the two.
-        let half = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 0.5);
+        let up = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 1.0, 1.0);
+        let up_red = px(&up).filter(|p| is_red(*p)).count();
+        let half = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 1.0, 0.5);
         let all = px(&half).collect::<Vec<_>>();
-        eprintln!("a tetrahedron, half-way in:\n{}", map(&half));
+        eprintln!("a d6, half-way in:\n{}", map(&half));
         let (red, die) = counted(&all);
         assert_eq!(die, 0, "no face on screen is the die's colour");
-        assert!(red > up_red && red < W as usize * W as usize, "between the tetrahedron and the screen: {red} red pixels, from {up_red}");
+        assert!(red > up_red && red < W as usize * W as usize, "between the die and the screen: {red} red pixels, from {up_red}");
     }
 }

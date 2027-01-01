@@ -363,22 +363,20 @@ top and on under. Each drag locks to the axis your hand first moved
 in, so a long spin doesn't wander upward as your hand drifts, and a
 release snaps the shortest way to the nearest face.
 
-**The shape is made from the count.** Every face is a workspace, and
-a face need not be a rectangle. **Four workspaces are a tetrahedron** —
-a true pyramid, three sides and a base. **Six are the cube**: four
-sides, the fifth on top, the sixth underneath. **Anything else is a
-pyramid with that many faces** — five a square pyramid, seven a
-hexagonal one — and with three, the pyramid stands on a base of its
-own. Two are a card. The whole solid is in view while it is up, and
-each face is its workspace **stretched to fit it** (*morphed to fit
-the face*): whole, nothing cropped, a screen's top edge running up a
-triangle's slanted sides to the apex. And at the two instants that
-matter — the cube leaving your screen and landing on it — the face it
-is on *is* your screen, pixel for pixel, whatever shape it then
-settles into. The faces are the workspaces *with something on them*
-(and the one you're on, empty or not — the cube starts flat on what's
-on screen); every face is a capture of its workspace, taken as the
-cube is raised.
+**The shape is made from the count.** *Each face the same — think
+soccer ball.* Your workspaces go on the faces of **the dice that
+exist**: four a **tetrahedron**, six a **cube**, eight an
+**octahedron**, ten a **d10**, twelve a **dodecahedron**. No solid has
+five, seven, nine or eleven identical faces, so those counts take the
+die just above them with one face to spare (three stand on a d4 whose
+base is blank). Each face is its workspace **stretched to fit it**
+(*morphed to fit the face*): whole, nothing cropped. And at the two
+instants that matter — the cube leaving your screen and landing on it
+— the face it is on *is* your screen, pixel for pixel, whatever shape
+it then settles into. The faces are the workspaces *with something on
+them* (and the one you're on, empty or not — the cube starts flat on
+what's on screen); every face is a capture of its workspace, taken as
+the cube is raised.
 
 **And the faces are live.** While the cube is up, the faces on screen
 show their windows as they are now — a terminal scrolling on another
@@ -393,11 +391,14 @@ the frozen kind. What it cannot do: a window that moves or closes
 leaves what was under it at raise time showing until the cube lands —
 the wallpaper under a window is nowhere to be captured from.
 
-While the cube is up **the camera sits above the solid** (`tilt`,
-20° by default), rising with the zoom-out. It has to: viewed edge-on, a
-solid of screen-shaped faces is a rectangle with slivers at its edges,
-and only the top says what shape it is. Flat, there is no seat: every
-face is the screen, pixel for pixel.
+While the cube is up **the camera sits over a corner of the die**
+(`corner`, 1.0 by default: all the way), as a die on a table — the
+face it would land on with its identical neighbours around it: the
+isometric cube, the d4's three triangles, the d10's crown. Viewed
+square-on a cube is a rectangle with a lid and a tetrahedron a lone
+triangle; from the corner each reads as the solid it is. The view
+gives way as the cube comes in: flat, the face is looked at square and
+is the screen, pixel for pixel.
 
 **The wheel** turns it one side and it stays up — notch after notch, a
 notch that lands mid-turn carrying on from where the turn was going —
@@ -449,8 +450,8 @@ elsewhere by itself.
 ```toml
 [cube]
 zoom = 0.5          # how far back the camera goes, 0..1
-tilt = 20.0         # how far above the solid the camera sits while it's up (degrees)
-px_per_face = 360.0 # a drag this long turns it one side, or rolls it a quarter turn
+corner = 1.0        # how far toward the corner of the die the camera sits while it's up, 0..1
+px_per_face = 360.0 # a drag this long turns it one face
 enter_ms = 350      # the zoom out, and back in
 snap_ms = 300       # the turn to a face once the hand lets go
 hold_ms = 250       # flat on the new face while the compositor's own

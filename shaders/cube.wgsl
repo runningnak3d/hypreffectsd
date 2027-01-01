@@ -62,7 +62,7 @@ struct Face {
     normal: vec4<f32>,
     // xyz an outline vertex as the face is drawn this frame (the CPU
     // relaxes the one the cube is leaving or landing on); w spare
-    outline: array<vec4<f32>, 16>,
+    outline: array<vec4<f32>, 12>,
 };
 
 struct Uni {
@@ -71,6 +71,9 @@ struct Uni {
     // the orientation's w, the camera's seat (rad), the band's aspect,
     // the faces' brightness
     frame: vec4<f32>,
+    // the camera's corner view, a quaternion: its vector and its
+    // scalar (`CubeCore::seat`)
+    seat: vec4<f32>,
     // the band's share of the surface's height, its centre in clip
     // space, and the rows of a capture a face shows
     band: vec4<f32>,
@@ -103,22 +106,17 @@ struct VSOut {
 // face front-on fills the screen.
 const FOCAL: f32 = 3.4;
 
-fn rot_x(p: vec3<f32>, a: f32) -> vec3<f32> {
-    let c = cos(a);
-    let s = sin(a);
-    return vec3<f32>(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
-}
-
 // A quaternion's turn.
 fn qrot(p: vec3<f32>, v: vec3<f32>, w: f32) -> vec3<f32> {
     let t = 2.0 * cross(v, p);
     return p + w * t + cross(v, t);
 }
 
-// Body → the camera's frame: the solid's orientation, then the seat
-// about the camera's own right axis.
+// Body → the camera's frame: the solid's orientation, then the
+// camera's corner view — the camera's own, so it stays put while the
+// hand turns the die.
 fn to_view(p: vec3<f32>) -> vec3<f32> {
-    return rot_x(qrot(p, uni.view.xyz, uni.frame.x), uni.frame.y);
+    return qrot(qrot(p, uni.view.xyz, uni.frame.x), uni.seat.xyz, uni.seat.w);
 }
 
 // A point of the face in its image's units: across by the half-width,
