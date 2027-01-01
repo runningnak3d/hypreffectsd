@@ -568,13 +568,15 @@ fn focus_direction(dir: &str) -> Result<(), String> {
 /// over a transparency rule while the tag is there — and when the tag
 /// goes, the engine recomputes the window from its rules alone.
 /// The move-and-follow's sheet: a floating window at the monitor's
-/// corner, at its own size (the capture's), with no open animation —
-/// it lands whole, the first frame.
+/// corner, at its own size (the capture's, whatever a usable area
+/// would allow), with no open animation and no title bar — it lands
+/// whole and pixel-for-pixel, the first frame.
 fn set_sheet_rule() -> Result<(), String> {
     eval_checked(
         "hl.window_rule({ name = 'hypreffectsd-sheet', match = { class = 'hypreffectsd-sheet' }, \
-         float = true, move = '0 0', no_anim = true, no_blur = true, no_shadow = true, \
-         border_size = 0, rounding = 0, enabled = true })",
+         float = true, move = '0 0', no_max_size = true, no_anim = true, no_blur = true, \
+         no_shadow = true, border_size = 0, rounding = 0, ['hyprbars:no_bar'] = true, \
+         enabled = true })",
     )
 }
 

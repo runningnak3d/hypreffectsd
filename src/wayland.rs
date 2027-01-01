@@ -1449,8 +1449,9 @@ impl OverlayState {
             return reject(&notify, "workspace capture unavailable on this compositor".into());
         };
         if self.pending.is_some() {
-            api::respond(&notify, &api::err_response("busy: capture already in progress"));
-            return Ok(());
+            // An error, not an answered Ok: callers read Ok as "this
+            // capture is pending now" and chain onto it.
+            return reject(&notify, "busy: capture already in progress".into());
         }
         if self.gpu.is_none() {
             return reject(&notify, "overlay GPU not ready".into());
@@ -2744,7 +2745,13 @@ impl OverlayState {
     /// here on, so the window can leave.
     pub(crate) fn sheet_presented(&mut self) {
         if self.move_hold.as_ref().is_some_and(|h| !h.covering) {
-            log::info!("workspace: sheet presented — the window leaves under it");
+            match self.compositor.newest_window_by_class(SHEET_APP_ID) {
+                Some(w) => log::info!(
+                    "workspace: sheet presented at ({}, {}) {}×{} — the window leaves under it",
+                    w.rect.x, w.rect.y, w.rect.w, w.rect.h
+                ),
+                None => log::info!("workspace: sheet presented (geometry unknown) — the window leaves under it"),
+            }
             self.move_hold.as_mut().expect("just checked").covering = true;
             self.continue_move_hold();
         }
@@ -2793,9 +2800,15 @@ impl OverlayState {
                 return;
             }
             log::info!("workspace: the destination's scene did not capture; sliding instead");
-        } else if hold.effect == "rotation" {
+            self.finish_move_hold();
+            return;
+        }
+        if hold.effect == "rotation" {
             log::info!("workspace: {} has no scene to capture yet; sliding instead", hold.target);
         }
+        // The hold goes back for the road's own end to find (the first
+        // live run dropped it here, and the chain ended in silence).
+        self.move_hold = Some(hold);
         self.finish_move_hold();
     }
 
@@ -3479,6 +3492,13 @@ pub fn run_session(
         // came — is abandoned: the view still follows the window.
         if state.move_hold.as_ref().is_some_and(|h| h.deadline <= Instant::now()) {
             state.abandon_move_hold("nothing replaced it in time");
+        }
+        // A sheet exists only for a hold. One without it is an orphan
+        // (the first live run left one, and the old workspace's cleanup
+        // carried it off): it goes now.
+        if state.move_hold.is_none() && state.sheet.is_some() {
+            log::warn!("workspace: a sheet with no hold — dropping it");
+            state.drop_sheet();
         }
 
         // Capture stalled?
