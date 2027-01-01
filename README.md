@@ -362,7 +362,9 @@ letting go snaps it to the nearest face and zooms back in *there*: the
 switch happens under it, exactly as a routed transition's does. **The
 wheel turns it one face and it stays up** — notch after notch, a notch
 that lands mid-turn carrying on from where the turn was going — until
-a click says "this one" and it goes back in there. A bare `hypreffectsd
+a click says "this one" and it goes back in there — or click and
+*drag* after a notch, and the hand takes the cube over from wherever
+the turn is. A bare `hypreffectsd
 cube` raises it to be dragged with a plain left button; asked again
 while up, it lets go where it is.
 
@@ -379,7 +381,7 @@ in seamless.
 
 The pointer is the daemon's only while the cube is up, and it goes back
 on every road out: the release, the wheel's step, a second `cube`,
-`stop`, eight seconds without a hand, the daemon dying.
+`stop`, thirty seconds without a hand, the daemon dying.
 
 ```toml
 [cube]
@@ -390,7 +392,7 @@ enter_ms = 350      # the zoom out, and back in
 snap_ms = 300       # the turn to a face once the hand lets go
 hold_ms = 250       # flat on the new face while the compositor's own
                     # workspace animation finishes underneath
-idle_s = 8          # no hand this long, and it lets go
+idle_s = 30         # no hand this long, and it lets go (a click takes it down sooner)
 ```
 
 `tools/rig-cube.sh` exercises it with the compositor moving the pointer.

@@ -190,7 +190,8 @@ pub struct CubeParamsConfig {
     /// How long the cube stays flat on the new face after the switch:
     /// the compositor's own workspace animation plays underneath.
     pub hold_ms: u64,
-    /// Seconds without input before the cube lets go by itself.
+    /// Seconds without input before the cube lets go by itself — long,
+    /// so the wheel can keep it up to be looked at between notches.
     pub idle_s: u64,
 }
 
@@ -374,7 +375,7 @@ impl Config {
             # back the camera goes, 0..1. tilt: degrees a vertical drag\n\
             # may tip it. px_per_face: a horizontal drag that long turns\n\
             # it one face. idle_s: seconds without input before it lets\n\
-            # go by itself.\n\
+            # go by itself (the wheel keeps it up; a click takes it down).\n\
             zoom = 0.5\n\
             tilt = 30.0\n\
             px_per_face = 360.0\n\

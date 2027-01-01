@@ -445,8 +445,10 @@ which feeds it.
    face and leaves; the wheel turns a face and the cube *stays up*, notch
    after notch (a notch that lands mid-turn carries on from where the
    turn was going), and a click — a release during a wheel's turn marks
-   that turn to leave — is what ends the ride; eight seconds without a
-   hand (`tick_cube`) and it lets go. Entered with `--drag`,
+   that turn to leave — is what ends the ride; a drag during a wheel's
+   turn takes the cube over the moment the hand has moved past a
+   click's jitter; thirty seconds without a hand (`tick_cube`) and it
+   lets go. Entered with `--drag`,
    a button is already down: the first motion only records where.
 4. **Flat on its choice.** `Stage::Settled`: the daemon does the switch
    if the face is not the one it came from (`tick_cube`), holds

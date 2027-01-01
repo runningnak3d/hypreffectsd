@@ -44,7 +44,8 @@ pub struct CubeParams {
     /// How long the cube stays flat on the new face after the switch:
     /// the compositor's own workspace animation plays underneath.
     pub hold_ms: u64,
-    /// Seconds without input before the cube lets go by itself.
+    /// Seconds without input before the cube lets go by itself. Long:
+    /// the wheel keeps the cube up to be looked at between notches.
     pub idle_s: u64,
 }
 
@@ -57,10 +58,13 @@ impl Default for CubeParams {
             enter_ms: 350,
             snap_ms: 300,
             hold_ms: 250,
-            idle_s: 8,
+            idle_s: 30,
         }
     }
 }
+
+/// How far the hand must move, px, before it is a drag and not a click.
+const CLICK_SLACK: f32 = 6.0;
 
 /// A face: a workspace and its scene, when it has been captured.
 pub struct Face {
@@ -109,6 +113,9 @@ pub struct CubeCore {
     pub params: CubeParams,
     /// A button is down on the cube.
     pub holding: bool,
+    /// How far the hand has moved since the button went down: a click
+    /// is not a drag.
+    travelled: f32,
     pub stage: Stage,
     pub last_event: Instant,
     /// The workspace to switch to once flat, when it is not the one the
@@ -156,6 +163,7 @@ impl CubeCore {
             size,
             params,
             holding,
+            travelled: 0.0,
             stage: Stage::Entering { t0: now },
             last_event: now,
             switch_to: None,
@@ -208,13 +216,28 @@ impl CubeCore {
         self.last_event = now;
         if self.stage == Stage::Up || matches!(self.stage, Stage::Snapping { .. }) {
             self.holding = true;
+            self.travelled = 0.0;
         }
     }
 
     /// The hand moved `dx`/`dy` surface px with a button down.
     pub fn motion(&mut self, dx: f32, dy: f32, now: Instant) {
         self.last_event = now;
-        if !self.holding || !self.hand_may_turn() {
+        if !self.holding {
+            return;
+        }
+        // During a wheel's turn, the hand takes over the moment it has
+        // really moved — not 300 ms later, when the turn would have
+        // landed. A click that only jitters is still a click: it lets
+        // the turn finish on the face the wheel chose.
+        if let Stage::Snapping { leave: false, .. } = self.stage {
+            self.travelled += dx.abs() + dy.abs();
+            if self.travelled <= CLICK_SLACK {
+                return;
+            }
+            self.stage = Stage::Up;
+        }
+        if !self.hand_may_turn() {
             return;
         }
         // The front face follows the hand: pulled right, it is the
@@ -484,6 +507,32 @@ mod tests {
         c.wheel(true, now + Duration::from_millis(40));
         let Stage::Snapping { to_yaw, .. } = c.stage else { panic!("not snapping") };
         assert!((to_yaw - 2.0 * c.step()).abs() < 1e-4, "two notches in flight are two faces");
+    }
+
+    #[test]
+    fn the_hand_takes_over_from_a_wheel_in_flight_once_it_moves() {
+        let mut c = core(4, 0.0);
+        c.stage = Stage::Up;
+        let now = Instant::now();
+        c.wheel(true, now);
+        c.press(now + Duration::from_millis(20));
+        // A jitter is a click, not a drag: the turn goes on.
+        c.motion(2.0, 1.0, now + Duration::from_millis(30));
+        assert!(matches!(c.stage, Stage::Snapping { leave: false, .. }), "a jitter leaves the wheel's turn alone");
+        // A real move is the hand's: the turn is abandoned where it is.
+        c.motion(10.0, 0.0, now + Duration::from_millis(40));
+        assert_eq!(c.stage, Stage::Up);
+        assert!(c.holding);
+        let before = c.yaw;
+        c.motion(40.0, 0.0, now + Duration::from_millis(60));
+        assert!(c.yaw < before, "and the drag turns it from there");
+        c.release(now + Duration::from_millis(80));
+        assert!(matches!(c.stage, Stage::Snapping { leave: true, .. }));
+    }
+
+    #[test]
+    fn the_idle_is_long_enough_to_look_between_notches() {
+        assert!(CubeParams::default().idle_s >= 30, "the wheel keeps the cube up to be looked at");
     }
 
     #[test]
