@@ -38,9 +38,14 @@ fn main() {
         let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
             panic!("{} parse error: {}", path.display(), e.emit_to_string(&source))
         });
+        // Fixed-size binding arrays indexed by a varying (the cube's
+        // faces) are naga capabilities wgpu's runtime grants; the build
+        // grants them too, so a shader that uses them still fails here
+        // if it is wrong.
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
+            naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
         );
         validator
             .validate(&module)

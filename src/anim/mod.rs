@@ -14,6 +14,7 @@
 //! "flash the captured image back on the overlay".
 
 pub mod cloth;
+pub mod cube;
 pub mod drag;
 pub mod dragcloth;
 pub mod effect;

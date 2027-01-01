@@ -180,6 +180,14 @@ pub enum Request {
         #[serde(default, rename = "move")]
         follow: bool,
     },
+    /// The interactive cube (`cube`): the workspaces as the faces of a
+    /// prism, turned by the pointer. `drag`: a button is already down
+    /// on it — the keybind was the press. Asked again while up, the
+    /// cube lets go where it is.
+    Cube {
+        #[serde(default)]
+        drag: bool,
+    },
     /// Morph: float/unfloat the focused window under a glide.
     Float {
         #[serde(default)]

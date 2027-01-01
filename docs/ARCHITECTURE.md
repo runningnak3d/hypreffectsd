@@ -111,6 +111,15 @@ namespace `hypreffectsd`, fullscreen, no keyboard interactivity, an
 empty input region. wgpu renders to it through Vulkan (Mailbox present
 mode when offered, FIFO otherwise).
 
+**Input** exists for one thing, the cube. The daemon binds `wl_seat`
+and takes its pointer at startup but listens only while it has taken
+the pointer: `set_pointer_grab` switches the surface's input region
+between nothing and the whole surface (`Region`s it keeps for the
+purpose, rebuilt at every configure), flushes ahead of the frame that
+commits it, and every road out of a cube calls it — including `end_anim`,
+however the animation ended. Nothing else in the daemon has ever wanted
+a pointer event (`on_pointer` feeds the cube and nothing else).
+
 ## Capture: four kinds, one machine
 
 An effect needs pixels it does not own. There are four sources, and
@@ -120,6 +129,7 @@ which one an effect uses is the most consequential choice it makes:
 |---|---|---|---|
 | `Screencopy` | `zwlr_screencopy_v1` | a rectangle of the output, everything visible in it — windows, bars, and the overlay itself when it is opaque | closes, morphs, the old view of a workspace switch |
 | `Toplevel` | `hyprland_toplevel_export_v1` | one window's own surface, nothing else, sharp at speed | the drag cloth |
+| `Screencopy` + `Workspace`, many | both of the above | one scene per workspace on the monitor, taken in sequence while the overlay is still transparent | the cube's faces |
 | `Workspace` | `ext-image-copy-capture_v1` over `hyprland-workspace-image-capture-source-v1` | a workspace's own scene, on screen or not: its windows on the monitor's layers — and every layer surface on the monitor | the destination of a rotation |
 | — (a window, not a capture) | `hypreffectsd-sheet`, the daemon's own toplevel | the old view shown *as a window* on the old workspace | the move-and-follow's hold |
 
@@ -154,6 +164,16 @@ unbounded `size: None` over dynamic offsets overruns the uniform ring
 and silently drops every draw after the first — bind explicit
 per-slot ranges.
 
+**A binding array** (the cube's twelve textures) has four rules of its
+own, each learned from a run: it is a device *feature*
+(`Features::TEXTURE_BINDING_ARRAY`, asked for with the device) **and**
+a device *limit* (`max_binding_array_elements_per_shader_stage`,
+which defaults to none); it lives in a bind group of its own; and that
+group may hold neither a dynamically offset buffer nor any uniform
+buffer at all. The cube's view block is a buffer of its own in another
+group. And with no depth buffer, painter's order rules: the cube's
+background is the *last* instance of its draw, so it is drawn first.
+
 ## Rendering and the build-time shader pipeline
 
 `Gpu::render(&[DrawOp])` takes a frame description — `Clear`,
@@ -161,7 +181,8 @@ per-slot ranges.
 `Effect` (a library effect's uniform slot), `Cloth` (the drag cloth's
 mesh), `Smoke` (the solver's composite), `Rotation` (hyprimate's
 workspace rotation, with the band between the bars left to the real
-bars by scissor) — and draws it all in one pass, premultiplied alpha
+bars by scissor), `Cube` (a texture per face and the view; one
+instanced draw) — and draws it all in one pass, premultiplied alpha
 over the transparent surface.
 
 Uniforms live in one ring buffer of slots; a draw writes its block into
@@ -202,13 +223,14 @@ last frame leaves — and answers the old one's client "superseded".
 | morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
 | drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
 | workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
+| the cube | `anim/cube.rs` | `shaders/cube.wgsl` — original geometry, hyprimate's look |
 
 Which effect an action runs is the user's half (`src/config.rs`): each
 action has an `effects` list and a `pick` — `random` (never the
 previous one twice), `cycle`, `first` — and an optional
 `duration_ms`. Tables: `[close]`, `[float]`, `[swap]`, `[drag]`,
 `[workspace]` for the lists; `[cloth]`, `[smoke]`, `[rotation]` for the
-materials, at the originals' defaults. The file is read on every
+materials, at the originals' defaults; `[cube]` for the cube. The file is read on every
 request — edit it and the next action obeys. An explicit effect on the
 command (`hypreffectsd lava`) beats the list.
 
@@ -216,8 +238,9 @@ command (`hypreffectsd lava`) beats the list.
 
 `trait Compositor` is the daemon's vocabulary: the focused window and
 its geometry, windows by address or class, the bars above the windows,
-where the view is, the monitor's own background colour, closing and
-proving it, parking a window, moving one (silently, by address —
+where the view is, the monitor's own background colour, the workspaces
+of the focused monitor (the cube's faces), closing and proving it,
+parking a window, moving one (silently, by address —
 `move_window_silent`), nudging one, focusing a workspace or a
 direction, hiding windows, and the runtime rules. `Capabilities`
 (`placeholder_rules`, `window_geometry`, `close_by_address`,
@@ -400,6 +423,39 @@ on a failed capture, on a superseding switch, if the compositor closes
 the sheet, if the transition cannot start — and a sheet found without
 a hold is dropped by the loop as the invariant violation it is.
 
+### The cube
+
+`cube`, or `cube --drag` from a mouse bind. The one piece of the daemon
+that is a *mode* rather than an animation, and the only one that takes
+the pointer. `CubeCore` (`anim/cube.rs`) is the state, shared
+(`Rc<RefCell<_>>`) between `CubeAnim`, which draws it, and the daemon,
+which feeds it.
+
+1. **Every scene first.** The view by screencopy, then each other
+   workspace of the focused monitor (`Compositor::workspace_ring`) by
+   its own capture, one after another (`CubePlan`, `AfterCapture::CubeFace`)
+   — all while the overlay is still transparent, because the overlay is
+   in a workspace capture whenever it is opaque. A face that cannot be
+   captured stays blank.
+2. **Up, and the pointer taken.** The cube zooms out from the flat
+   screen (`out` 0 → 1); `set_pointer_grab(true)` and one frame.
+3. **The hand.** Motion with a button down turns it (`motion`: the yaw
+   falls as the hand goes right, so the left-hand neighbour comes in;
+   the pitch is bounded by `tilt`). The release snaps to the nearest
+   face and leaves; the wheel steps a face and leaves; eight seconds
+   without a hand (`tick_cube`) and it lets go. Entered with `--drag`,
+   a button is already down: the first motion only records where.
+4. **Flat on its choice.** `Stage::Settled`: the daemon does the switch
+   if the face is not the one it came from (`tick_cube`), holds
+   `hold_ms` for the compositor's own workspace animation, and ends —
+   `end_anim` gives the pointer back before the idle frame.
+
+The flat state maps a face to the screen pixel for pixel: the camera
+sits `apothem + FOCAL` back, where the shader's clip arithmetic is the
+identity — that is the seamless zoom out and back in. A cube that
+lands on the face it came from needs no switch, and still ends (the
+first version never called `switched` on that road, and sat there).
+
 ## The socket API
 
 `$XDG_RUNTIME_DIR/hypreffectsd.sock` (override `HYPREFFECTSD_SOCKET`),
@@ -410,6 +466,7 @@ one JSON object per connection. `Request`:
 | `Close { duration_ms, effect }` | `close [ms]`, `lava`, `tidal`, `portal`, `fire` |
 | `Preview { effect, duration }` | `preview <effect> [ms]` — nothing closed, moved or dragged |
 | `Workspace { target, move }` | `workspace [--move] <target>` |
+| `Cube { drag }` | `cube [--drag]` — asked again while up, it lets go |
 | `Float`, `Swap { dir }` | `float`, `swap <dir>` |
 | `Stash`, `Open` | `stash`, `open` |
 | `Release { tex }` | `release <tex>` — drop a capture's texture |
@@ -437,6 +494,7 @@ cargo test                     # unit tests, the SIMD/scalar agreement, the seam
 ./target/release/hypreffectsd preview <effect> [ms]     # judge an effect, nothing dies
 ./target/release/hypreffectsd debugrender <style> <p> <t> <dur> out.ppm   # no daemon
 tools/rig-move.sh              # the workspace chains on a disposable window
+tools/rig-cube.sh              # the cube, with the compositor moving the pointer
 ```
 
 - `cargo test` is the gate for shaders and the seam; nothing reaches the

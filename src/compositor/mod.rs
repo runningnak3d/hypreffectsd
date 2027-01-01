@@ -129,6 +129,9 @@ pub trait Compositor {
     /// Where the pointer is, in the compositor's global logical
     /// coordinates, if it will say.
     fn pointer(&self) -> Option<[f32; 2]>;
+    /// The workspaces of the focused output, in the compositor's own
+    /// order (by id): the faces of the cube.
+    fn workspace_ring(&self) -> Result<Vec<(i64, String)>, String>;
     /// The colour the compositor paints under everything — before any
     /// wallpaper or layer: what a workspace rotation shows where no
     /// wall covers, and the wall itself where nothing else is known.

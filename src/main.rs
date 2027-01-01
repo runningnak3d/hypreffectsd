@@ -282,6 +282,13 @@ fn main() -> ExitCode {
             let ok = adapter().focus_workspace(target).is_ok();
             ExitCode::from(!ok as u8)
         }
+        Some("cube") => {
+            // The interactive cube: the pointer turns it. `--drag` is the
+            // mouse-bind form — the press that ran this command is
+            // already holding the cube.
+            let req = json!({"cmd": "cube", "drag": args.get(1).map(String::as_str) == Some("--drag")});
+            ExitCode::from(api::run_client(&req) as u8)
+        }
         Some("reveal-all") => {
             // Needs no daemon: this is the failsafe a dead daemon's
             // unit runs.

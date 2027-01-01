@@ -78,6 +78,8 @@ pub struct Config {
     pub smoke: SmokeParamsConfig,
     /// The workspace rotation's gap, at hyprimate's defaults.
     pub rotation: RotationParams,
+    /// The interactive cube.
+    pub cube: CubeParamsConfig,
     /// A workspace switch (routed: the keybinds call `hypreffectsd
     /// workspace …`). Empty = slide.
     pub workspace: ActionList,
@@ -169,6 +171,55 @@ pub struct RotationParams {
 impl Default for RotationParams {
     fn default() -> Self {
         RotationParams { gap_fill: GapFill::Still, gap_color: [0.0; 3], blur: 0.0 }
+    }
+}
+
+/// The interactive cube: how far back, how far it tilts, how a drag
+/// maps to a turn, and its timings.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CubeParamsConfig {
+    /// How far back the camera goes when the cube is up, 0..1.
+    pub zoom: f64,
+    /// How far a vertical drag may tilt it, in degrees.
+    pub tilt: f64,
+    /// Pixels of a horizontal drag that turn the cube one face.
+    pub px_per_face: f64,
+    pub enter_ms: u64,
+    pub snap_ms: u64,
+    /// How long the cube stays flat on the new face after the switch:
+    /// the compositor's own workspace animation plays underneath.
+    pub hold_ms: u64,
+    /// Seconds without input before the cube lets go by itself.
+    pub idle_s: u64,
+}
+
+impl Default for CubeParamsConfig {
+    fn default() -> Self {
+        let p = crate::anim::cube::CubeParams::default();
+        CubeParamsConfig {
+            zoom: p.zoom as f64,
+            tilt: p.tilt_deg as f64,
+            px_per_face: p.px_per_face as f64,
+            enter_ms: p.enter_ms,
+            snap_ms: p.snap_ms,
+            hold_ms: p.hold_ms,
+            idle_s: p.idle_s,
+        }
+    }
+}
+
+impl From<CubeParamsConfig> for crate::anim::cube::CubeParams {
+    fn from(c: CubeParamsConfig) -> Self {
+        crate::anim::cube::CubeParams {
+            zoom: c.zoom as f32,
+            tilt_deg: c.tilt as f32,
+            px_per_face: c.px_per_face as f32,
+            enter_ms: c.enter_ms,
+            snap_ms: c.snap_ms,
+            hold_ms: c.hold_ms,
+            idle_s: c.idle_s,
+        }
     }
 }
 
@@ -307,10 +358,30 @@ impl Config {
             variation = 0.5\n\n\
             [workspace]\n\
             # A workspace switch: the old view leaves the screen — slide\n\
-            # (out the way it came), or smoke (dissolves). Routed: the\n\
+            # (out the way it came), smoke (dissolves), or rotation (the\n\
+            # old view swings out as the new swings in). Routed: the\n\
             # keybinds call \"hypreffectsd workspace …\".\n\
             effects = [\"slide\"]\n\
-            pick = \"random\"\n"
+            pick = \"random\"\n\n\
+            [rotation]\n\
+            # hyprimate's gap_fill_style and friends, for the rotation.\n\
+            gap_fill = \"still\"\n\
+            gap_color = [0.0, 0.0, 0.0]\n\
+            blur = 0.0\n\n\
+            [cube]\n\
+            # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
+            # as the faces of a prism, turned by the hand. zoom: how far\n\
+            # back the camera goes, 0..1. tilt: degrees a vertical drag\n\
+            # may tip it. px_per_face: a horizontal drag that long turns\n\
+            # it one face. idle_s: seconds without input before it lets\n\
+            # go by itself.\n\
+            zoom = 0.5\n\
+            tilt = 30.0\n\
+            px_per_face = 360.0\n\
+            enter_ms = 350\n\
+            snap_ms = 300\n\
+            hold_ms = 250\n\
+            idle_s = 8\n"
         )
     }
 

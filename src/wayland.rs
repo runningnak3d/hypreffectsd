@@ -12,13 +12,15 @@
 //! M1 adds: `zwlr_screencopy_v1` → SHM pool → wgpu texture (`capture`),
 //! and the `ghost` animation (play the capture back at its rect).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::rc::Rc;
 
 use polling::{Event, Events, Poller};
 use serde_json::json;
@@ -38,7 +40,9 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
 use wayland_client::event_created_child;
 use wayland_client::WEnum;
-use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{
+    wl_buffer, wl_output, wl_pointer::{self, WlPointer}, wl_seat::{self, WlSeat}, wl_shm, wl_surface,
+};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
 use wayland_protocols::xdg::shell::client::{
@@ -59,6 +63,7 @@ use crate::anim::dragcloth::{DragCloth, MovementParams, WinBox};
 use crate::anim::morph::{draw_order, MorphAnim, Part, SheetAnim};
 use crate::anim::tornado::{TornadoAnim, TornadoParams};
 use crate::anim::Animation;
+use crate::anim::cube::{CubeAnim, CubeCore, Face, SharedCube, Stage};
 use crate::api::{self, Rect};
 use crate::gpu::{self, Capture, DrawOp, Gpu};
 use crate::compositor::{wait_for_window, Compositor, Event as CompositorEvent};
@@ -458,6 +463,8 @@ enum AfterCapture {
     },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
+    /// A face's scene for a cube being raised (`CubePlan`).
+    CubeFace { index: usize },
     /// A morph action: hide the windows, let the compositor move them,
     /// glide their captures to the new places, reveal them. One
     /// capture per window, in order.
@@ -472,6 +479,21 @@ enum AnimAfter {
     Drop { address: String, tex_id: u64 },
     /// A morph ends: reveal every window it hid, then drop the captures.
     Reveal { parts: Vec<(String, u64)> },
+}
+
+/// A cube being raised. Every face's scene is captured before the
+/// first frame — the overlay is in a workspace capture whenever it is
+/// opaque — and then the cube starts and the pointer is taken.
+struct CubePlan {
+    faces: Vec<Face>,
+    /// The ring index of the workspace the cube is entered on.
+    current: usize,
+    drag: bool,
+    /// Ring indexes still to capture, in order; `capturing` is the one
+    /// in flight.
+    todo: VecDeque<usize>,
+    capturing: Option<usize>,
+    notify: UnixStream,
 }
 
 /// A move-and-follow in its holding stage. The sheet — a window of the
@@ -531,6 +553,24 @@ pub(crate) struct OverlayState {
     /// That stage's sheet: a window of the daemon's own, apart from the
     /// placeholders.
     sheet: Option<GhostWindow>,
+    /// The interactive cube: its state while it is up, and a plan while
+    /// its faces are being captured.
+    cube: Option<SharedCube>,
+    cube_plan: Option<CubePlan>,
+    /// The pointer, when the compositor offered a seat. It is listened
+    /// to only while `pointer_held`: the overlay's input region is empty
+    /// otherwise, so clicks fall through to the desktop.
+    pointer: Option<WlPointer>,
+    conn: Connection,
+    /// The two input regions the overlay switches between: nothing at
+    /// all, and the whole surface.
+    region_none: Region,
+    region_all: Option<Region>,
+    pointer_held: bool,
+    /// Where the pointer was at its last motion, surface px.
+    pointer_last: Option<(f32, f32)>,
+    /// Wheel notches since the pointer's last frame event.
+    wheel: (f32, f32),
     /// What the capture session in flight has said of its buffer.
     capture_session_size: Option<(u32, u32)>,
     capture_session_format: Option<wl_shm::Format>,
@@ -732,6 +772,8 @@ impl OverlayState {
         qh: &QueueHandle<Self>,
         surface: wl_surface::WlSurface,
         display_ptr: *mut std::ffi::c_void,
+        conn: Connection,
+        region_none: Region,
     ) -> Self {
         let shm = Shm::bind(globals, qh).expect("wl_shm unavailable");
         let wm_base = match globals.bind(qh, 1..=5, GhostWmData) {
@@ -803,6 +845,15 @@ impl OverlayState {
             ext_workspaces: Vec::new(),
             move_hold: None,
             sheet: None,
+            cube: None,
+            cube_plan: None,
+            pointer: None,
+            conn,
+            region_none,
+            region_all: None,
+            pointer_held: false,
+            pointer_last: None,
+            wheel: (0.0, 0.0),
             capture_session_size: None,
             capture_session_format: None,
             surface,
@@ -1314,6 +1365,15 @@ impl OverlayState {
     // more present for the swapchain to absorb.
     fn end_anim(&mut self, clear: bool) -> Option<UnixStream> {
         self.anim = None;
+        // A cube that was up is over, however it ended: the pointer goes
+        // back before anything else is drawn.
+        if self.cube.is_some() {
+            self.cube = None;
+            log::info!("cube: down");
+        }
+        if self.pointer_held {
+            self.set_pointer_grab(false);
+        }
         let storm_ws = self.storm_ws.take();
         self.storm_ws_emptied = false;
         self.run_pending_unhide();
@@ -1345,6 +1405,10 @@ impl OverlayState {
     /// Takes ownership of the client stream until the capture completes;
     /// on rejection the client is answered here.
     fn begin_capture(&mut self, rect: Option<Rect>, notify: UnixStream) -> Result<(), String> {
+        // A cube up would be in the capture: it comes down first.
+        if self.cube.is_some() {
+            drop(self.stop_anim());
+        }
         let reject = |notify: &UnixStream, e: String| -> Result<(), String> {
             api::respond(notify, &api::err_response(&e));
             Err(e)
@@ -1454,6 +1518,10 @@ impl OverlayState {
     /// is on screen, and with nothing of the overlay in it. `name` is
     /// the compositor's display name for it (`"3"`, `"special:…"`).
     fn begin_workspace_capture(&mut self, name: &str, notify: UnixStream) -> Result<(), String> {
+        // A cube up would be in the capture: it comes down first.
+        if self.cube.is_some() {
+            drop(self.stop_anim());
+        }
         let reject = |notify: &UnixStream, e: String| -> Result<(), String> {
             api::respond(notify, &api::err_response(&e));
             Err(e)
@@ -1763,6 +1831,26 @@ impl OverlayState {
                     }
                 }
             }
+            Some(AfterCapture::CubeFace { index }) => {
+                if let Some(mut plan) = self.cube_plan.take() {
+                    let scene = self.textures.get(&pending.tex_id).map(|e| e.tex.texture.clone());
+                    // The record goes now: the face holds the texture.
+                    self.textures.remove(&pending.tex_id);
+                    plan.capturing = None;
+                    match scene {
+                        Some(tex) => {
+                            if let Some(face) = plan.faces.get_mut(index) {
+                                face.texture = Some(tex);
+                            }
+                            self.cube_next(plan);
+                        }
+                        None => {
+                            log::warn!("cube: face {} captured, and its texture is gone", index);
+                            api::respond(&plan.notify, &api::err_response("a face's capture is gone"));
+                        }
+                    }
+                }
+            }
             None => {
                 api::respond(&pending.notify,
                     &api::captured_response(pending.tex_id, [width, height], &pending.rect));
@@ -1785,6 +1873,14 @@ impl OverlayState {
             b.destroy();
         }
         self.after_capture = None;
+        // A cube being raised: the face in flight stays blank and the
+        // rest are captured, or the cube starts with what it has.
+        if let Some(mut plan) = self.cube_plan.take() {
+            if let Some(index) = plan.capturing.take() {
+                log::info!("cube: face {} has no scene; it stays blank", plan.faces[index].ws);
+            }
+            self.cube_next(plan);
+        }
         // A move-and-follow's sheet, waiting on this capture: abandoned,
         // and the view still follows the window.
         if self.move_hold.is_some() {
@@ -2952,6 +3048,159 @@ impl OverlayState {
         api::respond(&hold.notify, &api::ok_response("switched"));
     }
 
+    // -- the cube ------------------------------------------------------------
+
+    /// Take the pointer, or give it back: the input region becomes the
+    /// whole surface or nothing, flushed ahead of the frame that
+    /// commits it.
+    fn set_pointer_grab(&mut self, on: bool) {
+        if self.pointer_held == on {
+            return;
+        }
+        let Some(all) = self.region_all.as_ref() else {
+            log::warn!("cube: no input region to take the pointer with");
+            return;
+        };
+        let region = if on { all.wl_region() } else { self.region_none.wl_region() };
+        self.surface.set_input_region(Some(region));
+        let _ = self.conn.flush();
+        self.pointer_held = on;
+        self.pointer_last = None;
+    }
+
+    /// A pointer event. Only the cube listens, and only while it holds
+    /// the pointer: nothing else in this daemon has ever wanted input.
+    fn on_pointer(&mut self, event: wl_pointer::Event) {
+        const LEFT: u32 = 0x110;
+        let now = Instant::now();
+        let cube = self.cube.clone();
+        match event {
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                let (x, y) = (surface_x as f32, surface_y as f32);
+                let (dx, dy) = self.pointer_last.map_or((0.0, 0.0), |(px, py)| (x - px, y - py));
+                if self.pointer_last.is_none() {
+                    log::info!("cube: the pointer is on the overlay ({x:.0}, {y:.0})");
+                }
+                self.pointer_last = Some((x, y));
+                if let Some(core) = &cube {
+                    core.borrow_mut().motion(dx, dy, now);
+                }
+            }
+            wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } if button == LEFT => {
+                if let Some(core) = &cube {
+                    core.borrow_mut().press(now);
+                }
+            }
+            wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } if button == LEFT => {
+                if let Some(core) = &cube {
+                    core.borrow_mut().release(now);
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(wl_pointer::Axis::HorizontalScroll), discrete, .. } => {
+                self.wheel.0 += discrete as f32;
+            }
+            wl_pointer::Event::AxisDiscrete { discrete, .. } => self.wheel.1 += discrete as f32,
+            wl_pointer::Event::Axis { value, .. } => self.wheel.1 += value as f32,
+            wl_pointer::Event::Frame => {
+                let (h, v) = self.wheel;
+                self.wheel = (0.0, 0.0);
+                // Down or right is the next workspace, as SUPER+wheel is.
+                if h + v != 0.0 && let Some(core) = &cube {
+                    core.borrow_mut().wheel(h + v > 0.0, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A face's capture ended, well or not: the next one, or the cube.
+    fn cube_next(&mut self, mut plan: CubePlan) {
+        while let Some(next) = plan.todo.pop_front() {
+            let name = plan.faces[next].ws.clone();
+            if self.begin_workspace_capture(&name, sink()).is_ok() && self.pending.is_some() {
+                plan.capturing = Some(next);
+                self.cube_plan = Some(plan);
+                self.after_capture = Some(AfterCapture::CubeFace { index: next });
+                return;
+            }
+            log::info!("cube: {} has no scene to capture; its face stays blank", name);
+        }
+        self.start_cube(plan);
+    }
+
+    /// Every scene there is to have: the cube goes up and takes the
+    /// pointer.
+    fn start_cube(&mut self, plan: CubePlan) {
+        // Asked before anything is drawn: a device without the feature
+        // would panic in wgpu at the first frame.
+        if !self.gpu.as_ref().is_some_and(|g| g.cube_capable()) {
+            log::error!("cube: this GPU's driver cannot bind an array of textures");
+            api::respond(&plan.notify, &api::err_response("this GPU cannot draw the cube: no texture arrays"));
+            return;
+        }
+        let (bw, bh) = self.buffer_size();
+        let band = self.band_between_bars();
+        let (y0, y1) = band.unwrap_or((0, bh));
+        let aspect = bw as f32 / y1.saturating_sub(y0).max(1) as f32;
+        let params: crate::anim::cube::CubeParams =
+            crate::config::Config::load().map(|c| c.cube.into()).unwrap_or_default();
+        let (n, drag) = (plan.faces.len(), plan.drag);
+        let core: SharedCube = Rc::new(RefCell::new(CubeCore::new(
+            plan.faces,
+            plan.current,
+            params,
+            aspect,
+            band,
+            [bw, bh],
+            drag,
+            Instant::now(),
+        )));
+        let anim = Box::new(CubeAnim::new(core.clone()));
+        self.pointer_last = None;
+        match self.begin_anim(anim, plan.notify) {
+            Ok(()) => {
+                self.cube = Some(core);
+                self.set_pointer_grab(true);
+                // The region rides the next commit: one frame now.
+                let _ = self.render_current_frame();
+                log::info!("cube: up, {n} faces, the pointer is the daemon's{}", if drag { " — a drag already holds it" } else { "" });
+            }
+            Err(e) => log::warn!("cube: could not start ({e})"),
+        }
+    }
+
+    /// A cube up: its idle exit, and the workspace switch once it is
+    /// flat on the face it chose.
+    fn tick_cube(&mut self) {
+        let Some(core) = self.cube.clone() else { return };
+        let now = Instant::now();
+        let (settled, switch) = {
+            let mut c = core.borrow_mut();
+            if matches!(c.stage, Stage::Up)
+                && now.duration_since(c.last_event) >= Duration::from_secs(c.params.idle_s)
+            {
+                log::info!("cube: no hand for {} s — letting go", c.params.idle_s);
+                c.release(now);
+            }
+            (c.stage == Stage::Settled, c.take_switch())
+        };
+        // Flat on its face: the switch, if the face is not the one the
+        // cube came from — and the hold either way, or a cube that
+        // never left its first face would sit there for good (it did).
+        if settled {
+            if let Some(ws) = switch {
+                let here = self.compositor.view_workspace().ok();
+                if here.as_deref() != Some(ws.as_str()) {
+                    match self.compositor.focus_workspace(&ws) {
+                        Ok(()) => log::info!("cube: → {ws}"),
+                        Err(e) => log::warn!("cube: could not switch to {ws} ({e})"),
+                    }
+                }
+            }
+            core.borrow_mut().switched(now);
+        }
+    }
+
     /// What the rotation needs besides the old view: the destination's
     /// scene, the compositor's own background as the wall behind both,
     /// the configured gap, and the strip between the bars (hyprimate's
@@ -3292,8 +3541,15 @@ pub fn run_session(
     surface.set_input_region(Some(no_input.wl_region()));
     // Sys wayland backend: raw wl_display pointer for the wgpu surface.
     let display_ptr = conn.backend().display_ptr() as *mut std::ffi::c_void;
-    let mut state = OverlayState::new(compositor, &globals, &qh, surface.clone(), display_ptr);
+    let mut state = OverlayState::new(compositor, &globals, &qh, surface.clone(), display_ptr, conn.clone(), no_input);
     state.wl_compositor = Some(wl_compositor.clone());
+    // The pointer, for the cube and nothing else: bound now, listened
+    // to only while an input region is up.
+    if let Ok(seat) = globals.bind::<WlSeat, OverlayState, _>(&qh, 1..=9, SeatData) {
+        state.pointer = Some(seat.get_pointer(&qh, PointerData));
+    } else {
+        log::info!("no wl_seat: the cube cannot be turned by the hand");
+    }
 
     // Let output names arrive so the focused output can be matched below.
     queue.roundtrip(&mut state).map_err(|e| format!("initial roundtrip failed: {e}"))?;
@@ -3609,6 +3865,8 @@ pub fn run_session(
         // A move-and-follow past its move, not yet decided: this pass
         // has Hyprland's events for it.
         state.decide_move_hold();
+        // A cube up: its idle exit, and the switch once it is flat.
+        state.tick_cube();
 
         // Capture stalled?
         if state
@@ -3861,6 +4119,85 @@ fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String,
     }
 }
 
+/// A stream nobody reads, for a capture whose replies nobody wants.
+fn sink() -> UnixStream {
+    UnixStream::pair().expect("socketpair").0
+}
+
+/// Raise the cube: every face's scene is captured first — the view by
+/// screencopy, the other workspaces by their own capture, one after
+/// another, while the overlay is still transparent — and then the cube
+/// starts and the pointer is taken. Asked again while a cube is up, it
+/// lets go where it is.
+fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
+    if let Some(core) = state.cube.clone() {
+        core.borrow_mut().release(Instant::now());
+        api::respond(&stream, &api::ok_response("cube-letting-go"));
+        return;
+    }
+    if state.cube_plan.is_some() {
+        api::respond(&stream, &api::err_response("busy: a cube is being raised"));
+        return;
+    }
+    if state.anim.is_some() {
+        drop(state.stop_anim());
+    }
+    if state.pointer.is_none() {
+        api::respond(&stream, &api::err_response("no pointer: this compositor offered no seat, so the cube could not be turned"));
+        return;
+    }
+    if state.region_all.is_none() {
+        api::respond(&stream, &api::err_response("the overlay has no size yet"));
+        return;
+    }
+    if !state.gpu.as_ref().is_some_and(|g| g.cube_capable()) {
+        api::respond(&stream, &api::err_response("this GPU cannot draw the cube: no texture arrays"));
+        return;
+    }
+    let ring = match state.compositor.workspace_ring() {
+        Ok(ring) => ring,
+        Err(e) => {
+            api::respond(&stream, &api::err_response(&e));
+            return;
+        }
+    };
+    if ring.len() < 2 {
+        api::respond(&stream, &api::err_response("the cube needs two workspaces on this monitor"));
+        return;
+    }
+    if ring.len() > crate::gpu::CUBE_MAX_FACES {
+        api::respond(
+            &stream,
+            &api::err_response(&format!(
+                "{} workspaces is more faces than the cube has ({}); close some",
+                ring.len(),
+                crate::gpu::CUBE_MAX_FACES
+            )),
+        );
+        return;
+    }
+    let Some(output) = state.output_rect else {
+        api::respond(&stream, &api::err_response("no output to capture"));
+        return;
+    };
+    let on = state.compositor.view_workspace().ok();
+    let current = ring.iter().position(|(_, n)| Some(n.as_str()) == on.as_deref()).unwrap_or(0);
+    let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None }).collect();
+    let todo: VecDeque<usize> = (0..faces.len()).filter(|i| *i != current).collect();
+    let n = faces.len();
+    let mut plan = CubePlan { faces, current, drag, todo, capturing: None, notify: stream };
+    log::info!("cube: raising over {n} faces, on {}", plan.faces[current].ws);
+    // The view first.
+    plan.capturing = Some(current);
+    state.cube_plan = Some(plan);
+    let started = state.begin_capture(Some(output), sink()).is_ok() && state.pending.is_some();
+    if started {
+        state.after_capture = Some(AfterCapture::CubeFace { index: current });
+    } else if let Some(plan) = state.cube_plan.take() {
+        api::respond(&plan.notify, &api::err_response("the view did not capture"));
+    }
+}
+
 /// Read the connected client until its request is complete, then route it.
 fn handle_client(core: &mut Core, state: &mut OverlayState) {
     let stream = core.client.as_mut().expect("client present");
@@ -3937,6 +4274,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Workspace { target, follow } => route_workspace(state, stream, target, follow),
+        api::Request::Cube { drag } => begin_cube(state, stream, drag),
         api::Request::Capture { rect, toplevel, workspace } => {
             if let Some(name) = workspace {
                 if let Err(e) = state.begin_workspace_capture(&name, stream) {
@@ -4234,6 +4572,8 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 "effects": &crate::anim::close_effects(),
                 "hidden": state.hidden.iter().map(|(a, _)| a).collect::<Vec<_>>(),
                 "drag": state.drag.name(),
+                "cube": state.cube.is_some(),
+                "pointer": state.pointer_held,
                 "drag_window": match &state.drag {
                     Drag::Watch(Some(w)) => Some(w.address.clone()),
                     Drag::Following { address, .. } => Some(address.clone()),
@@ -4303,6 +4643,19 @@ impl LayerShellHandler for OverlayState {
         // size; guard against zero anyway.
         self.width = NonZeroU32::new(configure.new_size.0).map_or(1, NonZeroU32::get);
         self.height = NonZeroU32::new(configure.new_size.1).map_or(1, NonZeroU32::get);
+        // The input region the cube takes is whatever the surface is now.
+        if let Some(comp) = self.wl_compositor.clone() {
+            match Region::new(&comp) {
+                Ok(region) => {
+                    region.add(0, 0, self.width as i32, self.height as i32);
+                    self.region_all = Some(region);
+                    if self.pointer_held {
+                        self.set_pointer_grab(false);
+                    }
+                }
+                Err(e) => log::warn!("input region: {e}"),
+            }
+        }
 
         if self.gpu.is_none() {
             // SAFETY: display_ptr + the wl_surface outlive the session;
@@ -4450,6 +4803,40 @@ smithay_client_toolkit::delegate_dispatch2!(OverlayState);
 // ---------------------------------------------------------------------------
 
 /// UserData for the screencopy manager (it emits no events).
+/// UserData: the seat. Its events are nothing to this daemon; the
+/// pointer it hands out is what the cube turns by.
+#[derive(Debug)]
+struct SeatData;
+
+impl Dispatch2<WlSeat, OverlayState> for SeatData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &WlSeat,
+        _event: wl_seat::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+/// UserData: the pointer, for the cube.
+#[derive(Debug)]
+struct PointerData;
+
+impl Dispatch2<WlPointer, OverlayState> for PointerData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &WlPointer,
+        event: wl_pointer::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+        state.on_pointer(event);
+    }
+}
+
 struct CaptureManagerData;
 
 impl Dispatch2<ZwlrScreencopyManagerV1, OverlayState> for CaptureManagerData {

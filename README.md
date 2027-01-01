@@ -352,6 +352,47 @@ own wallpaper would stand still under rotating windows in hyprimate,
 it rotates with them here — that branch needs layer captures a client
 outside the compositor cannot take.
 
+## The cube: the workspaces in the hand
+
+**`SUPER+SHIFT + left-drag`** — hold, drag, let go. The old Compiz cube.
+The press raises the monitor's workspaces as the faces of a prism
+around a vertical axis, the drag turns it (pull right and the neighbour
+on the left comes in), a vertical drag tips it to show its caps, and
+letting go snaps it to the nearest face and zooms back in *there*: the
+switch happens under it, exactly as a routed transition's does. The
+wheel steps one face. A bare `hypreffectsd cube` raises it to be
+dragged with a plain left button; asked again while up, it lets go
+where it is.
+
+The look is hyprimate's cube's — its focal length, the bluish light on
+a face, the colours of its caps, `zoom` and `tilt` as parameters — but
+hyprimate's cube is a quarter turn between two faces on a timer; the
+ring of every workspace and the grab are this daemon's own
+(`shaders/cube.wgsl` has the geometry). Every face is a capture of its
+workspace taken as the cube is raised — the overlay is opaque once the
+cube is up, and it would be in any capture taken after — so a cube over
+N workspaces takes about 35 + 30·(N−1) ms to appear. The flat state is
+the screen pixel for pixel, which is what makes the zoom out and back
+in seamless.
+
+The pointer is the daemon's only while the cube is up, and it goes back
+on every road out: the release, the wheel's step, a second `cube`,
+`stop`, eight seconds without a hand, the daemon dying.
+
+```toml
+[cube]
+zoom = 0.5          # how far back the camera goes, 0..1
+tilt = 30.0         # degrees a vertical drag may tip it
+px_per_face = 360.0 # a horizontal drag this long turns it one face
+enter_ms = 350      # the zoom out, and back in
+snap_ms = 300       # the turn to a face once the hand lets go
+hold_ms = 250       # flat on the new face while the compositor's own
+                    # workspace animation finishes underneath
+idle_s = 8          # no hand this long, and it lets go
+```
+
+`tools/rig-cube.sh` exercises it with the compositor moving the pointer.
+
 ## Smoke: hyprimate's, as a close
 
 `smoke` in the `[close]` list (it is in the default one, and in
@@ -502,6 +543,8 @@ hypreffectsd preview morph-cloth  # (rect B is a stand-in: a third in from the e
 hypreffectsd preview drag-cloth   # the drag cloth on a scripted path; nothing is dragged
 hypreffectsd preview smoke        # hyprimate's smoke over the focused window; nothing is closed
 hypreffectsd workspace m+1         # a workspace switch with its transition (also: m-1, previous_per_monitor, 3)
+hypreffectsd workspace --move 3    # move the focused window there, and follow
+hypreffectsd cube [--drag]         # the interactive cube; --drag: the press is already holding it
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,

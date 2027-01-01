@@ -136,6 +136,26 @@ impl Compositor for Hyprland {
         Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
     }
 
+    fn workspace_ring(&self) -> Result<Vec<(i64, String)>, String> {
+        let out = hyprctl(&["workspaces", "-j"])?;
+        let v: Value = serde_json::from_slice(&out).map_err(|e| format!("hyprctl workspaces unparsable: {e}"))?;
+        let monitor = focused_output().map(|o| o.name);
+        let mut ring: Vec<(i64, String)> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|ws| monitor.as_ref().is_none_or(|m| ws.get("monitor").and_then(|n| n.as_str()) == Some(m.as_str())))
+            .filter_map(|ws| {
+                Some((
+                    ws.get("id").and_then(|i| i.as_i64())?,
+                    ws.get("name").and_then(|n| n.as_str())?.to_string(),
+                ))
+            })
+            .collect();
+        ring.sort();
+        Ok(ring)
+    }
+
     /// `misc:background_color`: Hyprland's parser builds its colour
     /// ints as `0xFF000000 | r << 16 | g << 8 | b`.
     fn background_color(&self) -> Option<[f32; 4]> {

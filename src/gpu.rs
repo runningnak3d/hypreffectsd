@@ -126,6 +126,9 @@ pub enum DrawOp<'a> {
         uniforms: RotationUniforms,
         band: Option<(u32, u32)>,
     },
+    /// The interactive cube: the workspaces as the faces of a prism
+    /// (`shaders/cube.wgsl`), one draw, the bars' band left alone.
+    Cube(CubeDraw<'a>),
 }
 
 /// hyprimate's workspace rotation: the old view swings out as the new
@@ -140,6 +143,47 @@ pub struct RotationUniforms {
     pub hx_b: [f32; 4],
     /// The gap's colour.
     pub hx_c: [f32; 4],
+}
+
+/// The most faces a cube has: one binding in the shader's texture array.
+pub const CUBE_MAX_FACES: usize = 12;
+
+/// The cube's uniform block (`shaders/cube.wgsl`): the view, the prism,
+/// the band, one slice per face.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct CubeUniforms {
+    /// yaw, pitch, dist, aspect (the band's w/h).
+    pub view: [f32; 4],
+    /// n, step, scale_y, center: the band's share of the surface's
+    /// height and its centre in clip space.
+    pub params: [f32; 4],
+    /// uv0, uv1: the rows of a full-output capture a face shows.
+    pub crop: [f32; 4],
+    /// Per face: angle, kind (0 an image, 1 blank), spare, spare.
+    pub slices: [[f32; 4]; CUBE_MAX_FACES],
+}
+
+/// How many bytes the cube's block takes.
+pub const CUBE_UNIFORM_SIZE: u64 = 16 * (3 + CUBE_MAX_FACES) as u64;
+
+/// The cube's pipeline and bind groups. The faces are a binding array,
+/// which wgpu keeps in a bind group of its own; the view and the
+/// sampler sit in another, around a uniform block of the cube's own
+/// (a group may not mix an array with a dynamically offset buffer).
+#[derive(Clone)]
+struct CubeAssets {
+    pipe: wgpu::RenderPipeline,
+    view: wgpu::BindGroup,
+    faces_layout: wgpu::BindGroupLayout,
+}
+
+/// One frame of the cube: a texture per face in ring order (`None`:
+/// blank), the block, and the band between the bars it is drawn in.
+pub struct CubeDraw<'a> {
+    pub faces: Vec<Option<&'a wgpu::Texture>>,
+    pub uniforms: CubeUniforms,
+    pub band: Option<(u32, u32)>,
 }
 
 /// The smoke solver's uniform block: the model's twenty-two vec4s
@@ -282,6 +326,11 @@ pub struct Gpu {
     smoke: Option<smoke::Sim>,
     /// The rotation's pipeline and layout, built on first use.
     rotation: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// The cube's pipeline and layout, built on first use; the 1×1 black
+    /// texture a face with no capture yet shows.
+    cube: Option<CubeAssets>,
+    cube_buffer: Option<wgpu::Buffer>,
+    blank: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 struct ClothAssets {
@@ -339,12 +388,30 @@ pub unsafe fn create_gpu(
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("hypreffectsd"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        // The cube binds an array of twelve textures and indexes it per
+        // face: device features, and the shader says so too.
+        required_features: adapter.features()
+            & (wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING),
+        // … and the cube's twelve textures are a device *limit*, which
+        // defaults to none: asked for here, as far as the adapter goes.
+        required_limits: wgpu::Limits {
+            max_binding_array_elements_per_shader_stage: adapter
+                .limits()
+                .max_binding_array_elements_per_shader_stage
+                .min(CUBE_MAX_FACES as u32),
+            ..wgpu::Limits::default()
+        },
         default_queue: wgpu::QueueDescriptor { label: Some("hypreffectsd") },
         ..Default::default()
     }))
     .map_err(|e| format!("wgpu device request failed: {e}"))?;
+    if device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
+        && device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_FACES as u32
+    {
+        log::info!("texture arrays: the cube can be drawn");
+    } else {
+        log::warn!("no texture arrays on this device: the cube is refused");
+    }
     // Validation problems must log, not kill the daemon (wgpu's default
     // handler panics).
     let error_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
@@ -577,6 +644,9 @@ pub unsafe fn create_gpu(
         cloth: None,
         smoke: None,
         rotation: None,
+        cube: None,
+        cube_buffer: None,
+        blank: None,
     })
 }
 
@@ -662,6 +732,131 @@ impl Gpu {
         });
         self.rotation = Some((pipe.clone(), layout.clone()));
         (pipe, layout)
+    }
+
+    /// Build (once) the cube's pipeline and bind groups: the block and
+    /// the sampler in one group, a fixed array of twelve textures in
+    /// the other — wgpu keeps a binding array in a group of its own.
+    /// See `shaders/cube.wgsl`.
+    fn cube_assets(&mut self) -> CubeAssets {
+        if let Some(assets) = &self.cube {
+            return assets.clone();
+        }
+        let view_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hypreffectsd-cube-view-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(CUBE_UNIFORM_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let faces_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hypreffectsd-cube-faces-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: std::num::NonZeroU32::new(CUBE_MAX_FACES as u32),
+            }],
+        });
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hypreffectsd-cube-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cube.wgsl").into()),
+        });
+        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hypreffectsd-cube-pipeline-layout"),
+            bind_group_layouts: &[Some(&view_layout), Some(&faces_layout)],
+            immediate_size: 0,
+        });
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hypreffectsd-cube-pipe"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hypreffectsd-cube-uniforms"),
+            size: CUBE_UNIFORM_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let view = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hypreffectsd-cube-view"),
+            layout: &view_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let assets = CubeAssets { pipe, view, faces_layout };
+        self.cube = Some(assets.clone());
+        self.cube_buffer = Some(uniforms);
+        assets
+    }
+
+    /// The cube's uniform buffer, for the frame's write.
+    fn cube_uniforms(&self) -> wgpu::Buffer {
+        self.cube_buffer.clone().expect("cube assets are built before the first cube frame")
+    }
+
+    /// Whether this device can draw the cube (its array of textures is
+    /// a device feature; a compositor's GPU driver may not offer it).
+    pub fn cube_capable(&self) -> bool {
+        self.device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY)
+            && self.device.limits().max_binding_array_elements_per_shader_stage >= CUBE_MAX_FACES as u32
+    }
+
+    /// The 1×1 black texture a blank face shows, made once.
+    fn blank_view(&mut self) -> wgpu::TextureView {
+        if let Some((_, view)) = &self.blank {
+            return view.clone();
+        }
+        let texture = self.upload_texture(1, 1, &[0, 0, 0, 0xff]);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.blank = Some((texture, view.clone()));
+        view
     }
 
     /// Build (once) the drag cloth's pipeline and buffers.
@@ -1452,7 +1647,8 @@ impl Gpu {
                 | DrawOp::Effect { .. }
                 | DrawOp::Cloth { .. }
                 | DrawOp::Smoke { .. }
-                | DrawOp::Rotation { .. } => None,
+                | DrawOp::Rotation { .. }
+                | DrawOp::Cube(_) => None,
             })            .map(|c| wgpu::Color {
                 r: c[0] as f64,
                 g: c[1] as f64,
@@ -1645,6 +1841,43 @@ impl Gpu {
                             pass.set_scissor_rect(0, 0, self.width, self.height);
                         }
                         slot += 1;
+                    }
+                    DrawOp::Cube(cube) => {
+                        let CubeAssets { pipe, view, faces_layout } = self.cube_assets();
+                        let blank = self.blank_view();
+                        let views: Vec<wgpu::TextureView> = (0..CUBE_MAX_FACES)
+                            .map(|i| {
+                                cube.faces
+                                    .get(i)
+                                    .and_then(|t| *t)
+                                    .map_or_else(|| blank.clone(), |t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+                            })
+                            .collect();
+                        let views: Vec<&wgpu::TextureView> = views.iter().collect();
+                        let faces = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("hypreffectsd-cube-faces"),
+                            layout: &faces_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureViewArray(&views),
+                            }],
+                        });
+                        self.queue.write_buffer(&self.cube_uniforms(), 0, bytemuck::bytes_of(&cube.uniforms));
+                        pass.set_pipeline(&pipe);
+                        pass.set_bind_group(0, &view, &[]);
+                        pass.set_bind_group(1, &faces, &[]);
+                        // The bars stay the compositor's own, live, underneath.
+                        if let Some((y0, y1)) = cube.band {
+                            pass.set_scissor_rect(0, y0, self.width, y1.saturating_sub(y0));
+                        }
+                        let n = cube.faces.len().max(1) as u32;
+                        // No depth buffer: painter's order. The background
+                        // is the last instance, so it goes down first.
+                        pass.draw(0..6, 3 * n..3 * n + 1);
+                        pass.draw(0..6, 0..3 * n);
+                        if cube.band.is_some() {
+                            pass.set_scissor_rect(0, 0, self.width, self.height);
+                        }
                     }
                     DrawOp::Smoke { .. } => {
                         // The composite; the solver ran before this pass.
@@ -2111,6 +2344,19 @@ mod shader_tests {
         );
         validator.validate(&module).expect("tornado.wgsl validation error");
         println!("tornado.wgsl OK");
+    }
+
+    #[test]
+    #[test]
+    fn cube_shader_parses() {
+        let source = include_str!("../shaders/cube.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("cube.wgsl parse error");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
+        );
+        validator.validate(&module).expect("cube.wgsl validation error");
     }
 
     #[test]
