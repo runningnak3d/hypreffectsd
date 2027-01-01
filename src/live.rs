@@ -434,10 +434,32 @@ impl OverlayState {
         }
     }
 
-    /// Once a daemon frame while a drag is live: a frame, when none is
-    /// in flight and one is due.
+    /// Once a daemon frame while a drag is live.
     pub(crate) fn drag_live_tick(&mut self) {
-        let due = self.drag_live.as_ref().is_some_and(|w| w.frame.is_none() && Instant::now() >= w.next);
+        let now = Instant::now();
+        let due = self.drag_live.as_ref().is_some_and(|w| w.frame.is_none() && now >= w.next);
+        let stalled = self.drag_live.as_ref().is_some_and(|w| w.state.stalled(now, w.frame.is_some()));
+        if stalled {
+            // Asked for, and half a second later not back. Given up on:
+            // the next frame is a fresh ask — twice; the third time the
+            // cloth keeps what it has.
+            log::info!("drag: live — a frame did not come back; asking again");
+            let give_up = match self.drag_live.as_mut() {
+                Some(w) => {
+                    if let Some(frame) = w.frame.take() {
+                        frame.destroy();
+                    }
+                    w.failures += 1;
+                    w.next = now + RETRY;
+                    w.failures >= 3
+                }
+                None => false,
+            };
+            if give_up {
+                self.drag_live_drop("three frames stalled or failed");
+            }
+            return;
+        }
         if due {
             self.drag_live_ask();
         }
@@ -450,7 +472,7 @@ impl OverlayState {
             return;
         }
         let qh = self.qh.clone();
-        w.damage.clear();
+        w.state.begin(Instant::now());
         w.frame = Some(manager.capture_toplevel(0, w.handle, &qh, LiveWindowData));
         let _ = self.conn.flush();
     }
@@ -466,8 +488,9 @@ impl OverlayState {
         let Some(w) = self.drag_live.as_mut() else { return };
         // A frame may say `buffer` more than once (a type a buffer
         // each); the copy is asked for on the first, and a second ask
-        // is a protocol error.
-        if w.shm.is_some() {
+        // is a protocol error. True of *this* frame: the next begins
+        // with nothing said.
+        if !w.state.wants_buffer() {
             return;
         }
         if width == 0 || height == 0 || stride < width * 4 {
@@ -508,7 +531,7 @@ impl OverlayState {
                 qh,
             ));
         }
-        w.shm = Some((format, width, height, stride));
+        w.state.shm = Some((format, width, height, stride));
         // `ignore_damage` set: the copy comes at once, and says nothing
         // of what changed — so every frame is all of it.
         w.frame.as_ref().expect("the frame that said this").copy(w.buffer.as_ref().expect("the buffer was just made"), 1);
@@ -522,11 +545,11 @@ impl OverlayState {
         let Some(w) = self.drag_live.as_mut() else { return };
         let Some(frame) = w.frame.take() else { return };
         frame.destroy();
-        let Some((format, width, height, stride)) = w.shm else { return };
+        let Some((format, width, height, stride)) = w.state.shm else { return };
         // Nothing was held for damage, so nothing says what changed: a
         // damage event is not sent with `ignore_damage`. All of it, in
         // one write. (Should the compositor say anyway, it is obeyed.)
-        let said: Vec<(u32, u32, u32, u32)> = std::mem::take(&mut w.damage)
+        let said: Vec<(u32, u32, u32, u32)> = std::mem::take(&mut w.state.damage)
             .into_iter()
             .filter_map(|(x, y, rw, rh)| clipped(x as i32, y as i32, rw as i32, rh as i32, width, height))
             .collect();
@@ -598,6 +621,47 @@ const FRAME: Duration = Duration::from_millis(33);
 /// How long before another try after a frame failed.
 const RETRY: Duration = Duration::from_millis(250);
 
+/// A frame of a dragged window that has not come back in this long is
+/// given up on: the copy is of the window as it is, and should land
+/// within a frame or two. (The first live drag stalled on a flag that
+/// was never cleared for the next frame — this is the net under that
+/// class of mistake.)
+const FRAME_STALL: Duration = Duration::from_millis(500);
+
+/// What is true of the frame in flight, and of nothing longer.
+#[derive(Default)]
+struct FrameState {
+    /// What the frame said of its buffer: format, width, height, stride.
+    shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    damage: Vec<(u32, u32, u32, u32)>,
+    /// When the frame was asked for.
+    asked: Option<Instant>,
+}
+
+impl FrameState {
+    /// A frame is asked for. Everything it will say is the frame's own:
+    /// the buffer it wants has not been said yet, whatever the last
+    /// frame said. (It was here that the first live drag froze: the
+    /// once-a-frame guard was never cleared for the next frame, so the
+    /// second frame's buffer was refused and its copy never asked.)
+    fn begin(&mut self, now: Instant) {
+        self.shm = None;
+        self.damage.clear();
+        self.asked = Some(now);
+    }
+
+    /// Whether the frame in flight is waiting for its buffer to be said
+    /// — true until the first `buffer` event, false for the rest.
+    fn wants_buffer(&self) -> bool {
+        self.shm.is_none()
+    }
+
+    /// Whether a frame in flight has taken too long.
+    fn stalled(&self, now: Instant, in_flight: bool) -> bool {
+        in_flight && self.asked.is_some_and(|t| now.duration_since(t) > FRAME_STALL)
+    }
+}
+
 /// A dragged window, live: the cloth samples `picture`, and the
 /// window's own frames are written into it.
 pub(crate) struct LiveWindow {
@@ -606,13 +670,13 @@ pub(crate) struct LiveWindow {
     /// size when the window changes size under the cloth.
     picture: crate::anim::drag::Picture,
     frame: Option<HyprlandToplevelExportFrameV1>,
-    /// What the frame said of its buffer: format, width, height, stride.
-    shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    /// The frame in flight's own.
+    state: FrameState,
     /// The width, height and stride the pool and buffer were made for.
     made: Option<(u32, u32, u32)>,
     pool: Option<RawPool>,
     buffer: Option<wayland_client::protocol::wl_buffer::WlBuffer>,
-    damage: Vec<(u32, u32, u32, u32)>,
+    /// When to ask for the next frame.
     next: Instant,
     failures: u8,
     frames: u64,
@@ -627,11 +691,10 @@ impl LiveWindow {
             handle,
             picture,
             frame: None,
-            shm: None,
+            state: FrameState::default(),
             made: None,
             pool: None,
             buffer: None,
-            damage: Vec::new(),
             next: Instant::now(),
             failures: 0,
             frames: 0,
@@ -663,7 +726,7 @@ impl Dispatch2<HyprlandToplevelExportFrameV1, OverlayState> for LiveWindowData {
             E::Buffer { format, width, height, stride } => state.drag_live_buffer(format, width, height, stride, qh),
             E::Damage { x, y, width, height } => {
                 if let Some(w) = state.drag_live.as_mut() {
-                    w.damage.push((x, y, width, height));
+                    w.state.damage.push((x, y, width, height));
                 }
             }
             E::Ready { .. } => state.drag_live_ready(),
@@ -726,6 +789,26 @@ mod tests {
         // Two far corners: as they came.
         assert_eq!(coalesce(vec![(0, 0, 5, 5), (95, 95, 5, 5)], 100, 100), vec![(0, 0, 5, 5), (95, 95, 5, 5)]);
         assert_eq!(coalesce(vec![(3, 4, 5, 6)], 100, 100), vec![(3, 4, 5, 6)]);
+    }
+
+    #[test]
+    fn every_frame_wants_its_buffer_said_once() {
+        // The first live drag froze on this: the once-a-frame guard was
+        // never cleared for the next frame, so the second frame's buffer
+        // was refused and its copy never asked for — "over, 1 frame(s)".
+        let mut state = FrameState::default();
+        let now = Instant::now();
+        assert!(state.wants_buffer(), "a frame begins with nothing said");
+        state.begin(now);
+        assert!(state.wants_buffer());
+        state.shm = Some((wl_shm::Format::Argb8888, 10, 10, 40));
+        assert!(!state.wants_buffer(), "a second buffer event for the same frame is refused");
+        state.begin(now + FRAME);
+        assert!(state.wants_buffer(), "and the next frame's first is the first again");
+        // The net under that class of mistake.
+        assert!(!state.stalled(now + FRAME, false), "no frame in flight is not a stall");
+        assert!(!state.stalled(now + FRAME + FRAME_STALL / 2, true), "a while in flight is not yet");
+        assert!(state.stalled(now + FRAME + FRAME_STALL + Duration::from_millis(1), true), "past half a second in flight is");
     }
 
     #[test]
