@@ -1,0 +1,484 @@
+# Architecture
+
+**For people who want to change hypreffectsd.** The README tells the
+story effect by effect; this is the map: what lives where, how the
+pieces fit, what every chain promises, and the traps each of them has
+already sprung. Paths are from the repo root.
+
+```
+                    keybind / CLI                      ─────────────────────┐
+   ┌──────────────────────────────────────────┐                          │
+   │  hypreffectsd <command>   (src/main.rs)  │  JSON, one line          │
+   │  a thin client — or the daemon           │  $XDG_RUNTIME_DIR/       │
+   └───────────────┬──────────────────────────┘  hypreffectsd.sock       │
+                   │                                                       │
+   ┌───────────────▼───────────────────────────────────────────────────┐ │
+   │  the daemon: one thread, one Wayland connection, one poll loop    │ │
+   │  src/wayland.rs — OverlayState: the capture and chain machinery   │ │
+   │                                                                   │ │
+   │   capture ──► wgpu texture ──► an Animation ──► DrawOps ──► Gpu   │ │
+   │   zwlr_screencopy_v1               (src/anim/)      (src/gpu.rs)  │ │
+   │   hyprland_toplevel_export_v1                                     │ │
+   │   ext-image-copy-capture-v1                                        │ │
+   │        │                                                          │ │
+   │        └──► trait Compositor (src/compositor/) ◄── hypr.rs ───────┼─┘
+   │             focus, close, move, hide, rules, events    the only file
+   │             in the daemon's vocabulary                 that says Hyprland
+   └───────────────────────────────────────────────────────────────────┘
+```
+
+## Three ideas the whole thing rests on
+
+1. **Ported, not re-imagined.** Every effect that comes from somewhere —
+   Burn-My-Windows, hyprimate — runs *their* shader or *their* solver.
+   Their GLSL is compiled at build time by naga (`build/*.rs`), never
+   hand-translated; their CPU models are ported line for line with a
+   test that the SIMD and scalar paths agree. An original effect is
+   written in WGSL under `shaders/`.
+2. **The compositor seam.** The engine knows no compositor. Everything
+   a compositor is asked for goes through `trait Compositor`
+   (`src/compositor/mod.rs`) with `Capabilities` saying what the current
+   one can do. A test, `nothing_outside_the_adapter_names_the_compositor`,
+   fails the build if any other module says `hypr::` or shells out to
+   `hyprctl`.
+3. **A routed action always ends where it said.** A keybind that goes
+   through the daemon must never be the reason a close did not close or
+   a switch did not switch. Every chain has one happy road and several
+   named ways out, and every way out still does the user's action the
+   plain way. The last line of that promise is the CLI itself: with the
+   daemon down, `hypreffectsd workspace <t>` asks the compositor to
+   focus the workspace directly.
+
+And one style rule: **nothing is judged on a live desktop that can be
+judged off it.** `preview` plays a close effect over a window without
+closing it, `debugrender` renders a frame with no daemon at all, and
+`tools/rig-move.sh` exercises the workspace chains on a disposable
+window. Close effects kill the focused window by design; a test run
+that picks the wrong window eats someone's terminal.
+
+## The repo
+
+| path | what |
+|---|---|
+| `src/main.rs` | the binary: `daemon` runs the session; everything else is the CLI, a thin client of the socket |
+| `src/wayland.rs` | the daemon: the overlay surface, the poll loop, every capture and every action chain (`OverlayState`, ~4.7k lines — the heart) |
+| `src/gpu.rs`, `src/gpu/smoke.rs` | wgpu device, the overlay surface, `DrawOp` frames, the pipelines; hyprimate's fluid solver passes |
+| `src/anim/` | one module per animation family; the `Animation` trait in `mod.rs` |
+| `src/anim/dragcloth/` | hyprimate's cloth solver (XPBD, 120 Hz, AVX2 with a scalar twin) |
+| `src/anim/smoke/` | hyprimate's smoke: the CPU model that plans a close; the GPU side is `gpu/smoke.rs` |
+| `src/compositor/` | the seam: `mod.rs` the trait and capabilities, `hypr.rs` the Hyprland adapter |
+| `src/ghost.rs` | the daemon's own toplevels: the ghost placeholder, residents, the sheet |
+| `src/config.rs` | `~/.config/hypreffectsd/config.toml` — per-action effect lists and the material tables |
+| `src/api.rs` | the socket protocol: `Request`, replies, `run_client`/`try_client` |
+| `src/debugrender.rs` | headless frame renderer (look-dev, the README's GIFs) |
+| `build.rs`, `build/` | the build-time shader pipeline: `bmw.rs`, `smoke.rs`, `rotation.rs` |
+| `shaders/` | the original WGSL effects — `tornado.wgsl`, `lava.wgsl`, `tidal.wgsl` — and the supporting `ghost.wgsl` (plain textured quads), `morph.wgsl`, `dragcloth.wgsl` |
+| `resources/bmw/` | Burn-My-Windows' GLSL and images, vendored unchanged (`UPSTREAM_SHA`), `defaults.json`, `skip.txt` |
+| `resources/hyprimate/` | hyprimate's `rotation.frag`, the smoke passes, the provenance README (Apache-2.0) |
+| `protocols/` | Wayland protocol XMLs this daemon generates itself |
+| `tools/` | `rig-move.sh` (the workspace-chain rig), `bmw_defaults.py` |
+| `packaging/` | the systemd user unit, the Arch `PKGBUILD` |
+| `docs/` | the GIFs and this file |
+
+## The process
+
+One thread. `main` calls `run_session` (`src/wayland.rs`); when the
+compositor restarts and the connection dies, `main` re-enters it until
+a `Shutdown` request — that is how the daemon survives a Hyprland
+reload or restart.
+
+Inside, a `polling` poller multiplexes four fds:
+
+| token | fd | what wakes it |
+|---|---|---|
+| `TOK_WAYLAND` | the Wayland connection | configures, frame callbacks, capture events, ext-workspace handles |
+| `TOK_API` | the listening socket | a client connecting |
+| `TOK_CLIENT` | the current client | its request line |
+| `TOK_EVENTS` | Hyprland's `socket2` | `workspace>>`, `openwindow>>`, `destroyworkspace>>`, `changefloatingmode>>`, `configreloaded>>` |
+
+plus **deadlines**: the running animation's end, a capture's timeout
+(`CAPTURE_TIMEOUT`, 2 s), a hold's backstop. Idle — no animation, no
+capture, no chain — the poll has **no timeout**: zero CPU. An animated
+piece renders on every wake but never twice inside `MIN_PRESENT`
+(12 ms); a still piece renders once on its edges.
+
+After the events of a pass are in, the loop runs the ticks: the close
+chain, the morph chain, the drag watch, the hidden-window watchdog, a
+move-and-follow waiting to be decided.
+
+The overlay is a `zwlr_layer_shell_v1` surface on the top layer,
+namespace `hypreffectsd`, fullscreen, no keyboard interactivity, an
+empty input region. wgpu renders to it through Vulkan (Mailbox present
+mode when offered, FIFO otherwise).
+
+## Capture: four kinds, one machine
+
+An effect needs pixels it does not own. There are four sources, and
+which one an effect uses is the most consequential choice it makes:
+
+| `CaptureFrame` | protocol | what it gives | used by |
+|---|---|---|---|
+| `Screencopy` | `zwlr_screencopy_v1` | a rectangle of the output, everything visible in it — windows, bars, and the overlay itself when it is opaque | closes, morphs, the old view of a workspace switch |
+| `Toplevel` | `hyprland_toplevel_export_v1` | one window's own surface, nothing else, sharp at speed | the drag cloth |
+| `Workspace` | `ext-image-copy-capture_v1` over `hyprland-workspace-image-capture-source-v1` | a workspace's own scene, on screen or not: its windows on the monitor's layers — and every layer surface on the monitor | the destination of a rotation |
+| — (a window, not a capture) | `hypreffectsd-sheet`, the daemon's own toplevel | the old view shown *as a window* on the old workspace | the move-and-follow's hold |
+
+All of them end the same way: rows are gathered tight from an SHM pool
+honouring the stride, forced opaque, and uploaded to a wgpu texture
+that lands in a table under an id (`textures: tex_id → TextureEntry`).
+The **first frame of every animation is that texture drawn exactly
+where the pixels came from** — that is why the handoff from "real
+window" to "animation" is invisible.
+
+A capture is a small state machine (`PendingCapture`): `begin_*` sends
+the request; events (`FrameEvent`: `Buffer`, `BufferDone`, `Flags`,
+`Damage`, `SessionReady`, `Ready`, `Failed`) arrive through the
+dispatchers in `src/wayland.rs`; `finish_capture` uploads and then
+runs `after_capture`, the tag saying what the pixels were for
+(`AfterCapture`: `Close`, `Stash`, `Drag`, `Workspace`, `Preview`,
+`Morph`). `fail_capture` answers the client, drops the frame, and —
+for the chains that were waiting on it — takes their way out.
+
+**The trap that rules them all:** the overlay is a layer surface on the
+monitor, and a `Workspace` capture in `everything` mode renders every
+layer on the monitor. So the destination's scene must be captured
+*while the overlay is transparent*. A chain that needs the screen
+covered during a capture cannot cover it with the overlay — it covers
+it with a window on another workspace (that is the whole reason the
+move-and-follow's sheet is a window; see below).
+
+Two smaller ones: the textures are row-0-at-top and wgpu's clip space
+is y-up, so a vertex stage ported verbatim from GLSL draws upside-down
+(`build/rotation.rs` makes the one-line turn); and a bind group with an
+unbounded `size: None` over dynamic offsets overruns the uniform ring
+and silently drops every draw after the first — bind explicit
+per-slot ranges.
+
+## Rendering and the build-time shader pipeline
+
+`Gpu::render(&[DrawOp])` takes a frame description — `Clear`,
+`Texture` (a captured texture in a rect, a plain quad), `Tornado`,
+`Effect` (a library effect's uniform slot), `Cloth` (the drag cloth's
+mesh), `Smoke` (the solver's composite), `Rotation` (hyprimate's
+workspace rotation, with the band between the bars left to the real
+bars by scissor) — and draws it all in one pass, premultiplied alpha
+over the transparent surface.
+
+Uniforms live in one ring buffer of slots; a draw writes its block into
+the next free slot and binds it by dynamic offset. Meshes are built
+once (`build_storm_mesh`) as index-range *pieces*; the README's
+"Writing shaders" section has the contract for an original effect.
+
+Everything that comes from elsewhere is **compiled, not translated**.
+`build.rs` runs three ports and then validates every `shaders/*.wgsl`
+with naga — a shader mistake fails `cargo build`, never the GPU:
+
+| port | source | what the shim does |
+|---|---|---|
+| `build/bmw.rs` | `resources/bmw/*.frag` + `common.glsl` (Burn-My-Windows, GPL-3.0-or-later) | resolves each effect to its GNOME variant; collects the plain uniforms into one binding-0 block behind the host's `hx_rect`/`hx_out`/`hx_quad`; splits the sampler into texture + sampler; parses with naga's GLSL front end, writes WGSL, **re-parses with naga's WGSL front end**; emits the block's member offsets as constants (`src/bmw.rs`) so `EffectAnim` can fill any effect's block by name |
+| `build/smoke.rs` | `resources/hyprimate/smoke/*.frag` (Apache-2.0) | the seven stable-fluids passes into WGSL; the CPU model is `src/anim/smoke/model.rs` |
+| `build/rotation.rs` | `resources/hyprimate/rotation.frag` | the host's uniforms as one block of three vec4s behind hyprimate's own names, opaque-typed parameters split into texture + sampler, precision statements dropped (naga rejects them), the live-layer composition cut out (it samples layer captures a client outside the compositor cannot take), the eight-line vertex stage appended in WGSL — with the y turn |
+
+Twenty-nine of BMW's thirty-two effects run through one generic path at
+BMW's own defaults; the three that do not are *layered* effects (they
+draw the desktop behind the window) and sit in `resources/bmw/skip.txt`
+with the reason. A new upstream effect fails the build until it is
+ported or classified.
+
+## Animations and the effect lists
+
+`trait Animation` (`src/anim/mod.rs`) is small: `duration()`,
+`frame(&mut Vec<DrawOp>, elapsed) -> bool` (false = done), and
+`animated()` (false for a piece that needs no per-frame redraw). Only
+one runs at a time; `begin_anim` supersedes the running one with no
+blank between — frame 0 of the next is on screen before the old one's
+last frame leaves — and answers the old one's client "superseded".
+
+| family | module | shader / solver |
+|---|---|---|
+| the close: tornado pour, lava, tidal | `anim/tornado.rs` (+ `pool.rs`, `flash.rs`) | `shaders/tornado.wgsl`, `lava.wgsl`, `tidal.wgsl` |
+| library effects (portal, fire, 27 more) | `anim/effect.rs`, `bmw_textures.rs`, `bmw_defaults.rs` | BMW's, compiled at build time |
+| smoke | `anim/smoke/`, `gpu/smoke.rs` | hyprimate's passes + model |
+| morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
+| drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
+| workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
+
+Which effect an action runs is the user's half (`src/config.rs`): each
+action has an `effects` list and a `pick` — `random` (never the
+previous one twice), `cycle`, `first` — and an optional
+`duration_ms`. Tables: `[close]`, `[float]`, `[swap]`, `[drag]`,
+`[workspace]` for the lists; `[cloth]`, `[smoke]`, `[rotation]` for the
+materials, at the originals' defaults. The file is read on every
+request — edit it and the next action obeys. An explicit effect on the
+command (`hypreffectsd lava`) beats the list.
+
+## The compositor seam
+
+`trait Compositor` is the daemon's vocabulary: the focused window and
+its geometry, windows by address or class, the bars above the windows,
+where the view is, the monitor's own background colour, closing and
+proving it, parking a window, moving one (silently, by address —
+`move_window_silent`), nudging one, focusing a workspace or a
+direction, hiding windows, and the runtime rules. `Capabilities`
+(`placeholder_rules`, `window_geometry`, `close_by_address`,
+`park_window`, `directional_focus`, `events`, `hide_window`,
+`morph_actions`) say what a compositor can do; a request that needs
+one the current compositor lacks is refused with a reason, never faked.
+
+`src/compositor/hypr.rs` is the one implementation. It speaks two
+channels: `hyprctl` — **Lua only** in Hyprland 0.57, there is no
+`hyprctl dispatch <name> <args>` any more — for anything that changes
+state, and Hyprland's command socket (`j/activewindow`, `cursorpos`)
+for the two queries that run every frame, because a `hyprctl` process
+per frame is a percent of a core and a socket read is microseconds.
+Events arrive on `socket2` and are decoded into the daemon's
+`CompositorEvent` (`ViewChanged`, `WindowOpened`, `WorkspaceGone`,
+`FloatingChanged`, `ConfigReloaded`).
+
+Two adapter facts that have bitten, kept here because they will again:
+
+- `hl.dsp.window.move` reads `window` (a selector, `address:0x…`),
+  `workspace` and `follow` — nothing else. There is no `silent` key:
+  silent is `follow = false`. There is no `address` key: a missing
+  `window` is the **active window**. `move_window_silent` is the real
+  thing. `move_window` deliberately keeps its older, accidental
+  semantics (the active window, following) because the close chain's
+  silo teleport and the unhide were verified on that behaviour and
+  depend on it; its note in the adapter says so. Walking those two
+  through the real keys and retiring it is an open item.
+- A table's unread keys fail silently: `pcall(hl.dsp.window.move, {
+  address = …, silent = true })` builds "ok". Prove a key is read with
+  a bogus *value*, never by the absence of an error.
+
+Runtime rules (`hl.window_rule`) are registered by the adapter and
+wiped by Hyprland on every config reload; the daemon re-registers them
+on `configreloaded`.
+
+## The daemon's own windows (`src/ghost.rs`)
+
+Three roles, all xdg toplevels the daemon maps itself, all with
+client-side decorations and a chrome-killing rule:
+
+| app id | role |
+|---|---|
+| `hypreffectsd-ghost` | the **placeholder**: a transparent tile that takes a closing window's place so the layout never moves while the effect plays; a **resident** is one left mapped on an emptied workspace so the view does not bounce away |
+| `hypreffectsd-sheet` | the move-and-follow's **sheet**: the old view's pixels as a real window on the old workspace |
+
+Rules, by name so they are idempotent: `hypreffectsd-ghost-chrome`
+(no blur, no shadow, no border, no rounding), `hypreffectsd-sheet`
+(float, `move 0 0`, no animation, no max size, `hyprbars:no_bar` —
+Omarchy's bars give floating windows a title bar otherwise),
+`hypreffectsd-hidden` (a tag the morph and drag chains set, `opacity
+0`).
+
+A rule `move` is monitor-relative, and Hyprland then fits a floating
+window into the work area — a full-output window lands a bar's height
+too high. The sheet is therefore sized to the band between the bars
+(`bar_band()`), which makes the fit a no-op, and its landed geometry
+is checked against the expected one and nudged once if it is ever off.
+
+## The action chains
+
+Each is a small state machine in `OverlayState`, driven by capture
+events, compositor events and the loop's ticks, with one happy road and
+named ways out.
+
+### Close (and preview)
+
+`close [ms]`, or an explicit effect; `preview` is the same without the
+kill.
+
+1. **Capture** the focused window's rect (screencopy) and put the
+   capture up as the sheet — frame 0 is the window, pixel for pixel.
+2. **Map the ghost placeholder.** Dwindle splits the focused tile, so
+   it lands inside the old rect, invisible under the sheet.
+3. **Vanish the target.** The compositor's close acts on the *focused*
+   window, so the chain direction-refocuses the target, **verifies by
+   class** that the focus is on it, closes, and verifies the death:
+   `ChainPhase::{AwaitGhost, AwaitFocus, CloseSent}`, with
+   `CHAIN_FOCUS_GRACE` (600 ms) to make the focus true and
+   `CHAIN_CLOSE_GRACE` (2 s) for a slow app to actually die — the pour
+   pauses meanwhile rather than a second close being queued into it.
+   Failures retry, degrade (destroy the ghost, kill under the sheet),
+   and finally cancel with an error rather than a false success.
+4. **The effect** runs over the sheet.
+5. **Endgame.** Windows remain → the ghost is released and the reflow
+   happens once, at the end. The workspace is empty → the ghost stays
+   as a **resident** until a window opens there (`openwindow`) or the
+   view moves on. A resident can hold focus, which is why `close`
+   refuses to storm anything of the daemon's own.
+
+`stash` is the close chain with the kill replaced by a teleport to
+`special:storm` (verified); `open` is the reverse storm that brings a
+stashed window home (`pending_unhide`).
+
+### Morph: float and swap
+
+`float` toggles the focused window's floating state; `swap <dir>`
+swaps it with a neighbour. Both are **hide → dispatch → settle →
+animate → reveal** (`MorphPhase`):
+
+1. Capture each window that will move (a swap: both), at its rect.
+2. **Hide** it: tag `hypreffectsd-hidden`, which a runtime rule turns
+   into `opacity 0`. A tag is reversible by construction — removing it
+   gives the window back exactly what its other rules say.
+3. Let the compositor do the action; **settle** until the window's
+   geometry stops moving (`MORPH_SETTLE_MAX`, 1.2 s).
+4. **Animate** the capture from where the window was to where it is
+   now (`glide` or `cloth`); **reveal** under the last frame.
+
+Failsafes in layers: an address that names no window is an error, never
+a dispatch onto the focused one; every hidden window is on a ledger
+with a watchdog (`HIDE_GRACE`); the daemon reveals all on start; and
+the unit's `ExecStopPost` runs `hypreffectsd reveal-all`, which needs
+no daemon, on every stop, failure and kill.
+
+### Drag: the cloth
+
+No keybind. The daemon **watches** (`Drag::{Watch, Capturing,
+Following}`): a focused floating window that moves with the pointer on
+it is being dragged — every 16 ms while a floating window is focused,
+every 50 ms otherwise, one socket read each. Then it is captured by
+`toplevel export`, hidden, and the sheet is told where the window is
+each frame; the cloth is hyprimate's solver (`anim/dragcloth`). The
+drag ends when the pointer leaves its grab point, the window is tiled
+again, the window is gone, or the sheet has been still for 1.5 s — the
+real window comes back under the sheet's last frame. A tiled window
+that floats when grabbed announces it (`changefloatingmode`).
+
+### Workspace switch
+
+`workspace <target>` — `m+1`, `m-1`, `previous_per_monitor`, a number,
+a name. The keybinds call this; nothing is intercepted.
+
+1. **Capture the view** (screencopy of the output). The new workspace
+   is live underneath from frame 0, so there is nothing to capture on
+   the far side.
+2. Pick the effect from `[workspace]`. **slide** and **smoke** need
+   only the old view: the animation starts over it (frame 0 = the
+   screen) and the switch is dispatched *under* the sheet.
+3. **rotation** needs the destination's pixels before the switch. If
+   the destination workspace exists, its scene is captured
+   (`Workspace` capture, ~20 ms) while the overlay is still
+   transparent; then the rotation runs over the old and the new, and
+   the switch goes under it. The direction comes from hyprimate's own
+   rule — destination above source is forward, the old view exits left
+   — or is read from where the switch landed.
+4. A destination with no handle to capture (a workspace that does not
+   exist until the switch, `previous_per_monitor`) slides instead.
+
+Ways out, all of which still switch: the daemon down (the CLI focuses
+the workspace itself, one try); the effect refused (the daemon
+switches anyway); a switch asked for while one is under 250 ms old
+(it switches without a transition of its own).
+
+### Move-and-follow
+
+`workspace --move <id>` — Omarchy's `SUPER+SHIFT+N`: move the window
+*and* follow. The one chain that needs the old view **and** the new
+one, with the window in both. `MoveHold`:
+
+1. **Capture the view** with the window still in it; copy its rows
+   into the **sheet**, a window of the daemon's on the old workspace,
+   and wait for the sheet's first frame (a `wl_callback`).
+2. The sheet is up: **move the window silently** — by address, the view
+   stays. The sheet keeps the old workspace from emptying (a focused
+   workspace that empties refocuses elsewhere), and it is not the
+   destination's window, so the destination's capture cannot see it.
+3. **Decide** on a later pass (`decide_move_hold`): a workspace the
+   move just created announces itself over ext-workspace a pass or two
+   later, and is given `HOLD_SETTLE` (150 ms) to do so before it is
+   called sceneless. Rotation and a capturable destination → capture
+   its scene (the window is in it now) and wait; anything else → the
+   transition starts at once over the old view.
+4. The transition's frame 0 takes the sheet's place; the view leaves
+   the old workspace **before** the sheet goes (only then may that
+   workspace empty).
+
+Ways out, all of which still switch — after `HOLD_TIMEOUT` (1.5 s),
+on a failed capture, on a superseding switch, if the compositor closes
+the sheet, if the transition cannot start — and a sheet found without
+a hold is dropped by the loop as the invariant violation it is.
+
+## The socket API
+
+`$XDG_RUNTIME_DIR/hypreffectsd.sock` (override `HYPREFFECTSD_SOCKET`),
+one JSON object per connection. `Request`:
+
+| request | CLI |
+|---|---|
+| `Close { duration_ms, effect }` | `close [ms]`, `lava`, `tidal`, `portal`, `fire` |
+| `Preview { effect, duration }` | `preview <effect> [ms]` — nothing closed, moved or dragged |
+| `Workspace { target, move }` | `workspace [--move] <target>` |
+| `Float`, `Swap { dir }` | `float`, `swap <dir>` |
+| `Stash`, `Open` | `stash`, `open` |
+| `Release { tex }` | `release <tex>` — drop a capture's texture |
+| `Capture { rect, toplevel, workspace }` | `capture [x y w h]`, `capture toplevel`, `capture workspace <name>` |
+| `Play`, `Puddle`, `Flash` | `ghost <tex>` plays a captured texture; `puddle` is the look-dev pool; `flash` |
+| `Stop`, `Status`, `Shutdown` | `stop`, `status` (busy flags, hidden windows, effect list), `shutdown` |
+
+`reveal-all` is a CLI command with no request behind it: it speaks to
+the compositor directly and needs no daemon, which is what makes it
+the failsafe.
+
+Replies: `{"event":"done"}` when the animation ends,
+`{"event":"superseded"}` when another replaced it, `{"error":"…"}`.
+The client reads one reply and exits with its code; a keybind's
+command must therefore never *wait* on the daemon for the action to
+happen — the daemon does the action, and the CLI's fallback covers a
+daemon that is not there.
+
+## Building, testing, changing
+
+```sh
+cargo build --release          # compiles the ports, validates every shader
+cargo test                     # unit tests, the SIMD/scalar agreement, the seam guard
+./target/release/hypreffectsd daemon
+./target/release/hypreffectsd preview <effect> [ms]     # judge an effect, nothing dies
+./target/release/hypreffectsd debugrender <style> <p> <t> <dur> out.ppm   # no daemon
+tools/rig-move.sh              # the workspace chains on a disposable window
+```
+
+- `cargo test` is the gate for shaders and the seam; nothing reaches the
+  GPU that naga has not seen.
+- The **rig** (`tools/rig-move.sh`) flips the view to a scratch
+  workspace for a few seconds and needs the desk's owner's leave. Its
+  first unchecked run moved the wrong window: every step is verified
+  in it now, and it stops at the first surprise. Extend it rather than
+  testing a chain by hand on someone's desktop.
+- Before any commit: `git status --short`. The repo has both a root
+  `build.rs` and a directory `build/`; `git add -A build …` names the
+  directory and leaves the file behind.
+
+### Adding things
+
+- **An original effect**: a WGSL file under `shaders/`, a mesh piece, a
+  pipeline, a `DrawOp` arm, an `Animation` — the README's "Writing
+  shaders" walks it on `lava.wgsl`.
+- **A library effect**: its `.frag` in `resources/bmw/` and a line in
+  `defaults.json`; the build fails until it compiles or is classified
+  in `skip.txt`.
+- **A compositor**: a new file in `src/compositor/` implementing the
+  trait; nothing else changes. The protocol XMLs in `protocols/` are
+  generated by `wayland-scanner` in `src/wayland.rs`'s
+  `ext_protocols`, one module per XML, and are compositor-neutral
+  except `hyprland-toplevel-export-v1` and
+  `hyprland-workspace-image-capture-source-v1`.
+
+## Packaging
+
+`packaging/PKGBUILD` builds the daemon from the git tag `v<pkgver>` and
+installs the binary to `/usr/bin/hypreffectsd` and a user unit to
+`/usr/lib/systemd/user/hypreffectsd.service` (`ExecStart` and
+`ExecStopPost` point at `/usr/bin`, not a checkout):
+
+```sh
+git clone https://github.com/runningnak3d/hypreffectsd
+cd hypreffectsd/packaging && makepkg -si
+systemctl --user enable --now hypreffectsd
+```
+
+The daemon needs no config file; `hypreffectsd config init` writes
+one. Hyprland is the only compositor implemented, and the keybinds
+that route actions through the daemon are the user's to add (the
+README has the lines).

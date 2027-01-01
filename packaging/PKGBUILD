@@ -1,0 +1,79 @@
+# Maintainer: Brian S <runningnak3d@gmail.com>
+# Contributor: Rook <rook@local>
+#
+# hypreffectsd — a GPU animation overlay daemon for Hyprland. See
+# docs/ARCHITECTURE.md in the source tree for how it works.
+#
+# Build and install from a checkout:
+#   git clone https://github.com/runningnak3d/hypreffectsd
+#   cd hypreffectsd/packaging && makepkg -si
+#   systemctl --user enable --now hypreffectsd
+#
+# The source is the git tag v<pkgver>, so the package builds exactly what
+# was released; bump pkgver with Cargo.toml's version and tag v<pkgver>.
+pkgname=hypreffectsd
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='GPU animation overlay daemon for Hyprland: closes into tornadoes, lava, smoke; cloth drags; routed workspace transitions'
+arch=('x86_64')
+url='https://github.com/runningnak3d/hypreffectsd'
+license=('GPL-3.0-or-later')
+# The binary links only glibc; Wayland and Vulkan are dlopen'ed.
+depends=('glibc' 'libgcc' 'wayland' 'vulkan-icd-loader')
+makedepends=('cargo' 'rust' 'git' 'pkgconf')
+optdepends=('hyprland: the compositor this daemon drives')
+checkdepends=()
+source=("$pkgname::git+https://github.com/runningnak3d/hypreffectsd.git#tag=v$pkgver")
+sha256sums=('SKIP')
+options=()
+
+prepare() {
+  cd "$pkgname"
+  # Download the dependencies once, for this architecture only, from the
+  # committed lockfile; --frozen below then never touches the network.
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # build.rs compiles Burn-My-Windows' and hyprimate's GLSL through naga
+  # and validates every WGSL shader: a shader mistake fails here.
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Unit tests: the shaders through naga, the compositor-seam guard, the
+  # cloth solver's SIMD/scalar agreement. Nothing here needs a display.
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/hypreffectsd "$pkgdir/usr/bin/hypreffectsd"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 docs/ARCHITECTURE.md "$pkgdir/usr/share/doc/$pkgname/ARCHITECTURE.md"
+
+  # The config the daemon would write with `config init`, as an example:
+  # the daemon needs no file (its defaults are the originals'), this is
+  # the map of every table.
+  local xdg
+  xdg="$(mktemp -d)"
+  XDG_CONFIG_HOME="$xdg" target/release/hypreffectsd config init >/dev/null
+  install -Dm644 "$xdg/hypreffectsd/config.toml" "$pkgdir/usr/share/hypreffectsd/config.example.toml"
+  rm -rf "$xdg"
+
+  # The unit in the tree points at a developer's checkout; the package's
+  # points at the binary it installs. Same unit otherwise — including
+  # ExecStopPost, the failsafe that reveals anything a morph hid.
+  sed -e '1,3c\# hypreffectsd — user unit, installed by the package. Enable:\n#   systemctl --user daemon-reload \&\& systemctl --user enable --now hypreffectsd' \
+      -e 's|^ExecStart=.*|ExecStart=/usr/bin/hypreffectsd daemon|' \
+      -e 's|^ExecStopPost=.*|ExecStopPost=/usr/bin/hypreffectsd reveal-all|' \
+      packaging/hypreffectsd.service > "$pkgdir/usr/lib/systemd/user/hypreffectsd.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/hypreffectsd.service"
+}

@@ -22,6 +22,12 @@ Every GIF but the tornado is rendered by the headless rig
 colours, real-time pacing — so a README never shows a frame the
 desktop would not.
 
+**Want to help, or just to know how it is put together?**
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the map: where
+everything lives, the one loop, the compositor seam, every action
+chain with its promises and its ways out, the build-time shader
+pipeline, and how to test without anyone's desktop.
+
 ```
 SUPER+Q       →  capture → cloth sheet (pixel-identical) → ghost placeholder
                  → target dies under the sheet → pour: the sheet corkscrews
@@ -212,6 +218,19 @@ its `.frag` and a line in `defaults.json`.
 ---
 
 ## Install
+
+**Arch Linux, from a checkout** — `packaging/PKGBUILD` builds the git
+tag `v0.2.0` (`cargo test` runs as the check), and installs the binary
+to `/usr/bin/hypreffectsd` and a user unit to
+`/usr/lib/systemd/user/`:
+
+```sh
+git clone https://github.com/runningnak3d/hypreffectsd
+cd hypreffectsd/packaging && makepkg -si
+systemctl --user enable --now hypreffectsd
+```
+
+**From source, for development:**
 
 ```sh
 git clone https://github.com/runningnak3d/hypreffectsd
