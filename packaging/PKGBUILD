@@ -25,7 +25,7 @@ optdepends=('hyprland: the compositor this daemon drives')
 checkdepends=()
 source=("$pkgname::git+https://github.com/runningnak3d/hypreffectsd.git#tag=v$pkgver")
 sha256sums=('SKIP')
-options=()
+options=(!debug)   # one package: makepkg -si installs no -debug twin
 
 prepare() {
   cd "$pkgname"
