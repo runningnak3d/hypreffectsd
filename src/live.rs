@@ -36,11 +36,13 @@
 //! while being dragged (even with the cloth effect -- or any other
 //! effect)?" The cloth's picture becomes a texture of its own, seeded
 //! with the capture, and `hyprland_toplevel_export` frames of the
-//! window are written into it. That protocol's `copy` takes an
-//! `ignore_damage` flag: cleared, the compositor holds the copy until
-//! the window has changed — so a still window costs nothing, and a
-//! moving one a frame a change. (Should a compositor not hold it, a
-//! frame with no damage backs the asking off.)
+//! window are written into it, whole, thirty times a second.
+//!
+//! (The first version asked the compositor to hold each copy until the
+//! window had changed — the protocol's `ignore_damage` flag, and
+//! elegant. His journal: "drag: live — over, 0 frame(s)", seven
+//! seconds of a drag to one frame. A window hidden under a cloth is
+//! not one the compositor sees changing. So: no waiting.)
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -441,8 +443,7 @@ impl OverlayState {
         }
     }
 
-    /// Ask the compositor for the window. The copy that follows is held
-    /// until the window has changed, so this is one frame a change.
+    /// Ask the compositor for the window as it is.
     fn drag_live_ask(&mut self) {
         let (Some(manager), Some(w)) = (self.toplevel_export.as_ref(), self.drag_live.as_mut()) else { return };
         if w.frame.is_some() {
@@ -455,8 +456,9 @@ impl OverlayState {
     }
 
     /// The frame said what buffer it wants: the buffer is made to fit
-    /// (the compositor's stride, not ours), and the copy is asked for
-    /// — held for damage.
+    /// (the compositor's stride, not ours), and the copy is asked for —
+    /// of the window as it is, not held for a change a hidden window
+    /// never seems to have.
     fn drag_live_buffer(&mut self, format: WEnum<wl_shm::Format>, width: u32, height: u32, stride: u32, qh: &QueueHandle<Self>) {
         let Ok(format) = format.into_result() else {
             return self.drag_live_drop("a frame offered a format wl_shm does not know");
@@ -480,7 +482,6 @@ impl OverlayState {
             let Some(gpu) = self.gpu.as_mut() else { return self.drag_live_drop("the overlay has no GPU yet") };
             let fresh = gpu.new_target(width, height);
             *w.picture.borrow_mut() = fresh;
-            w.first = true;
             log::info!("drag: live — the window is {width}×{height} now; the picture follows");
         }
         if w.made != Some((width, height, stride)) {
@@ -508,32 +509,28 @@ impl OverlayState {
             ));
         }
         w.shm = Some((format, width, height, stride));
-        // Cleared: the copy waits for the window to change.
-        w.frame.as_ref().expect("the frame that said this").copy(w.buffer.as_ref().expect("the buffer was just made"), 0);
+        // `ignore_damage` set: the copy comes at once, and says nothing
+        // of what changed — so every frame is all of it.
+        w.frame.as_ref().expect("the frame that said this").copy(w.buffer.as_ref().expect("the buffer was just made"), 1);
         let _ = self.conn.flush();
     }
 
-    /// The frame is ready: what changed goes into the cloth's picture,
-    /// and the next frame is asked for.
+    /// The frame is ready: all of it goes into the cloth's picture, and
+    /// the next is due a frame later.
     fn drag_live_ready(&mut self) {
         let now = Instant::now();
         let Some(w) = self.drag_live.as_mut() else { return };
         let Some(frame) = w.frame.take() else { return };
         frame.destroy();
         let Some((format, width, height, stride)) = w.shm else { return };
-        let whole = std::mem::take(&mut w.first);
-        let rects: Vec<(u32, u32, u32, u32)> = if whole {
-            vec![(0, 0, width, height)]
-        } else {
-            std::mem::take(&mut w.damage).into_iter().filter_map(|(x, y, rw, rh)| clipped(x as i32, y as i32, rw as i32, rh as i32, width, height)).collect()
-        };
-        if rects.is_empty() {
-            // Nothing changed and the compositor did not hold the copy:
-            // ask less often, up to a point.
-            w.next = now + STILL;
-            return;
-        }
-        let uploads = coalesce(rects, width, height);
+        // Nothing was held for damage, so nothing says what changed: a
+        // damage event is not sent with `ignore_damage`. All of it, in
+        // one write. (Should the compositor say anyway, it is obeyed.)
+        let said: Vec<(u32, u32, u32, u32)> = std::mem::take(&mut w.damage)
+            .into_iter()
+            .filter_map(|(x, y, rw, rh)| clipped(x as i32, y as i32, rw as i32, rh as i32, width, height))
+            .collect();
+        let uploads = if said.is_empty() { vec![(0, 0, width, height)] } else { coalesce(said, width, height) };
         let regions = uploads.len();
         let texture = w.picture.borrow().clone();
         // An XRGB frame's fourth byte is not alpha: the rows are repacked
@@ -564,6 +561,9 @@ impl OverlayState {
         }
         w.next = now + FRAME;
         w.frames += 1;
+        if w.frames == 1 {
+            log::info!("drag: live — the window's frames are coming ({width}×{height}, {})", if opaque { "xrgb" } else { "argb" });
+        }
         log::debug!("drag: live — frame {}, {} region(s)", w.frames, regions);
     }
 
@@ -577,7 +577,7 @@ impl OverlayState {
         if w.failures >= 3 {
             self.drag_live_drop("three frames failed");
         } else {
-            w.next = Instant::now() + STILL;
+            w.next = Instant::now() + RETRY;
         }
     }
 
@@ -592,12 +592,11 @@ impl OverlayState {
 /// UserData: a dragged window's live frame.
 pub(crate) struct LiveWindowData;
 
-/// How soon after a frame that changed something the next is asked for
-/// — a ceiling, in case the compositor does not hold a copy for damage.
-const FRAME: Duration = Duration::from_millis(16);
+/// How often a dragged window is asked for a frame: thirty a second.
+const FRAME: Duration = Duration::from_millis(33);
 
-/// How seldom a dragged window that keeps still is asked.
-const STILL: Duration = Duration::from_millis(250);
+/// How long before another try after a frame failed.
+const RETRY: Duration = Duration::from_millis(250);
 
 /// A dragged window, live: the cloth samples `picture`, and the
 /// window's own frames are written into it.
@@ -614,8 +613,6 @@ pub(crate) struct LiveWindow {
     pool: Option<RawPool>,
     buffer: Option<wayland_client::protocol::wl_buffer::WlBuffer>,
     damage: Vec<(u32, u32, u32, u32)>,
-    /// The first frame is all of it, whatever it says.
-    first: bool,
     next: Instant,
     failures: u8,
     frames: u64,
@@ -635,7 +632,6 @@ impl LiveWindow {
             pool: None,
             buffer: None,
             damage: Vec::new(),
-            first: true,
             next: Instant::now(),
             failures: 0,
             frames: 0,

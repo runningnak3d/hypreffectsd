@@ -509,12 +509,15 @@ window grabbed at speed comes out sharp, and nothing covering it — a
 bar, another window — is in the image. Closes and morphs still copy
 the screen region; for a tiled window that is the same pixels.
 
-**And the picture on the cloth is live: a video keeps playing on it.**
-The capture seeds a texture of the cloth's own, and the same protocol
-keeps sending the window's frames into it. Each copy is *held by the
-compositor until the window has changed*, so a window that keeps still
-costs nothing, a moving one costs a frame a change, and only what
-changed is copied. `live = false` in `[cloth]` for the frozen kind.
+**And the picture on the cloth is live: a video keeps playing on it,
+and the folds distort it as it plays.** The capture seeds a texture of
+the cloth's own, and the same protocol keeps sending the window's
+frames into it — the window as it is, thirty times a second, whole.
+(The protocol can hold a copy until the window has changed, which
+would cost nothing for a still one; a window hidden under the cloth is
+not one the compositor sees changing — the first version got one
+frame in seven seconds of a drag.) `live = false` in `[cloth]` for the
+frozen kind.
 (The other effects show a capture for well under a second; the drag
 and the cube are the ones that last.)
 
