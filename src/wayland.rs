@@ -3429,12 +3429,17 @@ impl OverlayState {
     /// A workspace with nothing left on it goes, and the solid re-forms
     /// around what is left.
     fn reform_if_gone(&mut self, core: &SharedCube, ws: &str) {
-        let still_there = self
+        // Gone from the compositor's list, or — kept but emptied (a
+        // persistent workspace) — no longer a face by the rule the cube
+        // was raised by: something on it, or the view on it.
+        let absent = self
             .compositor
             .workspace_ring()
-            .map(|ring| ring.iter().any(|(_, n)| n == ws))
-            .unwrap_or(true);
-        if still_there {
+            .map(|ring| !ring.iter().any(|(_, n)| n == ws))
+            .unwrap_or(false);
+        let emptied = !self.compositor.workspace_has_real_windows(ws)
+            && self.compositor.view_workspace().ok().as_deref() != Some(ws);
+        if !absent && !emptied {
             return;
         }
         let mut c = core.borrow_mut();
@@ -4513,6 +4518,20 @@ fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
             return;
         }
     };
+    // The faces are the workspaces with something on them — Brian's
+    // count is of windows ("there are 5 windows open, so it should be a
+    // pentagon") — and the view's own, empty or not: the cube starts
+    // flat on what is on screen. A workspace that is empty and kept
+    // (a persistent one, one holding only a placeholder) is no face.
+    let on = state.compositor.view_workspace().ok();
+    let listed = ring.len();
+    let ring: Vec<(i64, String)> = ring
+        .into_iter()
+        .filter(|(_, n)| Some(n.as_str()) == on.as_deref() || state.compositor.workspace_has_real_windows(n))
+        .collect();
+    if ring.len() != listed {
+        log::info!("cube: {listed} workspaces on this monitor, {} with something on them — the faces", ring.len());
+    }
     if ring.len() < 2 {
         api::respond(&stream, &api::err_response("the cube needs two workspaces on this monitor"));
         return;
@@ -4532,7 +4551,6 @@ fn begin_cube(state: &mut OverlayState, stream: UnixStream, drag: bool) {
         api::respond(&stream, &api::err_response("no output to capture"));
         return;
     };
-    let on = state.compositor.view_workspace().ok();
     let current = ring.iter().position(|(_, n)| Some(n.as_str()) == on.as_deref()).unwrap_or(0);
     let faces: Vec<Face> = ring.into_iter().map(|(id, ws)| Face { id, ws, texture: None }).collect();
     let todo: VecDeque<usize> = (0..faces.len()).filter(|i| *i != current).collect();

@@ -439,7 +439,24 @@ octagon — one workspace to a side. The first version drew a cube for
 up to six with a blank cap to spare, and Brian's bug report was the
 title of this paragraph: "a geometric shape isn't created based on the
 number of windows — it is just a cube with a lot of faces." (The
-texture array holds twelve; `begin_cube` refuses more.)
+texture array holds twelve; `begin_cube` refuses more.) The faces are
+the workspaces with something on them, and the view's own (`begin_cube`
+filters the ring): his count is of windows. An emptied workspace that
+the compositor keeps is no face either (`reform_if_gone`).
+
+**The seat.** The first fix shipped with the camera on the horizon, and
+his answer was: "there are 5 windows open, so it should be a pentagon.
+It is still a rotating rectangle / cube." The solid *had* five sides.
+Viewed edge-on, a prism of screen-shaped faces is a rectangle: the
+neighbours sit at a steep angle (72° for a pentagon) and foreshorten
+to slivers, and only the top says what shape it is. So while the cube
+is up the camera sits above it (`CubeParams::tilt_deg`, 20°):
+`view_pitch()` is the hand's `roll` plus the seat × `out` × cos(roll)
+— it rises with the zoom-out (flat, it is zero, and every face is
+still the screen pixel for pixel) and gives way as the hand rolls onto
+a cap. Everything about *landing* (`face_index`, `target`, the snap)
+reads the roll; everything about *seeing* (`pick`, the block's `view`,
+the caps' visibility) reads the view pitch.
 The camera orbits the centre — `yaw` around the axis, unbounded, side
 `k` front at `k·step`; `pitch` above or below it, ±90°, where the top
 or the bottom is front-on — and its radius eases from the sides'

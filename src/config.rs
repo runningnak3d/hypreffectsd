@@ -181,6 +181,10 @@ impl Default for RotationParams {
 pub struct CubeParamsConfig {
     /// How far back the camera goes when the cube is up, 0..1.
     pub zoom: f64,
+    /// How far above the solid the camera sits while the cube is up,
+    /// in degrees. It rises with the zoom-out and gives way when you
+    /// roll onto a cap.
+    pub tilt: f64,
     /// Pixels of a drag that turn the cube one side, or roll it a
     /// quarter turn onto its top or bottom.
     pub px_per_face: f64,
@@ -203,6 +207,7 @@ impl Default for CubeParamsConfig {
         let p = crate::anim::cube::CubeParams::default();
         CubeParamsConfig {
             zoom: p.zoom as f64,
+            tilt: p.tilt_deg as f64,
             px_per_face: p.px_per_face as f64,
             enter_ms: p.enter_ms,
             snap_ms: p.snap_ms,
@@ -217,6 +222,7 @@ impl From<CubeParamsConfig> for crate::anim::cube::CubeParams {
     fn from(c: CubeParamsConfig) -> Self {
         crate::anim::cube::CubeParams {
             zoom: c.zoom as f32,
+            tilt_deg: c.tilt as f32,
             px_per_face: c.px_per_face as f32,
             enter_ms: c.enter_ms,
             snap_ms: c.snap_ms,
@@ -381,13 +387,18 @@ impl Config {
             # a cube's top or bottom. SUPER+Q in cube space closes the\n\
             # window under the pointer, on its face, and a workspace\n\
             # that empties goes: the solid re-forms around what is left.\n\
-            # zoom: how far back the camera goes, 0..1. px_per_face: a\n\
-            # drag that long turns it one side, or rolls it a quarter\n\
-            # turn. The wheel steps and the cube stays up; a drag's\n\
+            # The faces are the workspaces with something on them (and\n\
+            # the one you are on). zoom: how far back the camera goes,\n\
+            # 0..1. tilt: how far above the solid it sits while the\n\
+            # cube is up, in degrees — without it a prism of screens\n\
+            # is a rotating rectangle, its shape only in its top.\n\
+            # px_per_face: a drag that long turns it one side, or rolls\n\
+            # it a quarter turn. The wheel steps and the cube stays up; a drag's\n\
             # release snaps to the nearest face and stays; a double-click\n\
             # selects. idle_s: seconds without input before it selects\n\
             # the face in front by itself.\n\
             zoom = 0.5\n\
+            tilt = 20.0\n\
             px_per_face = 360.0\n\
             enter_ms = 350\n\
             snap_ms = 300\n\

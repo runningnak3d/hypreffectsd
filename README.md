@@ -367,8 +367,18 @@ hand drifts.
 four around, the fifth on top, the sixth underneath. Any other count is
 a prism with exactly that many sides — two a card that flips, three a
 triangle, five a pentagon, eight an octagon — one workspace to a side
-and never a blank face to spare. Every face is a capture of its
-workspace, taken as the cube is raised.
+and never a blank face to spare. The faces are the workspaces *with
+something on them* (and the one you're on, empty or not — the cube
+starts flat on what's on screen); a workspace that is empty and kept
+is no face. Every face is a capture of its workspace, taken as the
+cube is raised.
+
+While the cube is up **the camera sits above the solid** (`tilt`,
+20° by default), rising with the zoom-out and giving way when you roll
+onto a cap. It has to: viewed edge-on, a prism of screen-shaped faces
+is a rectangle — the neighbours sit at a steep angle and foreshorten
+to slivers — and only the top says pentagon, cube or octagon. Flat,
+there is no seat: every face is the screen, pixel for pixel.
 
 **The wheel** turns it one side and it stays up — notch after notch, a
 notch that lands mid-turn carrying on from where the turn was going —
@@ -420,6 +430,7 @@ elsewhere by itself.
 ```toml
 [cube]
 zoom = 0.5          # how far back the camera goes, 0..1
+tilt = 20.0         # how far above the solid the camera sits while it's up (degrees)
 px_per_face = 360.0 # a drag this long turns it one side, or rolls it a quarter turn
 enter_ms = 350      # the zoom out, and back in
 snap_ms = 300       # the turn to a face once the hand lets go
