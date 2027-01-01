@@ -27,3 +27,14 @@ window never collides with anything); the settle time is a parameter.
 
 `hyprimate` itself stays installed on this machine as a plugin; this
 daemon never loads it.
+
+## The rotation
+
+`rotation.frag` is hyprimate's workspace rotation
+(`shaders/rotation/rotation.frag`), copied unchanged; its vertex stage
+(`rotation.vert`, eight lines) is ported by hand into the WGSL
+`build/rotation.rs` appends. The shader's live-layer composition
+(`gap_fill_style == 3`: a scene over its wallpaper and window layers)
+needs layer captures this daemon does not take; `build/rotation.rs`
+cuts those functions out with anchored edits and fills the gap with
+the two views' own edges (style 0) or a colour (style 1).

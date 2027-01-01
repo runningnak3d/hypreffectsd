@@ -134,6 +134,9 @@ pub enum Request {
         rect: Option<Rect>,
         #[serde(default)]
         toplevel: bool,
+        /// A workspace's own scene, by display name, on screen or not.
+        #[serde(default)]
+        workspace: Option<String>,
     },
     /// Play an animation over the overlay. M2 supports `anim: "ghost"`
     /// and `anim: "tornado"` (a capture is required as source material).

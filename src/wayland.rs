@@ -36,6 +36,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::globals::GlobalList;
+use wayland_client::event_created_child;
 use wayland_client::WEnum;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
@@ -261,6 +262,81 @@ mod toplevel_export {
 use toplevel_export::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1;
 use toplevel_export::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1;
 
+/// The staging `ext-*` protocols a workspace capture is made of, each
+/// vendored under `protocols/` from wayland-protocols and generated
+/// by wayland-scanner — all with the same scanner, so their interface
+/// constants agree with each other's. Hyprland's own
+/// `hyprland-workspace-image-capture-source-v1` names a workspace as an
+/// `ext_workspace_handle_v1` and hands back an `ext_image_capture_
+/// source_v1`; `ext-image-copy-capture-v1` turns a source into pixels.
+/// One module per protocol: the generator brings its own helpers.
+mod ext_protocols {
+    /// One protocol: its low-level interfaces, its objects, and the
+    /// protocols it imports re-exported where the generated code
+    /// looks for them (`super::`).
+    macro_rules! protocol {
+        ($name:ident, $xml:literal, imports: [$(( $module_path:path, $lower:path, $upper:path )),* $(,)?]) => {
+            pub mod $name {
+                #![allow(unused_imports, redundant_imports, clippy::single_component_path_imports, non_upper_case_globals)]
+                use wayland_client;
+                use wayland_client::protocol::*;
+                $( pub use $module_path; )*
+                pub mod __interfaces {
+                    #![allow(unused_imports, non_upper_case_globals)]
+                    use wayland_client;
+                    use wayland_client::protocol::__interfaces::*;
+                    use wayland_backend;
+                    // An imported protocol's interface comes in both
+                    // forms the generator emits: the upper-case
+                    // `Interface` for the message tables, the lower-case
+                    // `wl_interface` for the C tables.
+                    $( pub use $lower; )*
+                    $( pub use $upper; )*
+                    wayland_scanner::generate_interfaces!($xml);
+                }
+                use self::__interfaces::*;
+                wayland_scanner::generate_client_code!($xml);
+            }
+        };
+    }
+    protocol!(source, "protocols/ext-image-capture-source-v1.xml", imports: []);
+    protocol!(
+        copy,
+        "protocols/ext-image-copy-capture-v1.xml",
+        imports: [(
+            crate::wayland::ext_protocols::source::ext_image_capture_source_v1,
+            crate::wayland::ext_protocols::source::__interfaces::ext_image_capture_source_v1_interface,
+            crate::wayland::ext_protocols::source::__interfaces::EXT_IMAGE_CAPTURE_SOURCE_V1_INTERFACE
+        )]
+    );
+    protocol!(workspace, "protocols/ext-workspace-v1.xml", imports: []);
+    protocol!(
+        ws_source,
+        "protocols/hyprland-workspace-image-capture-source-v1.xml",
+        imports: [
+            (
+                crate::wayland::ext_protocols::source::ext_image_capture_source_v1,
+                crate::wayland::ext_protocols::source::__interfaces::ext_image_capture_source_v1_interface,
+                crate::wayland::ext_protocols::source::__interfaces::EXT_IMAGE_CAPTURE_SOURCE_V1_INTERFACE
+            ),
+            (
+                crate::wayland::ext_protocols::workspace::ext_workspace_handle_v1,
+                crate::wayland::ext_protocols::workspace::__interfaces::ext_workspace_handle_v1_interface,
+                crate::wayland::ext_protocols::workspace::__interfaces::EXT_WORKSPACE_HANDLE_V1_INTERFACE
+            ),
+        ]
+    );
+}
+
+use ext_protocols::copy::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
+use ext_protocols::source::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use ext_protocols::ws_source::hyprland_workspace_image_capture_source_manager_v1::{self as ws_source, HyprlandWorkspaceImageCaptureSourceManagerV1};
+use ext_protocols::copy::ext_image_copy_capture_manager_v1::Options as CopyOptions;
+use ext_protocols::copy::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
+use ext_protocols::copy::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1;
+use ext_protocols::workspace::ext_workspace_handle_v1::ExtWorkspaceHandleV1;
+use ext_protocols::workspace::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
+
 /// A capture frame in flight: the compositor's two ways of handing over
 /// pixels.
 enum CaptureFrame {
@@ -268,6 +344,10 @@ enum CaptureFrame {
     Screencopy(ZwlrScreencopyFrameV1),
     /// One window's own surface (hyprland_toplevel_export).
     Toplevel(HyprlandToplevelExportFrameV1),
+    /// A workspace's own scene (ext-image-copy-capture on one of
+    /// Hyprland's workspace sources): what is on it, whether or not it
+    /// is the one on screen, and without the overlay in it.
+    Workspace(ExtImageCopyCaptureSessionV1, Option<ExtImageCopyCaptureFrameV1>),
 }
 
 impl CaptureFrame {
@@ -275,12 +355,20 @@ impl CaptureFrame {
         match self {
             CaptureFrame::Screencopy(frame) => frame.copy(buffer),
             CaptureFrame::Toplevel(frame) => frame.copy(buffer, 1),
+            // A session takes its buffer through `attach_buffer` instead.
+            CaptureFrame::Workspace(..) => {}
         }
     }
     fn destroy(&self) {
         match self {
             CaptureFrame::Screencopy(frame) => frame.destroy(),
             CaptureFrame::Toplevel(frame) => frame.destroy(),
+            CaptureFrame::Workspace(session, frame) => {
+                if let Some(frame) = frame {
+                    frame.destroy();
+                }
+                session.destroy();
+            }
         }
     }
 }
@@ -290,6 +378,9 @@ impl CaptureFrame {
 enum FrameEvent {
     Buffer { format: WEnum<wl_shm::Format>, width: u32, height: u32, stride: u32 },
     BufferDone,
+    /// An ext-image-copy-capture session has said its size and format:
+    /// the buffer is the client's to make, and the frame to ask for.
+    SessionReady { format: wl_shm::Format, width: u32, height: u32 },
     Flags { y_invert: bool },
     Ready,
     Failed,
@@ -373,6 +464,16 @@ pub(crate) struct OverlayState {
     screencopy: Option<ZwlrScreencopyManagerV1>,
     /// Hyprland's toplevel export, when the compositor speaks it.
     toplevel_export: Option<HyprlandToplevelExportManagerV1>,
+    /// The staging capture protocols, when the compositor speaks them:
+    /// a workspace's own scene, whatever is on screen.
+    ws_source_manager: Option<HyprlandWorkspaceImageCaptureSourceManagerV1>,
+    copy_capture_manager: Option<ExtImageCopyCaptureManagerV1>,
+    ext_workspace_manager: Option<ExtWorkspaceManagerV1>,
+    /// Every workspace the compositor told us of, by display name.
+    ext_workspaces: Vec<(ExtWorkspaceHandleV1, Option<String>)>,
+    /// What the capture session in flight has said of its buffer.
+    capture_session_size: Option<(u32, u32)>,
+    capture_session_format: Option<wl_shm::Format>,
     surface: wl_surface::WlSurface,
     /// Raw `wl_display` pointer for wgpu surface creation.
     display_ptr: *mut std::ffi::c_void,
@@ -607,6 +708,19 @@ impl OverlayState {
                 None
             }
         };
+        // A workspace's own scene (ext-image-copy-capture over one of
+        // Hyprland's workspace sources), for transitions that need the
+        // destination before the switch.
+        let ws_source_manager = globals.bind(qh, 1..=1, CaptureManagerData).ok();
+        let copy_capture_manager = globals.bind(qh, 1..=1, CaptureManagerData).ok();
+        let ext_workspace_manager: Option<ExtWorkspaceManagerV1> =
+            globals.bind(qh, 1..=1, ExtWorkspaceData).ok();
+        if let (Some(m), Some(_), Some(_)) = (&ext_workspace_manager, &ws_source_manager, &copy_capture_manager) {
+            log::info!("ext workspace capture bound — a workspace's scene, on screen or not");
+            m.commit();
+        } else {
+            log::info!("ext workspace capture unavailable — transitions have the old view only");
+        }
         let view_ws = compositor.view_workspace().ok();
         Self {
             compositor,
@@ -623,6 +737,12 @@ impl OverlayState {
             shm,
             screencopy,
             toplevel_export,
+            ws_source_manager,
+            copy_capture_manager,
+            ext_workspace_manager,
+            ext_workspaces: Vec::new(),
+            capture_session_size: None,
+            capture_session_format: None,
             surface,
             display_ptr,
             qh: qh.clone(),
@@ -1254,6 +1374,51 @@ impl OverlayState {
         Ok(())
     }
 
+    /// Begin capturing a workspace's own scene — its windows on their
+    /// background, as the compositor would show it, whether or not it
+    /// is on screen, and with nothing of the overlay in it. `name` is
+    /// the compositor's display name for it (`"3"`, `"special:…"`).
+    fn begin_workspace_capture(&mut self, name: &str, notify: UnixStream) -> Result<(), String> {
+        let reject = |notify: &UnixStream, e: String| -> Result<(), String> {
+            api::respond(notify, &api::err_response(&e));
+            Err(e)
+        };
+        let (Some(source_manager), Some(copy_manager)) = (self.ws_source_manager.as_ref(), self.copy_capture_manager.as_ref()) else {
+            return reject(&notify, "workspace capture unavailable on this compositor".into());
+        };
+        if self.pending.is_some() {
+            api::respond(&notify, &api::err_response("busy: capture already in progress"));
+            return Ok(());
+        }
+        if self.gpu.is_none() {
+            return reject(&notify, "overlay GPU not ready".into());
+        }
+        let Some((handle, _)) = self.ext_workspaces.iter().find(|(_, n)| n.as_deref() == Some(name)) else {
+            return reject(&notify, format!("no workspace named {name:?} to capture"));
+        };
+        let tex_id = self.next_tex_id;
+        self.next_tex_id += 1;
+        self.capture_session_size = None;
+        self.capture_session_format = None;
+        // "everything": the windows on the workspace's own background.
+        let source = source_manager.create_source(handle, ws_source::CaptureMode::Everything, &self.qh, CaptureManagerData);
+        let session = copy_manager.create_session(&source, CopyOptions::empty(), &self.qh, CaptureFrameData);
+        log::info!("capturing tex#{tex_id}: workspace {name}");
+        self.pending = Some(PendingCapture {
+            frame: CaptureFrame::Workspace(session, None),
+            shm: None,
+            y_invert: false,
+            copied: false,
+            buffer: None,
+            toplevel: true,
+            rect: self.output_rect.unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 }),
+            notify,
+            tex_id,
+            started: Instant::now(),
+        });
+        Ok(())
+    }
+
     /// Capture frame events land here (via CaptureFrameData).
     fn on_capture_event(&mut self, event: FrameEvent, qh: &QueueHandle<Self>) {
         let Some(pending) = self.pending.as_mut() else { return };
@@ -1287,10 +1452,52 @@ impl OverlayState {
             FrameEvent::Failed => {
                 self.fail_capture("compositor reported capture failure");
             }
+            FrameEvent::SessionReady { format, width, height } => {
+                if pending.copied {
+                    return;
+                }
+                if let Err(e) = self.copy_session(format, width, height, qh) {
+                    self.fail_capture(&format!("copy setup failed: {e}"));
+                }
+            }
             // Plain copies: damage is irrelevant; dmabuf is announced
             // and we use shm.
             FrameEvent::Damage | FrameEvent::LinuxDmabuf => {}
         }
+    }
+
+    /// An ext-image-copy-capture session is ready: make the buffer it
+    /// asked for, hand it over, and ask for the frame.
+    fn copy_session(&mut self, format: wl_shm::Format, width: u32, height: u32, qh: &QueueHandle<Self>) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("session announced an empty buffer".into());
+        }
+        let stride = width * 4;
+        let pool_len = (stride * height) as usize;
+        if self.pool.is_none() {
+            let pool = RawPool::new(pool_len.max(1024 * 1024), &self.shm).map_err(|e| format!("pool: {e}"))?;
+            self.pool = Some(pool);
+        }
+        self.pool
+            .as_mut()
+            .expect("pool present")
+            .resize(pool_len)
+            .map_err(|e| format!("pool resize: {e}"))?;
+        let pool = self.pool.as_mut().expect("pool present");
+        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, CaptureBufferData, qh);
+        let pending = self.pending.as_mut().ok_or("no capture pending")?;
+        let CaptureFrame::Workspace(session, frame_slot) = &mut pending.frame else {
+            return Err("not a workspace capture".into());
+        };
+        let frame = session.create_frame(qh, CaptureFrameData);
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, width as i32, height as i32);
+        frame.capture();
+        *frame_slot = Some(frame);
+        pending.buffer = Some(buffer);
+        pending.shm = Some((format, width, height, stride));
+        pending.copied = true;
+        Ok(())
     }
 
     /// BufferDone: allocate the buffer the compositor asked for and copy.
@@ -3181,7 +3388,13 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             }
         }
         api::Request::Workspace { target } => route_workspace(state, stream, target),
-        api::Request::Capture { rect, toplevel } => {
+        api::Request::Capture { rect, toplevel, workspace } => {
+            if let Some(name) = workspace {
+                if let Err(e) = state.begin_workspace_capture(&name, stream) {
+                    log::warn!("workspace capture rejected: {e}");
+                }
+                return;
+            }
             if toplevel {
                 match state.compositor.focused_window() {
                     Ok(win) => {
@@ -3739,6 +3952,164 @@ impl Dispatch2<HyprlandToplevelExportManagerV1, OverlayState> for CaptureManager
         _conn: &Connection,
         _qh: &QueueHandle<OverlayState>,
     ) {
+    }
+}
+
+impl Dispatch2<HyprlandWorkspaceImageCaptureSourceManagerV1, OverlayState> for CaptureManagerData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &HyprlandWorkspaceImageCaptureSourceManagerV1,
+        _event: <HyprlandWorkspaceImageCaptureSourceManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+impl Dispatch2<ExtImageCaptureSourceV1, OverlayState> for CaptureManagerData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &ExtImageCaptureSourceV1,
+        _event: <ExtImageCaptureSourceV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+impl Dispatch2<ExtImageCopyCaptureManagerV1, OverlayState> for CaptureManagerData {
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &ExtImageCopyCaptureManagerV1,
+        _event: <ExtImageCopyCaptureManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+/// UserData for the workspace list and its handles.
+struct ExtWorkspaceData;
+
+impl Dispatch2<ExtWorkspaceManagerV1, OverlayState> for ExtWorkspaceData {
+    // The list creates its handles: say what dispatches them, before
+    // the first event arrives (the default panics — it did).
+    event_created_child!(
+        OverlayState,
+        ExtWorkspaceManagerV1,
+        [
+            ext_protocols::workspace::ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE =>
+                (ext_protocols::workspace::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1, ExtWorkspaceData),
+            ext_protocols::workspace::ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE =>
+                (ExtWorkspaceHandleV1, ExtWorkspaceData),
+        ]
+    );
+
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &ExtWorkspaceManagerV1,
+        event: <ExtWorkspaceManagerV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+        use ext_protocols::workspace::ext_workspace_manager_v1::Event as E;
+        if let E::Workspace { workspace } = event {
+            state.ext_workspaces.push((workspace, None));
+        }
+    }
+}
+
+impl Dispatch2<ext_protocols::workspace::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1, OverlayState>
+    for ExtWorkspaceData
+{
+    fn event(
+        &self,
+        _state: &mut OverlayState,
+        _proxy: &ext_protocols::workspace::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1,
+        _event: <ext_protocols::workspace::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+    }
+}
+
+impl Dispatch2<ExtWorkspaceHandleV1, OverlayState> for ExtWorkspaceData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        proxy: &ExtWorkspaceHandleV1,
+        event: <ExtWorkspaceHandleV1 as Proxy>::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<OverlayState>,
+    ) {
+        use ext_protocols::workspace::ext_workspace_handle_v1::Event as E;
+        match event {
+            E::Name { name } => {
+                if let Some(entry) = state.ext_workspaces.iter_mut().find(|(h, _)| h == proxy) {
+                    entry.1 = Some(name);
+                }
+            }
+            E::Removed => state.ext_workspaces.retain(|(h, _)| h != proxy),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ExtImageCopyCaptureSessionV1, OverlayState> for CaptureFrameData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &ExtImageCopyCaptureSessionV1,
+        event: <ExtImageCopyCaptureSessionV1 as Proxy>::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<OverlayState>,
+    ) {
+        use ext_protocols::copy::ext_image_copy_capture_session_v1::Event as E;
+        // The session says its size and its format before `done`; the
+        // capture state keeps them until both are in.
+        match event {
+            E::BufferSize { width, height } => state.capture_session_size = Some((width, height)),
+            E::ShmFormat { format } => {
+                if let Ok(format) = format.into_result() {
+                    state.capture_session_format = Some(format);
+                }
+            }
+            E::Done => {
+                if let (Some((width, height)), Some(format)) = (state.capture_session_size, state.capture_session_format) {
+                    state.on_capture_event(FrameEvent::SessionReady { format, width, height }, qh);
+                } else {
+                    state.fail_capture("session said done without size and format");
+                }
+            }
+            E::Stopped => state.on_capture_event(FrameEvent::Failed, qh),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch2<ExtImageCopyCaptureFrameV1, OverlayState> for CaptureFrameData {
+    fn event(
+        &self,
+        state: &mut OverlayState,
+        _proxy: &ExtImageCopyCaptureFrameV1,
+        event: <ExtImageCopyCaptureFrameV1 as Proxy>::Event,
+        _conn: &Connection,
+        qh: &QueueHandle<OverlayState>,
+    ) {
+        use ext_protocols::copy::ext_image_copy_capture_frame_v1::Event as E;
+        match event {
+            E::Ready => {
+                if let Err(e) = state.finish_capture(qh) {
+                    state.fail_capture(&format!("upload failed: {e}"));
+                }
+            }
+            E::Failed { reason } => state.fail_capture(&format!("compositor reported capture failure ({reason:?})")),
+            _ => {}
+        }
     }
 }
 
