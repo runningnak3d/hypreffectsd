@@ -267,6 +267,34 @@ edge, a wave running front to back through it, each point lifting
 toward the viewer mid-flight). `[float]` and `[swap]` tables in
 `config.toml`; with none, a random pick that never repeats.
 
+## Workspace transitions: routed
+
+The workspace keybinds call `hypreffectsd workspace <target>` (in
+`bindings.lua`: SUPER+TAB / SUPER+SHIFT+TAB / SUPER+CTRL+TAB / SUPER+
+scroll, the selectors Omarchy's own binds use — `m+1`, `m-1`,
+`previous_per_monitor`). The daemon captures the view, puts the
+capture up as a sheet (frame 0 is the screen, exactly), switches
+*under* the sheet, and the sheet leaves: **slide**, out the way it
+came — toward a higher workspace number the old view exits left, as a
+compositor's own slide goes — or **smoke**, the old view dissolving.
+The new workspace is live underneath from the first frame, so there
+is nothing to capture on the far side and no flash to hide. A switch
+the numbers do not explain (a former workspace) fades, unless the
+chain can read the direction from where the switch landed. A switch
+asked for while one is young (the scroll wheel) switches without a
+transition of its own.
+
+The switch is never the transition's to lose: with the daemon down,
+the command asks the compositor to focus the workspace itself; with
+the daemon up and the effect refused, the daemon switches anyway.
+hyprimate's own workspace rotation is turned off in `looknfeel.lua`
+(two transitions on one switch would show both).
+
+```toml
+[workspace]
+effects = ["slide"]   # or "smoke", or both with pick = "random"
+```
+
 ## Smoke: hyprimate's, as a close
 
 `smoke` in the `[close]` list (it is in the default one, and in
@@ -416,6 +444,7 @@ hypreffectsd preview morph-glide  # the morph effects over the focused window; n
 hypreffectsd preview morph-cloth  # (rect B is a stand-in: a third in from the edge)
 hypreffectsd preview drag-cloth   # the drag cloth on a scripted path; nothing is dragged
 hypreffectsd preview smoke        # hyprimate's smoke over the focused window; nothing is closed
+hypreffectsd workspace m+1         # a workspace switch with its transition (also: m-1, previous_per_monitor, 3)
 hypreffectsd reveal-all            # the failsafe: unhide anything this daemon hid
 hypreffectsd debugrender portal 0.5 1.0 4.0 frame.ppm
                                    # offline shader frame render (look-dev rig,
@@ -639,6 +668,8 @@ Default close duration is 2000ms (`default_close_duration_ms` in
 - [x] drag — the window is hyprimate's cloth while it is dragged; the
       compositor's own drag, watched, no keybind
 - [x] smoke — hyprimate's fluid solver, as a close
+- [x] workspace transitions, routed — the view leaves the screen
+      (slide, smoke); the keybinds call the daemon
 - [x] two morph effects — `glide` and `cloth` — picked per action
       from `[float]` / `[swap]` lists (`hypreffectsd debugrender
       morph-cloth <p> …` for the cloth's look-dev)

@@ -295,7 +295,10 @@ impl Animation for EffectAnim {
 /// BMW's own default animation time for an effect, when the client sends
 /// none.
 pub fn default_duration_ms(name: &str) -> Option<u64> {
-    use super::smoke;
+    use super::{smoke, workspace};
+    if name == "slide" {
+        return Some(workspace::DEFAULT_SLIDE_MS);
+    }
     if name == "smoke" {
         return Some(smoke::DEFAULT_CLOSE_MS);
     }

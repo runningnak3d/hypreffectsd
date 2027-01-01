@@ -166,6 +166,11 @@ pub enum Request {
         #[serde(default)]
         duration_ms: Option<u64>,
     },
+    /// A workspace switch, routed through the daemon: capture the view,
+    /// switch under the sheet, animate the old view out. `target` is
+    /// what the keybind would have focused (`m+1`, `m-1`,
+    /// `previous_per_monitor`, a number, a name).
+    Workspace { target: String },
     /// Morph: float/unfloat the focused window under a glide.
     Float {
         #[serde(default)]
@@ -341,6 +346,26 @@ pub fn respond(stream: &UnixStream, line: &str) {
 
 /// Send a request to the daemon and print its reply. Returns a process
 /// exit code. `flash` blocks until the animation completes.
+/// One attempt, for a request that has a fallback outside the daemon
+/// (a routed workspace switch must still switch when the daemon is
+/// down): `None` when nobody is listening.
+pub fn try_client(request: &serde_json::Value) -> Option<i32> {
+    let path = socket_path();
+    let mut stream = UnixStream::connect(&path).ok()?;
+    stream.write_all(request.to_string().as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    stream.flush().ok()?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).ok()?;
+    let reply: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let ok = reply.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+    if !ok && let Some(e) = reply.get("error").and_then(|e| e.as_str()) {
+        eprintln!("hypreffectsd: {e}");
+    }
+    Some(i32::from(!ok))
+}
+
 pub fn run_client(request: &serde_json::Value) -> i32 {
     let path = socket_path();
     let mut stream = None;

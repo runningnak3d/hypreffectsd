@@ -22,9 +22,12 @@ pub mod pool;
 pub mod ghost;
 pub mod morph;
 pub mod smoke;
+pub mod workspace;
 pub mod tornado;
 pub mod bmw_textures;
 
+use std::sync::atomic::AtomicI32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::bmw;
@@ -39,6 +42,33 @@ pub fn close_effects() -> Vec<&'static str> {
     let mut all = vec!["genie", "lava", "tidal", "smoke"];
     all.extend(effect::library_effects());
     all
+}
+
+/// The names of every workspace transition effect.
+pub fn workspace_effects() -> Vec<&'static str> {
+    workspace::WORKSPACE_EFFECTS.to_vec()
+}
+
+/// Build a workspace transition by name over the view at `rect` (buffer
+/// pixels): the old view leaves the screen. `dir` is shared so the
+/// chain can tell the slide which way the switch went once it knows.
+pub fn workspace_effect(
+    name: &str,
+    texture: wgpu::Texture,
+    rect: [f32; 4],
+    scale: f32,
+    dir: Arc<AtomicI32>,
+    duration: Duration,
+    seed: u64,
+) -> Option<Box<dyn Animation>> {
+    match name {
+        "slide" => Some(Box::new(workspace::SlideAnim::new(texture, rect, dir, duration))),
+        "smoke" => {
+            let cfg = crate::config::Config::load().map(|c| c.smoke).unwrap_or_default();
+            Some(Box::new(smoke::SmokeAnim::close(texture, rect, scale, duration, seed, &cfg)))
+        }
+        _ => None,
+    }
 }
 
 /// Build a close effect by name. Unknown names get the default genie —

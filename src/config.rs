@@ -76,6 +76,9 @@ pub struct Config {
     pub cloth: ClothParams,
     /// The smoke's material, at hyprimate's defaults.
     pub smoke: SmokeParamsConfig,
+    /// A workspace switch (routed: the keybinds call `hypreffectsd
+    /// workspace …`). Empty = slide.
+    pub workspace: ActionList,
 }
 
 /// hyprimate's smoke parameters for a close, with its defaults
@@ -249,7 +252,13 @@ impl Config {
             mass = 0.45\n\
             roundness = 0.7\n\
             density = 1.0\n\
-            variation = 0.5\n"
+            variation = 0.5\n\n\
+            [workspace]\n\
+            # A workspace switch: the old view leaves the screen — slide\n\
+            # (out the way it came), or smoke (dissolves). Routed: the\n\
+            # keybinds call \"hypreffectsd workspace …\".\n\
+            effects = [\"slide\"]\n\
+            pick = \"random\"\n"
         )
     }
 

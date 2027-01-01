@@ -246,6 +246,23 @@ fn main() -> ExitCode {
             }
             ExitCode::from(api::run_client(&req) as u8)
         }
+        Some("workspace") => {
+            // Routed: the keybind asks the daemon to switch. A routed
+            // keybind must still switch when the daemon is down, or
+            // when it cannot (a compositor without the effect): one
+            // try, then the compositor's own focus.
+            let Some(target) = args.get(1) else {
+                eprintln!("usage: hypreffectsd workspace <m+1|m-1|previous_per_monitor|N|name>");
+                return ExitCode::FAILURE;
+            };
+            let req = json!({"cmd": "workspace", "target": target});
+            if let Some(code) = api::try_client(&req) {
+                return ExitCode::from(code as u8);
+            }
+            eprintln!("hypreffectsd: not running — switching the plain way");
+            let ok = adapter().focus_workspace(target).is_ok();
+            ExitCode::from(!ok as u8)
+        }
         Some("reveal-all") => {
             // Needs no daemon: this is the failsafe a dead daemon's
             // unit runs.

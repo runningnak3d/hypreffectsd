@@ -17,6 +17,8 @@ use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use polling::{Event, Events, Poller};
 use serde_json::json;
@@ -343,6 +345,8 @@ enum AfterCapture {
     Stash { address: String, workspace: String, duration: Duration },
     /// The drag cloth takes the window's place (see `begin_drag`).
     Drag { address: String, rect: Rect },
+    /// The old view leaves the screen (see `begin_workspace`).
+    Workspace { target: String, from: String },
     /// Play a close effect over the window and leave it alone.
     Preview { effect: String, duration: Duration },
     /// A morph action: hide the windows, let the compositor move them,
@@ -453,6 +457,12 @@ pub(crate) struct OverlayState {
     close_last: Option<usize>,
     /// The morph lists' previous picks: `[float, swap]`.
     morph_last: [Option<usize>; 2],
+    /// The workspace list's previous pick.
+    workspace_last: Option<usize>,
+    /// When the last workspace transition began: a switch asked for
+    /// while one is young gets no transition of its own (the scroll
+    /// wheel asks many times a second).
+    workspace_started: Option<Instant>,
     /// The running morph chain, if any (see `tick_morph_chain`).
     morph: Option<MorphChain>,
     /// The drag watch / chain (see `Drag`).
@@ -602,6 +612,8 @@ impl OverlayState {
             compositor,
             close_last: None,
             morph_last: [None; 2],
+            workspace_last: None,
+            workspace_started: None,
             morph: None,
             drag: Drag::Watch(None),
             hidden: Vec::new(),
@@ -1452,6 +1464,19 @@ impl OverlayState {
                     self.drag = Drag::Watch(None);
                 }
             }
+            Some(AfterCapture::Workspace { target, from }) => {
+                if let Err(e) = self.begin_workspace(&pending, &target, &from) {
+                    log::warn!("workspace: {e}");
+                    self.textures.remove(&pending.tex_id);
+                    // A routed switch switches, whatever became of its
+                    // transition.
+                    if let Err(e2) = self.compositor.focus_workspace(&target) {
+                        api::respond(&pending.notify, &api::err_response(&e2));
+                    } else {
+                        api::respond(&pending.notify, &api::ok_response("switched"));
+                    }
+                }
+            }
             None => {
                 api::respond(&pending.notify,
                     &api::captured_response(pending.tex_id, [width, height], &pending.rect));
@@ -2240,6 +2265,64 @@ impl OverlayState {
         }
     }
 
+    /// The capture of the view has landed: it goes up as a sheet, the
+    /// switch happens under it, and the sheet leaves the screen.
+    fn begin_workspace(&mut self, pending: &PendingCapture, target: &str, from: &str) -> Result<(), String> {
+        let texture = self
+            .textures
+            .get(&pending.tex_id)
+            .map(|e| e.tex.texture.clone())
+            .ok_or("capture tex missing")?;
+        let (bw, bh) = self.buffer_size();
+        let rect = [0.0, 0.0, bw as f32, bh as f32];
+        let cfg = crate::config::Config::load().unwrap_or_else(|e| {
+            log::warn!("config: {e}; using the defaults");
+            crate::config::Config::default()
+        });
+        let (name, list_ms) = match cfg.choose(&cfg.workspace, &crate::anim::workspace_effects(), self.workspace_last) {
+            Ok(ch) => {
+                self.workspace_last = Some(ch.index);
+                (ch.effect, ch.duration_ms)
+            }
+            Err(e) => {
+                log::warn!("workspace: {e}; slide");
+                ("slide".to_string(), None)
+            }
+        };
+        let default_ms = crate::anim::effect::default_duration_ms(&name)
+            .unwrap_or(crate::anim::workspace::DEFAULT_SLIDE_MS);
+        let duration = Duration::from_millis(list_ms.unwrap_or(default_ms).min(api::MAX_DURATION_MS));
+        // The direction, where the target says it; else learned after
+        // the switch.
+        let dir = Arc::new(AtomicI32::new(workspace_direction(target, from, None)));
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() as u64) ^ d.as_secs().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .unwrap_or(1);
+        let anim = crate::anim::workspace_effect(&name, texture, rect, self.scale as f32, dir.clone(), duration, seed)
+            .ok_or_else(|| format!("no workspace effect {name:?}"))?;
+        let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
+        self.begin_anim(anim, notify)?;
+        // Not scoped to a workspace: the point is that the view leaves it.
+        self.storm_ws = None;
+        // The switch, under the sheet.
+        self.compositor.focus_workspace(target).inspect_err(|_| {
+            let _ = self.stop_anim();
+        })?;
+        let to = self.compositor.view_workspace().ok();
+        if dir.load(Ordering::Relaxed) == 0 {
+            dir.store(workspace_direction(target, from, to.as_deref()), Ordering::Relaxed);
+        }
+        self.workspace_started = Some(Instant::now());
+        log::info!(
+            "workspace: {from} → {} ({target}): {name} over {} ms, dir {}",
+            to.as_deref().unwrap_or("?"),
+            duration.as_millis(),
+            dir.load(Ordering::Relaxed)
+        );
+        Ok(())
+    }
+
     /// Preview: a close effect over the window, nothing closed. The
     /// real window stays where it is under the effect and is revealed
     /// again when the overlay clears — so this needs no placeholder, no
@@ -2962,6 +3045,66 @@ fn smear_bars(pixels: &mut [u8], width: u32, height: u32, rect: Rect, scale: i32
     }
 }
 
+/// Which way the old view leaves: +1 toward a higher workspace number
+/// (it exits left, as a compositor's own slide goes), −1 toward a
+/// lower one, 0 when the numbers do not say (then the chain learns it
+/// from where the switch landed, or the view fades).
+fn workspace_direction(target: &str, from: &str, to: Option<&str>) -> i32 {
+    let number = |s: &str| s.trim().parse::<i64>().ok();
+    let from_n = from.trim_start_matches("special:").parse::<i64>().ok();
+    match (target, number(target), from_n) {
+        ("m+1", _, _) => 1,
+        ("m-1", _, _) => -1,
+        (_, Some(t), Some(f)) if to.is_none() => (t > f) as i32 - (t < f) as i32,
+        (_, _, Some(f)) => to
+            .and_then(|t| t.trim_start_matches("special:").parse::<i64>().ok())
+            .map_or(0, |t| (t > f) as i32 - (t < f) as i32),
+        _ => 0,
+    }
+}
+
+/// A workspace switch, routed: capture the view, then switch under the
+/// sheet. The transition is the daemon's to lose — the switch is not.
+fn route_workspace(state: &mut OverlayState, stream: UnixStream, target: String) {
+    // A transition still young: switch, and let the sheet in flight
+    // stand for this one too (the scroll wheel).
+    if let Some(t) = state.workspace_started
+        && t.elapsed() < Duration::from_millis(250)
+    {
+        log::info!("workspace: {target} asked for in flight — switching without a transition");
+        match state.compositor.focus_workspace(&target) {
+            Ok(()) => api::respond(&stream, &api::ok_response("switched-in-flight")),
+            Err(e) => api::respond(&stream, &api::err_response(&e)),
+        }
+        return;
+    }
+    // A transition in flight ends now, so the capture is of the screen.
+    if state.workspace_started.is_some() && state.anim.is_some() {
+        drop(state.stop_anim());
+    }
+    let from = match state.compositor.view_workspace() {
+        Ok(w) => w,
+        Err(e) => {
+            // Nothing to learn the direction from; still switch.
+            let _ = state.compositor.focus_workspace(&target);
+            api::respond(&stream, &api::err_response(&e));
+            return;
+        }
+    };
+    let Some(rect) = state.output_rect else {
+        let _ = state.compositor.focus_workspace(&target);
+        api::respond(&stream, &api::ok_response("switched-no-output"));
+        return;
+    };
+    let started = state.begin_capture(Some(rect), stream).is_ok() && state.pending.is_some();
+    if started {
+        state.after_capture = Some(AfterCapture::Workspace { target, from });
+    } else {
+        // The client was answered; the switch still happens.
+        let _ = state.compositor.focus_workspace(&target);
+    }
+}
+
 /// Read the connected client until its request is complete, then route it.
 fn handle_client(core: &mut Core, state: &mut OverlayState) {
     let stream = core.client.as_mut().expect("client present");
@@ -3037,6 +3180,7 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
                 log::warn!("puddle rejected: {e}");
             }
         }
+        api::Request::Workspace { target } => route_workspace(state, stream, target),
         api::Request::Capture { rect, toplevel } => {
             if toplevel {
                 match state.compositor.focused_window() {
