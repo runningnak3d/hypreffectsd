@@ -363,18 +363,20 @@ top and on under. Each drag locks to the axis your hand first moved
 in, so a long spin doesn't wander upward as your hand drifts, and a
 release snaps the shortest way to the nearest face.
 
-**The shape is made from the count — dice.** One workspace to a face:
-two are a card that flips; three and four a tetrahedron (three with a
-dark base — no solid has three faces); five a pyramid; six the cube;
-seven, nine, ten and eleven prisms of five, seven, eight and nine
-sides, their ends workspaces too; eight an octahedron; twelve a
-dodecahedron. The dice that exist are the dice. Every face carries its
-workspace full-size in the middle and the die's colour around it, the
-solid scaled so the tightest face fits — and when a face is front and
-the cube goes flat, that middle *is* the screen, pixel for pixel. The
-faces are the workspaces *with something on them* (and the one you're
-on, empty or not — the cube starts flat on what's on screen); every
-face is a capture of its workspace, taken as the cube is raised.
+**The shape is made from the count.** *A cube can hold 6 workspaces
+or an octagon hold 8* — the **sides** are the workspaces. N workspaces
+are an N-sided drum: seven a **heptagon**, eight an octagon, five a
+pentagon, each side exactly the screen's shape, so a side front-on and
+flat *is* your screen, pixel for pixel. Six are the **cube**: four
+sides, the fifth on top, the sixth underneath. Two are a card. A
+drum's top and bottom are the solid's own ends, in the die's colour —
+turn it over the top and you see the heptagon. The cube's ends carry
+workspaces on a square, and while the cube is up the image is
+**stretched to fill the face** — morphed to fit — and relaxes to the
+screen, pixel for pixel, as it lands. The faces are the workspaces
+*with something on them* (and the one you're on, empty or not — the
+cube starts flat on what's on screen); every face is a capture of its
+workspace, taken as the cube is raised.
 
 **And the faces are live.** While the cube is up, the faces on screen
 show their windows as they are now — a terminal scrolling on another
