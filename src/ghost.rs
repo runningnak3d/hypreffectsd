@@ -212,6 +212,11 @@ impl GhostWindow {
         self.pool = Some(pool);
     }
 
+    /// Another frame callback (a sheet waiting for a correction to land).
+    pub fn request_frame(&mut self, qh: &QueueHandle<OverlayState>) {
+        self.frame = Some(self.surface.frame(qh, SheetFrameData));
+    }
+
     /// Unmap + destroy (releases the tile — the reflow is the point).
     pub fn destroy(&mut self) {
         if let Some(d) = self.decoration.take() {

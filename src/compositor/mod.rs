@@ -149,6 +149,8 @@ pub trait Compositor {
     /// Move the window at `address` — that one, whatever is active — to
     /// `workspace`, with the view staying where it is.
     fn move_window_silent(&self, address: &str, workspace: &str) -> Result<(), String>;
+    /// Move the window at `address` by `dx`/`dy` logical pixels.
+    fn nudge_window(&self, address: &str, dx: i32, dy: i32) -> Result<(), String>;
     /// Register every rule the daemon needs at runtime — the
     /// placeholder's invisibility, the hidden-window rule — and keep
     /// them registered after the compositor wipes runtime state.

@@ -166,6 +166,12 @@ impl Compositor for Hyprland {
         move_window_silent(address, workspace)
     }
 
+    fn nudge_window(&self, address: &str, dx: i32, dy: i32) -> Result<(), String> {
+        eval_checked(&format!(
+            "hl.dispatch(hl.dsp.window.move({{ x = {dx}, y = {dy}, relative = true, window = 'address:{address}' }}))"
+        ))
+    }
+
     fn register_runtime_rules(&self) -> Result<(), String> {
         set_ghost_chrome_rule()?;
         set_sheet_rule()?;

@@ -155,6 +155,9 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 /// destination's scene before the chain gives up on it (the view still
 /// switches).
 const HOLD_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long to wait, after the window moved, for Hyprland to tell us of
+/// a workspace the move itself created before deciding it has no scene.
+const HOLD_SETTLE: Duration = Duration::from_millis(150);
 
 /// Close-chain pacing. The ghost's split animates the target into a new
 /// tile; closes issued mid-layout-animation silently no-op (observed 0/3
@@ -486,12 +489,22 @@ struct MoveHold {
     address: String,
     /// The old view's texture (capture A), and its rows for the sheet.
     old_tex: u64,
+    /// The old view's rows for the sheet: the band between the bars,
+    /// `old_w`×`old_h` buffer px, shown `sheet_y` logical px from the
+    /// output's top.
     old_rows: Vec<u8>,
     old_w: i32,
     old_h: i32,
-    /// Set once the sheet's first frame was presented: from there on the
-    /// window has been moved.
-    covering: bool,
+    sheet_y: i32,
+    /// The sheet's frame was presented where it belongs.
+    sheet_up: bool,
+    /// How many times the sheet has been nudged toward its place.
+    nudges: u32,
+    /// The window has left under the sheet (at `moved_at`).
+    moved: bool,
+    moved_at: Instant,
+    /// Slide or rotate has been decided.
+    decided: bool,
     notify: UnixStream,
     deadline: Instant,
 }
@@ -2572,7 +2585,14 @@ impl OverlayState {
             let Some((_, width, height, stride)) = pending.shm else {
                 return Err("the old view's rows are gone".into());
             };
-            let Some(old_rows) = self.capture_rows(width, height, stride) else {
+            // The sheet is the band between the bars, not the whole
+            // output: a floating window is fitted into the work area
+            // (DefaultFloatingAlgorithm, `new_float_force_onscreen`), so
+            // a full-height one lands a bar's height too high; sized to
+            // the band, the fit is a no-op and it lands exactly.
+            let (top, bottom) = self.bar_band().unwrap_or((0, (height / self.scale as u32) as i32));
+            let (y0, y1) = ((top * self.scale).max(0) as u32, (bottom * self.scale).clamp(0, height as i32) as u32);
+            let Some(old_rows) = self.capture_rows(width, stride, y0, y1) else {
                 return Err("the old view's rows are gone".into());
             };
             let notify = pending.notify.try_clone().map_err(|e| format!("notify clone: {e}"))?;
@@ -2584,8 +2604,13 @@ impl OverlayState {
                 old_tex: pending.tex_id,
                 old_rows,
                 old_w: width as i32,
-                old_h: height as i32,
-                covering: false,
+                old_h: (y1 - y0) as i32,
+                sheet_y: top,
+                sheet_up: false,
+                nudges: 0,
+                moved: false,
+                moved_at: Instant::now(),
+                decided: false,
                 notify,
                 deadline: Instant::now() + HOLD_TIMEOUT,
             });
@@ -2695,16 +2720,16 @@ impl OverlayState {
         Ok(())
     }
 
-    /// The capture pool's rows, gathered tight (the sheet takes them as
-    /// they are: BGRA, `stride` apart in the pool).
-    fn capture_rows(&mut self, width: u32, height: u32, stride: u32) -> Option<Vec<u8>> {
+    /// The capture pool's rows `y0..y1`, gathered tight (the sheet takes
+    /// them as they are: BGRA, `stride` apart in the pool).
+    fn capture_rows(&mut self, width: u32, stride: u32, y0: u32, y1: u32) -> Option<Vec<u8>> {
         let pool = self.pool.as_mut()?;
         let mmap = pool.mmap();
-        let src = mmap.get(..(stride * height) as usize)?;
-        let mut rows = vec![0u8; (width * height * 4) as usize];
-        for row in 0..height as usize {
-            let from = row * stride as usize;
-            let to = row * width as usize * 4;
+        let src = mmap.get(..(stride * y1) as usize)?;
+        let mut rows = vec![0u8; (width * (y1 - y0) * 4) as usize];
+        for (out, row) in (y0..y1).enumerate() {
+            let from = row as usize * stride as usize;
+            let to = out * width as usize * 4;
             rows[to..to + width as usize * 4].copy_from_slice(&src[from..from + width as usize * 4]);
         }
         Some(rows)
@@ -2741,10 +2766,21 @@ impl OverlayState {
         );
     }
 
-    /// The sheet's first frame was presented: the screen is covered from
-    /// here on, so the window can leave.
+    /// The sheet's frame was presented. Where it belongs, the screen is
+    /// covered from here on and the window can leave; elsewhere (a bar
+    /// without an exclusive zone, a fit that thought otherwise), it is
+    /// nudged once into place and its next frame is awaited.
     pub(crate) fn sheet_presented(&mut self) {
-        if self.move_hold.as_ref().is_some_and(|h| !h.covering) {
+        let (ox, oy) = self.output_rect.map(|r| (r.x, r.y)).unwrap_or((0, 0));
+        // What the hold wants, and where the sheet landed.
+        let (want, nudges) = match self.move_hold.as_ref() {
+            Some(h) if !h.sheet_up => ((ox, oy + h.sheet_y, h.old_w / self.scale, h.old_h / self.scale), h.nudges),
+            _ => return,
+        };
+        let landed = self.compositor.newest_window_by_class(SHEET_APP_ID);
+        let off = landed.as_ref().map(|w| (w.rect.x - want.0, w.rect.y - want.1)).unwrap_or((0, 0));
+        let placed = landed.as_ref().is_none_or(|_| off.0.abs() <= 1 && off.1.abs() <= 1);
+        let Some(w) = landed.filter(|_| !placed) else {
             match self.compositor.newest_window_by_class(SHEET_APP_ID) {
                 Some(w) => log::info!(
                     "workspace: sheet presented at ({}, {}) {}×{} — the window leaves under it",
@@ -2752,17 +2788,44 @@ impl OverlayState {
                 ),
                 None => log::info!("workspace: sheet presented (geometry unknown) — the window leaves under it"),
             }
-            self.move_hold.as_mut().expect("just checked").covering = true;
+            self.move_hold.as_mut().expect("held").sheet_up = true;
             self.continue_move_hold();
+            return;
+        };
+        if nudges > 0 {
+            log::info!(
+                "workspace: sheet at ({}, {}) {}×{}, wanted ({}, {}) {}×{} — nudged once already; leaving it",
+                w.rect.x, w.rect.y, w.rect.w, w.rect.h, want.0, want.1, want.2, want.3
+            );
+            self.move_hold.as_mut().expect("held").sheet_up = true;
+            self.continue_move_hold();
+            return;
+        }
+        log::info!(
+            "workspace: sheet landed at ({}, {}) {}×{}, wanted ({}, {}) {}×{} — one nudge",
+            w.rect.x, w.rect.y, w.rect.w, w.rect.h, want.0, want.1, want.2, want.3
+        );
+        self.move_hold.as_mut().expect("held").nudges = 1;
+        match self.compositor.nudge_window(&w.address, -off.0, -off.1) {
+            Ok(()) => {
+                let qh = self.qh.clone();
+                if let Some(sheet) = self.sheet.as_mut() {
+                    sheet.request_frame(&qh);
+                }
+            }
+            Err(e) => {
+                log::warn!("workspace: the sheet could not be nudged ({e}) — leaving as it is");
+                self.move_hold.as_mut().expect("held").sheet_up = true;
+                self.continue_move_hold();
+            }
         }
     }
 
-    /// The sheet is up: the window goes to the destination under it, and
-    /// the chain picks up where a plain switch would. A rotation asks for
-    /// the destination's scene first and the sheet waits for it; anything
-    /// else starts now, its frame 0 taking the sheet's place.
+    /// The sheet is up and where it belongs: the window leaves under it.
+    /// What happens next waits a beat — Hyprland tells us of a workspace
+    /// the move itself created a frame or two later (`decide_move_hold`).
     fn continue_move_hold(&mut self) {
-        let Some(hold) = self.move_hold.take() else { return };
+        let Some(mut hold) = self.move_hold.take() else { return };
         let dest = workspace_target_name(&hold.target, &hold.from);
         match &dest {
             Some(dest) => {
@@ -2773,9 +2836,32 @@ impl OverlayState {
             }
             None => log::info!("workspace: {} names no workspace to move the window to; switching alone", hold.target),
         }
+        hold.moved = true;
+        hold.moved_at = Instant::now();
+        self.move_hold = Some(hold);
+    }
+
+    /// The window has left under the sheet: slide or rotate. A rotation
+    /// needs the destination's scene first and the sheet waits for it;
+    /// anything else starts now, its frame 0 taking the sheet's place.
+    /// Called every loop pass while the hold is moved and undecided — a
+    /// workspace the move created is announced within the pass or the one
+    /// after, and is given `HOLD_SETTLE` before it is called sceneless.
+    fn decide_move_hold(&mut self) {
+        let ready = self.move_hold.as_ref().is_some_and(|h| h.moved && !h.decided);
+        if !ready {
+            return;
+        }
+        let Some(hold) = self.move_hold.as_ref() else { return };
+        let dest = workspace_target_name(&hold.target, &hold.from);
         let capturable = dest.as_deref().is_some_and(|name| {
             self.ext_workspaces.iter().any(|(_, n)| n.as_deref() == Some(name)) && self.ws_source_manager.is_some()
         });
+        if !capturable && hold.moved_at + HOLD_SETTLE > Instant::now() {
+            return;
+        }
+        let Some(mut hold) = self.move_hold.take() else { return };
+        hold.decided = true;
         if hold.effect == "rotation" && capturable {
             let name = dest.clone().expect("capturable names it");
             let notify = match hold.notify.try_clone() {
@@ -2800,21 +2886,25 @@ impl OverlayState {
                 return;
             }
             log::info!("workspace: the destination's scene did not capture; sliding instead");
-            self.finish_move_hold();
+            self.finish_move_hold("slide");
             return;
         }
-        if hold.effect == "rotation" {
+        // Every road hands the hold on (the first live run dropped it
+        // here, and the chain ended in silence).
+        let effect = if hold.effect == "rotation" {
             log::info!("workspace: {} has no scene to capture yet; sliding instead", hold.target);
+            "slide"
+        } else {
+            hold.effect.as_str()
         }
-        // The hold goes back for the road's own end to find (the first
-        // live run dropped it here, and the chain ended in silence).
+        .to_string();
         self.move_hold = Some(hold);
-        self.finish_move_hold();
+        self.finish_move_hold(&effect);
     }
 
-    /// End the hold without a second capture: the transition starts over
-    /// the old view now.
-    fn finish_move_hold(&mut self) {
+    /// End the hold without a second capture: the transition named by
+    /// `effect` starts over the old view now.
+    fn finish_move_hold(&mut self, effect: &str) {
         let Some(hold) = self.move_hold.take() else { return };
         let Some(texture) = self.textures.get(&hold.old_tex).map(|e| e.tex.texture.clone()) else {
             self.move_hold = Some(hold);
@@ -2824,7 +2914,6 @@ impl OverlayState {
         let tex_id = hold.old_tex;
         let target = hold.target.clone();
         let from = hold.from.clone();
-        let effect = hold.effect.clone();
         let notify = match hold.notify.try_clone() {
             Ok(n) => n,
             Err(e) => {
@@ -2835,7 +2924,7 @@ impl OverlayState {
             }
         };
         self.move_hold = Some(hold);
-        if let Err(e) = self.begin_workspace_from(texture, tex_id, &target, &from, &effect, None, notify) {
+        if let Err(e) = self.begin_workspace_from(texture, tex_id, &target, &from, effect, None, notify) {
             log::warn!("workspace: {e}");
             self.abandon_move_hold("the transition did not start");
         }
@@ -2858,7 +2947,7 @@ impl OverlayState {
         if let Some(mut sheet) = self.sheet.take() {
             sheet.destroy();
         }
-        let moving = (!hold.covering).then_some((hold.address.clone(), String::new()));
+        let moving = (!hold.moved).then_some((hold.address.clone(), String::new()));
         let _ = self.switch_plain(&hold.target, moving.as_ref());
         api::respond(&hold.notify, &api::ok_response("switched"));
     }
@@ -2881,25 +2970,34 @@ impl OverlayState {
     }
 
     /// The strip between the bars, in buffer px from the top (`y0..y1`):
-    /// a bar on the top edge is where it starts, one on the bottom edge
-    /// where it ends.
+    /// [`bar_band`] in the output's pixels.
     fn band_between_bars(&self) -> Option<(u32, u32)> {
+        let (_, bh) = self.buffer_size();
+        let s = self.scale;
+        self.bar_band()
+            .map(|(top, bottom)| ((top * s).max(0) as u32, (bottom * s).clamp(0, bh as i32) as u32))
+            .filter(|(y0, y1)| y1 > y0)
+    }
+
+    /// The strip between the bars, in logical px from the output's top
+    /// (`y0..y1`): a bar on the top edge is where it starts, one on the
+    /// bottom edge where it ends. `None` when the compositor will not
+    /// say — the whole output is the band then, at the callers.
+    fn bar_band(&self) -> Option<(i32, i32)> {
         let output = self.output_rect?;
         let bars = self.compositor.bars(&output).ok()?;
         let (_, bh) = self.buffer_size();
-        let s = self.scale as f32;
         let top = bars
             .iter()
-            .filter(|bar| bar.y <= 0)
-            .map(|bar| (bar.y + bar.h as i32).max(0) as f32 * s)
-            .fold(0.0f32, f32::max);
+            .filter(|bar| bar.y <= output.y)
+            .map(|bar| (bar.y + bar.h as i32 - output.y).max(0))
+            .fold(0, i32::max);
         let bottom = bars
             .iter()
             .filter(|bar| bar.y + bar.h as i32 >= output.h as i32)
-            .map(|bar| bar.y.max(0) as f32 * s)
-            .fold(bh as f32, f32::min);
-        let (y0, y1) = (top.round().clamp(0.0, bh as f32) as u32, bottom.round().clamp(0.0, bh as f32) as u32);
-        (y1 > y0).then_some((y0, y1))
+            .map(|bar| (bar.y - output.y).max(0).min(bh as i32 / self.scale.max(1)))
+            .fold(bh as i32 / self.scale.max(1), i32::min);
+        (bottom > top).then_some((top, bottom))
     }
 
     /// The switch with no transition — every fallback's road: the
@@ -3307,6 +3405,14 @@ pub fn run_session(
             .anim_deadline()
             .into_iter()
             .chain(state.capture_deadline())
+            .chain(state.move_hold.as_ref().map(|h| h.deadline))
+            .chain(
+                state
+                    .move_hold
+                    .as_ref()
+                    .filter(|h| h.moved && !h.decided)
+                    .map(|h| h.moved_at + HOLD_SETTLE),
+            )
             .min()
             .map(|d| d.saturating_duration_since(Instant::now()));
         if animated_active {
@@ -3500,6 +3606,9 @@ pub fn run_session(
             log::warn!("workspace: a sheet with no hold — dropping it");
             state.drop_sheet();
         }
+        // A move-and-follow past its move, not yet decided: this pass
+        // has Hyprland's events for it.
+        state.decide_move_hold();
 
         // Capture stalled?
         if state
