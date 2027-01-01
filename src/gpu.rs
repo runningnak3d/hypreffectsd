@@ -1637,7 +1637,88 @@ impl Gpu {
             other => return Err(RenderError::Failed(format!("{other:?}"))),
         };
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_into(view, ops)?;
+        self.queue.present(texture);
+        Ok(())
+    }
 
+    /// Render `ops` into a texture instead of the surface: a cube face,
+    /// while a close plays on it (`wayland::FaceClose`). The texture
+    /// must be in the captures' format, which is the surface's here —
+    /// every pipeline is built for that one, and the cube's binding
+    /// array already holds textures of it.
+    pub fn render_to_texture(
+        &mut self,
+        target: &wgpu::Texture,
+        ops: &[DrawOp<'_>],
+    ) -> Result<(), RenderError> {
+        if self.format != wgpu::TextureFormat::Bgra8Unorm {
+            return Err(RenderError::Failed("an offscreen face needs the captures' format".into()));
+        }
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_into(view, ops)
+    }
+
+    /// A texture to render into and then sample — the captures' format,
+    /// the size given. It can be copied from too, so it can stand as a
+    /// face's scene for the next close on that face.
+    pub fn new_target(&mut self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hypreffectsd-face"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        })
+    }
+
+    /// The region `rect` = [x, y, w, h] of `src`, buffer px, as a
+    /// texture of its own — a window's pixels out of a face's scene.
+    /// A copy, not a draw: the texture pipeline maps a whole texture to
+    /// a rect by the overlay's size, and would fit it to any smaller
+    /// target instead of clipping it.
+    pub fn crop(&mut self, src: &wgpu::Texture, rect: [u32; 4]) -> Option<wgpu::Texture> {
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let part = self.new_target(w, h);
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hypreffectsd-crop"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &part,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Some(part)
+    }
+
+    /// The body of a frame: everything but acquiring the surface's
+    /// texture and presenting it.
+    fn render_into(&mut self, view: wgpu::TextureView, ops: &[DrawOp<'_>]) -> Result<(), RenderError> {
         // Clear color: the first Clear op wins, else transparent.
         // Premultiplied for the PreMultiplied composite mode.
         let clear = ops
@@ -2167,7 +2248,6 @@ impl Gpu {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        self.queue.present(texture);
         Ok(())
     }
 
@@ -2188,7 +2268,11 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            // COPY_SRC: a face's scene is cropped into windows when a
+            // close plays on it in cube space (`Gpu::crop`).
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
         });

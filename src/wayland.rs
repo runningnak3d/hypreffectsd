@@ -66,7 +66,7 @@ use crate::anim::Animation;
 use crate::anim::cube::{CubeAnim, CubeCore, Face, SharedCube, Stage};
 use crate::api::{self, Rect};
 use crate::gpu::{self, Capture, DrawOp, Gpu};
-use crate::compositor::{wait_for_window, Compositor, Event as CompositorEvent};
+use crate::compositor::{wait_for_window, Compositor, Event as CompositorEvent, WindowInfo};
 
 /// The hidden workspace storm-closed windows wait in.
 const SILO_WS: &str = "special:storm";
@@ -496,6 +496,94 @@ struct CubePlan {
     notify: UnixStream,
 }
 
+/// A close asked for in cube space, working on one face. The face is a
+/// capture — a picture — so the window's close is really dispatched at
+/// once, by address, and unseen: the overlay is opaque, and the
+/// workspace it is on is not on screen unless it is the view's. What
+/// the hand sees is drawn here instead, into a texture the cube shows
+/// in the capture's place: the effect on the face, then the surviving
+/// windows gliding to the tiles the compositor reflowed them into.
+///
+/// What the face shows after is composed from what is in hand — the
+/// face cannot be captured again while the overlay is opaque over it.
+/// A survivor keeps its old pixels, fitted to its new tile (what the
+/// compositor itself shows while an app redraws after a resize); the
+/// closed window's tile, where nothing refilled it, is the compositor's
+/// background colour. The real scene is what the cube lands on.
+struct FaceClose {
+    /// The face's workspace.
+    ws: String,
+    /// The window being closed.
+    target: String,
+    /// The workspace's windows as they were: their tiles are erased
+    /// before the glide, and their pixels are what glides.
+    before: Vec<WindowInfo>,
+    /// The face as it was.
+    base: wgpu::Texture,
+    /// What the face shows meanwhile — and once this is over, for the
+    /// reflow leaves the survivors where the compositor put them.
+    scratch: wgpu::Texture,
+    /// However long its effect runs, the face moves on after this.
+    limit: Instant,
+    stage: CloseStage,
+}
+
+enum CloseStage {
+    /// The close effect, over the face as it was.
+    Effect { anim: Box<dyn Animation>, started: Instant },
+    /// `holes`: the face with every old tile erased to the compositor's
+    /// background. Each survivor's old pixels glide `from` its old tile
+    /// `to` its new one (buffer px).
+    Reflow { t0: Instant, holes: wgpu::Texture, moves: Vec<Gliding> },
+}
+
+struct Gliding {
+    crop: wgpu::Texture,
+    from: [f32; 4],
+    to: [f32; 4],
+}
+
+/// The glide from the old tiles to the reflowed ones.
+const REFLOW_MS: f32 = 260.0;
+
+impl FaceClose {
+    /// This frame's image of the face, into `ops` (`full`: the whole
+    /// buffer, buffer px). False when the stage is over.
+    fn paint<'a>(&'a mut self, ops: &mut Vec<DrawOp<'a>>, full: [f32; 4], now: Instant) -> bool {
+        match &mut self.stage {
+            CloseStage::Effect { anim, started } => {
+                ops.push(DrawOp::Texture { texture: &self.base, rect: full, alpha: 1.0 });
+                anim.frame(ops, now.duration_since(*started)) && now < self.limit
+            }
+            CloseStage::Reflow { t0, holes, moves } => {
+                let t = (now.duration_since(*t0).as_secs_f32() * 1000.0 / REFLOW_MS).min(1.0);
+                let e = 1.0 - (1.0 - t).powi(3);
+                ops.push(DrawOp::Texture { texture: holes, rect: full, alpha: 1.0 });
+                for m in moves {
+                    let rect = std::array::from_fn(|i| m.from[i] + (m.to[i] - m.from[i]) * e);
+                    ops.push(DrawOp::Texture { texture: &m.crop, rect, alpha: 1.0 });
+                }
+                t < 1.0
+            }
+        }
+    }
+}
+
+/// A rect in buffer px, as the overlay's ops take it.
+fn rect_px(r: &Rect, scale: f32) -> [f32; 4] {
+    [r.x as f32 * scale, r.y as f32 * scale, r.w as f32 * scale, r.h as f32 * scale]
+}
+
+/// The part of a rect that is on the output, buffer px — whole pixels,
+/// and `None` when none of it is.
+fn clip_px(r: &Rect, scale: f32, bw: u32, bh: u32) -> Option<[u32; 4]> {
+    let x0 = ((r.x as f32) * scale).floor().max(0.0) as u32;
+    let y0 = ((r.y as f32) * scale).floor().max(0.0) as u32;
+    let x1 = (((r.x + r.w as i32) as f32) * scale).ceil().clamp(0.0, bw as f32) as u32;
+    let y1 = (((r.y + r.h as i32) as f32) * scale).ceil().clamp(0.0, bh as f32) as u32;
+    (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
+}
+
 /// A move-and-follow in its holding stage. The sheet — a window of the
 /// daemon's on the old workspace, showing the old view — goes up first;
 /// once its first frame is presented the window leaves under it, and the
@@ -557,6 +645,9 @@ pub(crate) struct OverlayState {
     /// its faces are being captured.
     cube: Option<SharedCube>,
     cube_plan: Option<CubePlan>,
+    /// A close playing on a face, per face (`FaceClose`); empty unless
+    /// a cube is up.
+    face_closes: Vec<FaceClose>,
     /// The pointer, when the compositor offered a seat. It is listened
     /// to only while `pointer_held`: the overlay's input region is empty
     /// otherwise, so clicks fall through to the desktop.
@@ -847,6 +938,7 @@ impl OverlayState {
             sheet: None,
             cube: None,
             cube_plan: None,
+            face_closes: Vec::new(),
             pointer: None,
             conn,
             region_none,
@@ -981,6 +1073,11 @@ impl OverlayState {
             return Err("overlay GPU not ready".into());
         }
         let (w, h) = self.buffer_size();
+        // A close working on a face draws that face first, into its own
+        // texture — before the cube's frame collects the faces to show.
+        if !self.face_closes.is_empty() {
+            self.paint_face_closes();
+        }
         let mut ops: Vec<DrawOp> = Vec::new();
         let visible = self.storm_visible();
         self.anim
@@ -1369,6 +1466,9 @@ impl OverlayState {
         // back before anything else is drawn.
         if self.cube.is_some() {
             self.cube = None;
+            // Their closes are already real: what they were drawing was
+            // the picture of them.
+            self.face_closes.clear();
             log::info!("cube: down");
         }
         if self.pointer_held {
@@ -3182,11 +3282,14 @@ impl OverlayState {
                 log::info!("cube: no hand for {} s — selecting the face in front", c.params.idle_s);
                 c.let_go(now);
             }
-            (c.stage == Stage::Settled, c.take_switch())
+            (c.stage == Stage::Settled, c.settled_ws())
         };
-        // Flat on its face: the switch, if the face is not the one the
-        // cube came from — and the hold either way, or a cube that
-        // never left its first face would sit there for good (it did).
+        // Flat on its face: the switch, unless the view is there
+        // already — and the hold either way, or a cube that never left
+        // its first face would sit there for good (it did). The view is
+        // asked where it is, not told where it came from: it can have
+        // moved under the cube by itself (a workspace whose last window
+        // was closed in cube space takes the view elsewhere).
         if settled {
             if let Some(ws) = switch {
                 let here = self.compositor.view_workspace().ok();
@@ -3199,6 +3302,245 @@ impl OverlayState {
             }
             core.borrow_mut().switched(now);
         }
+    }
+
+    /// A frame of every close in flight on a face (`FaceClose`): each
+    /// into its own texture, which becomes what its face shows. Runs
+    /// before the cube's frame collects the faces.
+    fn paint_face_closes(&mut self) {
+        let now = Instant::now();
+        let (bw, bh) = self.buffer_size();
+        let full = [0.0, 0.0, bw as f32, bh as f32];
+        let mut i = 0;
+        while i < self.face_closes.len() {
+            let Some(core) = self.cube.clone() else {
+                // The cube is over: the real workspaces are on screen.
+                self.face_closes.clear();
+                return;
+            };
+            let ws = self.face_closes[i].ws.clone();
+            let Some(index) = core.borrow().faces.iter().position(|f| f.ws == ws) else {
+                // Not a face any more.
+                self.face_closes.remove(i);
+                continue;
+            };
+            let scratch = self.face_closes[i].scratch.clone();
+            let mut ops: Vec<DrawOp> = Vec::new();
+            let alive = self.face_closes[i].paint(&mut ops, full, now);
+            let failed = self.gpu.as_mut().is_none_or(|gpu| {
+                gpu.render_to_texture(&scratch, &ops).is_err()
+            });
+            drop(ops);
+            if failed {
+                log::warn!("cube close: could not draw {ws}'s face; showing it as it was");
+                self.restore_face(i);
+                self.face_closes.remove(i);
+                continue;
+            }
+            core.borrow_mut().faces[index].texture = Some(scratch);
+            if alive {
+                i += 1;
+                continue;
+            }
+            // The stage is over.
+            if matches!(self.face_closes[i].stage, CloseStage::Effect { .. }) {
+                if !self.finish_face_effect(i) {
+                    self.face_closes.remove(i);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            // The glide's last frame: the texture is the face's scene
+            // now, and nothing draws into it again.
+            self.face_closes.remove(i);
+            self.reform_if_gone(&core, &ws);
+        }
+    }
+
+    /// The face's scene back to what it was before a close on it.
+    fn restore_face(&mut self, i: usize) {
+        let (ws, base) = (self.face_closes[i].ws.clone(), self.face_closes[i].base.clone());
+        if let Some(core) = &self.cube
+            && let Some(face) = core.borrow_mut().faces.iter_mut().find(|f| f.ws == ws)
+        {
+            face.texture = Some(base);
+        }
+    }
+
+    /// The effect is over. The window had to die: if it is still there,
+    /// the close was refused or dropped, and the face goes back. Else
+    /// the face is rebuilt from what is in hand for the glide — every
+    /// old tile erased, each survivor's old pixels cropped out — and
+    /// the stage is the glide.
+    fn finish_face_effect(&mut self, i: usize) -> bool {
+        let (ws, target) = (self.face_closes[i].ws.clone(), self.face_closes[i].target.clone());
+        if self.compositor.window_by_address(&target).is_ok() {
+            log::info!("cube close: {target} did not close; {ws}'s face goes back to what it was");
+            self.restore_face(i);
+            return false;
+        }
+        let after = self.compositor.windows_on_workspace(&ws).unwrap_or_default();
+        let (bw, bh) = self.buffer_size();
+        let (scale, full) = (self.scale as f32, [0.0, 0.0, bw as f32, bh as f32]);
+        let base = self.face_closes[i].base.clone();
+        // The compositor's background, as the textures are: BGRA bytes.
+        let [r, g, b, a] = self.compositor.background_color().unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let Some(gpu) = self.gpu.as_mut() else {
+            self.restore_face(i);
+            return false;
+        };
+        let solid = gpu.solid_texture([to_u8(b), to_u8(g), to_u8(r), to_u8(a)]);
+        let mut ops: Vec<DrawOp> = vec![DrawOp::Texture { texture: &base, rect: full, alpha: 1.0 }];
+        for w in &self.face_closes[i].before {
+            ops.push(DrawOp::Texture { texture: &solid, rect: rect_px(&w.rect, scale), alpha: 1.0 });
+        }
+        let holes = gpu.new_target(bw, bh);
+        let holed = gpu.render_to_texture(&holes, &ops).is_ok();
+        drop(ops);
+        if !holed {
+            log::warn!("cube close: could not rebuild {ws}'s face; showing it as it was");
+            self.restore_face(i);
+            return false;
+        }
+        let mut moves = Vec::new();
+        let extent = base.size();
+        for w in &after {
+            let Some(old) = self.face_closes[i].before.iter().find(|o| o.address == w.address) else {
+                continue;
+            };
+            let Some(part) =
+                clip_px(&old.rect, scale, extent.width, extent.height).and_then(|r| gpu.crop(&base, r))
+            else {
+                continue;
+            };
+            moves.push(Gliding { crop: part, from: rect_px(&old.rect, scale), to: rect_px(&w.rect, scale) });
+        }
+        log::info!(
+            "cube close: {target} closed; {} window{} on {ws} join their new tiles",
+            moves.len(),
+            if moves.len() == 1 { "" } else { "s" }
+        );
+        self.face_closes[i].stage = CloseStage::Reflow { t0: Instant::now(), holes, moves };
+        true
+    }
+
+    /// A workspace with nothing left on it goes, and the solid re-forms
+    /// around what is left.
+    fn reform_if_gone(&mut self, core: &SharedCube, ws: &str) {
+        let still_there = self
+            .compositor
+            .workspace_ring()
+            .map(|ring| ring.iter().any(|(_, n)| n == ws))
+            .unwrap_or(true);
+        if still_there {
+            return;
+        }
+        let mut c = core.borrow_mut();
+        let (n, shape) = (c.faces.len() - 1, crate::anim::cube::sides_for(c.faces.len() - 1));
+        if c.workspace_gone(ws, Instant::now()) {
+            log::info!("cube: {ws} is gone — the solid re-forms: {n} faces, {shape} sides");
+        }
+    }
+
+    /// SUPER+Q in cube space: the window under the pointer, on the face
+    /// it is seen on. A ray through the pixel finds the face and the
+    /// point on it (`CubeCore::pick`); the compositor's own window list
+    /// finds the window there.
+    fn close_in_cube(
+        &mut self,
+        effect: Option<String>,
+        duration: Duration,
+    ) -> Result<&'static str, String> {
+        if !self.compositor.capabilities().close_by_address {
+            return Err("this compositor cannot close a window by address".into());
+        }
+        let core = self.cube.clone().ok_or("no cube is up")?;
+        let c = core.borrow();
+        let (bw, bh) = (c.size[0] as f32, c.size[1] as f32);
+        // Where the pointer is on the overlay: the last motion, or —
+        // none since the cube took it — the compositor's own word.
+        let scale = self.scale as f32;
+        let point = self.pointer_last.or_else(|| {
+            let origin = self.output_rect?;
+            self.compositor
+                .pointer()
+                .map(|[gx, gy]| ((gx - origin.x as f32) * scale, (gy - origin.y as f32) * scale))
+        });
+        let Some(pick) = point.and_then(|(x, y)| c.pick(x, y)) else {
+            log::info!("cube close: no workspace under the pointer");
+            return Ok("nothing-under-pointer");
+        };
+        let face = &c.faces[pick.face];
+        let (ws, base) = (face.ws.clone(), face.texture.clone());
+        let Some(base) = base else {
+            log::info!("cube close: {ws}'s face has no scene to close on");
+            return Ok("nothing-under-pointer");
+        };
+        drop(c);
+        // The point on the workspace, in the compositor's logical px.
+        let (px, py) = (pick.u * bw / scale, pick.v * bh / scale);
+        let windows = self.compositor.windows_on_workspace(&ws)?;
+        let over = |r: &Rect| {
+            px >= r.x as f32 && px < (r.x + r.w as i32) as f32 && py >= r.y as f32 && py < (r.y + r.h as i32) as f32
+        };
+        let mut under: Vec<&WindowInfo> = windows.iter().filter(|w| over(&w.rect)).collect();
+        // Floating windows are above tiled ones; among a kind, the
+        // compositor's first is its topmost.
+        under.sort_by_key(|w| !w.floating);
+        let Some(win) = under.first() else {
+            log::info!("cube close: no window under the pointer on {ws}");
+            return Ok("nothing-under-pointer");
+        };
+        if crate::ghost::is_ours(&win.class) || win.class == SHEET_APP_ID {
+            log::info!("cube close: only a placeholder is under the pointer on {ws}");
+            return Ok("nothing-to-close");
+        }
+        if self.face_closes.iter().any(|f| f.ws == ws) {
+            return Err("busy: that face is still closing a window".into());
+        }
+        // Bounded by the capture's own size, read back from it: a copy
+        // past a texture's edge is a panic, and the capture's size is
+        // the compositor's to round.
+        let extent = base.size();
+        let Some(part) = clip_px(&win.rect, scale, extent.width, extent.height) else {
+            return Err("that window is not on this output".into());
+        };
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Err("overlay GPU not ready".into());
+        };
+        let Some(window) = gpu.crop(&base, part) else {
+            return Err("could not crop the window out of its face".into());
+        };
+        let scratch = gpu.new_target(bw as u32, bh as u32);
+        let subject = effect::Subject {
+            rect: part.map(|v| v as f32),
+            buffer: [bw, bh],
+            fullscreen: false,
+            // Where the effect starts, for the ones that start there:
+            // the point on the face is the point on the screen.
+            pointer: Some([pick.u * bw, pick.v * bh]),
+            scale,
+        };
+        let anim = crate::anim::close_effect(window, subject, duration, effect.as_deref());
+        let (address, class) = (win.address.clone(), win.class.clone());
+        let before = windows.clone();
+        // The real close, now — and checked when the effect is over:
+        // the compositor may answer `ok` and do nothing.
+        self.compositor.close_window(&address)?;
+        let started = Instant::now();
+        self.face_closes.push(FaceClose {
+            ws: ws.clone(),
+            target: address.clone(),
+            before,
+            base,
+            scratch,
+            limit: started + duration + Duration::from_secs(2),
+            stage: CloseStage::Effect { anim, started },
+        });
+        log::info!("cube close: {address} ({class}) on {ws}, under the pointer — closing; the effect plays on the face");
+        Ok("cube-close")
     }
 
     /// What the rotation needs besides the old view: the destination's
@@ -4124,6 +4466,16 @@ fn sink() -> UnixStream {
     UnixStream::pair().expect("socketpair").0
 }
 
+/// A close asked for while a cube is up (`OverlayState::close_in_cube`).
+fn close_in_cube(state: &mut OverlayState, stream: UnixStream, effect: Option<String>, duration: Duration) {
+    let reply = state.close_in_cube(effect, duration);
+    log::debug!("cube close: {reply:?}");
+    match reply {
+        Ok(what) => api::respond(&stream, &api::ok_response(what)),
+        Err(e) => api::respond(&stream, &api::err_response(&e)),
+    }
+}
+
 /// Raise the cube: every face's scene is captured first — the view by
 /// screencopy, the other workspaces by their own capture, one after
 /// another, while the overlay is still transparent — and then the cube
@@ -4391,6 +4743,14 @@ fn route(state: &mut OverlayState, stream: UnixStream, request: api::Request) {
             let duration = Duration::from_millis(
                 duration_ms.or(list_ms).unwrap_or(default_ms).min(api::MAX_DURATION_MS),
             );
+            // In cube space the close is the window under the pointer,
+            // on the face it is seen on. Not the storm chain: under the
+            // overlay that found only its own ghost ("only the ghost
+            // placeholder is focused"), and showed it.
+            if state.cube.is_some() {
+                close_in_cube(state, stream, effect, duration);
+                return;
+            }
             // The action names what it needs from the compositor; a
             // compositor without it is refused, not faked.
             if !state.compositor.capabilities().close_by_address {

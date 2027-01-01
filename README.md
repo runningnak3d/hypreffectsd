@@ -359,14 +359,16 @@ and then some. The press puts the monitor's workspaces on the faces of
 a solid and pulls back from the screen. A horizontal drag spins it
 around the sides (pull right and the neighbour on the left comes in);
 a vertical drag **rolls** it — onto its top, or under to its bottom —
-and those are workspaces too. Each drag locks to the axis your hand
-first moved in, so a long spin doesn't wander upward as your hand
-drifts.
+and on a cube those are workspaces too. Each drag locks to the axis
+your hand first moved in, so a long spin doesn't wander upward as your
+hand drifts.
 
-Up to six workspaces make a **cube**: four around, the fifth on top,
-the sixth underneath. Seven and eight make a heptagon and an octagon;
-nine and ten, their prisms. Every face is a capture of its workspace,
-taken as the cube is raised.
+**The shape is made from the count.** Six workspaces are a **cube**:
+four around, the fifth on top, the sixth underneath. Any other count is
+a prism with exactly that many sides — two a card that flips, three a
+triangle, five a pentagon, eight an octagon — one workspace to a side
+and never a blank face to spare. Every face is a capture of its
+workspace, taken as the cube is raised.
 
 **The wheel** turns it one side and it stays up — notch after notch, a
 notch that lands mid-turn carrying on from where the turn was going —
@@ -379,6 +381,20 @@ notch you can click and drag: the hand takes over from wherever the
 turn is, the moment it has really moved. A bare `hypreffectsd cube`
 raises it to be dragged with a plain left button; asked again while up,
 it selects the face in front, as a double-click does.
+
+**`SUPER+Q` in cube space closes the window under the pointer**, on the
+face it is on — another workspace's as readily as the screen's. The
+close is real and at once (by address, and checked); what you see is
+the effect playing *on the face*, and then the surviving windows
+gliding into the tiles the compositor reflowed them into. A workspace
+that empties goes, and **the solid re-forms** around what is left — it
+recedes into the dark, comes back in its new shape, with you still
+facing the same workspace. One workspace left and there is nothing to
+turn: the cube lands on it. The face after a close is composed from
+what was in hand (the overlay is opaque over it, so it cannot be
+captured again): a survivor keeps its old pixels fitted to its new
+tile, and the closed window's tile, where nothing refilled it, is the
+compositor's background colour — the real scene is what you land on.
 
 The look is hyprimate's cube's — its focal length, the bluish light on
 a face, the colours of its caps, `zoom` as a parameter — but hyprimate's
@@ -396,7 +412,10 @@ cube over N workspaces takes about 35 + 30·(N−1) ms to appear.
 
 The pointer is the daemon's only while the cube is up, and it goes back
 on every road out: the double-click, a second `cube`, `stop`, thirty
-seconds without a hand, the daemon dying.
+seconds without a hand, the daemon dying. The switch on landing asks
+the compositor where the view *is*, not where the cube came from: a
+workspace whose last window you closed in cube space takes the view
+elsewhere by itself.
 
 ```toml
 [cube]

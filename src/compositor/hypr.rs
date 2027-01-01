@@ -166,6 +166,10 @@ impl Compositor for Hyprland {
         Some([channel(16), channel(8), channel(0), channel(24)])
     }
 
+    fn windows_on_workspace(&self, ws: &str) -> Result<Vec<WindowInfo>, String> {
+        windows_on_workspace(ws)
+    }
+
     fn close_window(&self, address: &str) -> Result<(), String> {
         close_window(address)
     }
@@ -563,12 +567,25 @@ fn workspace_has_windows(ws: &str) -> bool {
         .unwrap_or(true) // fail open: keep drawing when unsure
 }
 
-/// Close (kill) a window by address.
+/// Close a window by address — and since 2027-01-01, really by
+/// address. The table's key is `window`, a selector (`address:0x…`);
+/// there is no `address` key, and the dispatcher this replaced,
+/// `close({ address = … })`, was silently the active window's close
+/// (Hyprland's wiki: `close({ window? })`; observed here killing the
+/// focused ghost). The storm chain only ever got away with it because
+/// it puts its target in focus first and checks. A close in cube space
+/// has no such dance — the window is the one under the pointer, on
+/// another workspace if that is where it is.
 fn close_window(address: &str) -> Result<(), String> {
-    eval(&format!(
-        "hl.dispatch(hl.dsp.window.close({{ address = '{}' }}))",
+    eval_checked(&format!(
+        "hl.dispatch(hl.dsp.window.close({{ window = 'address:{}' }}))",
         address
     ))
+}
+
+/// Every mapped window on a workspace, as the compositor lists them.
+fn windows_on_workspace(ws: &str) -> Result<Vec<WindowInfo>, String> {
+    Ok(all_windows()?.into_iter().filter(|w| w.workspace == ws).collect())
 }
 
 /// Focus a workspace (the view follows; a real window gets keyboard).

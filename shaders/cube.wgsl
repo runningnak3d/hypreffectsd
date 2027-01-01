@@ -8,10 +8,14 @@
 // length (3.4), the bluish light on a face, the colours of its caps.
 //
 // The solid: `n` faces around a vertical axis (a cube's four, an
-// octagon's eight …), and a top and a bottom. Up to six workspaces make
-// a cube — four around, the fifth on top, the sixth underneath — and
-// the hand can roll it onto either. The camera orbits the centre on a
-// sphere: `yaw` around the axis, `pitch` above or below it.
+// octagon's eight …), and a top and a bottom. Its shape is made from
+// how many workspaces it carries: six are a cube — four around, the
+// fifth on top, the sixth underneath, and the hand can roll it onto
+// either — and any other count is a prism with exactly that many
+// sides, each one workspace. The camera orbits the centre on a sphere:
+// `yaw` around the axis, `pitch` above or below it, and further back
+// while a workspace goes and the solid re-forms around what is left,
+// every face fading to the black it stands against.
 //
 // One instanced draw: instances 0..n are the sides, n..2n the top's
 // wedges, 2n..3n the bottom's, and the one after them the black
@@ -38,7 +42,9 @@ struct Uni {
     // uv0, uv1 — the rows of a capture a face shows (the band's); then
     // whether the top and the bottom carry a workspace at all.
     crop: vec4<f32>,
-    // one per side: angle, kind (0 an image, 1 blank), spare, spare
+    // one per face: angle (the sides'), kind (0 an image, 1 blank), and
+    // how bright the face is — 1, or fading while the solid re-forms;
+    // the caps take theirs from their own index
     slices: array<vec4<f32>, 12>,
 };
 @group(0) @binding(0) var<uniform> uni: Uni;
@@ -151,7 +157,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut
         o.uv = vec2<f32>((c.x + 1.0) * 0.5, uv0.x + (1.0 - c.y) * 0.5 * (uv0.y - uv0.x));
         o.face = which;
         o.kind = u32(uni.slices[which].y + 0.5);
-        o.light = light_on(n_view);
+        o.light = light_on(n_view) * uni.slices[which].z;
         o.at = vec2<f32>(0.0);
         return o;
     }
@@ -183,7 +189,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut
     o.uv = vec2<f32>(0.0);
     o.face = select(n + 1u, n, crown);
     o.kind = select(3u, 2u, crown);
-    o.light = light_on(to_view(up * height, yaw, pitch));
+    o.light = light_on(to_view(up * height, yaw, pitch)) * uni.slices[select(n + 1u, n, crown)].z;
     o.at = p.xz;
     return o;
 }

@@ -431,9 +431,15 @@ the pointer. `CubeCore` (`anim/cube.rs`) is the state, shared
 (`Rc<RefCell<_>>`) between `CubeAnim`, which draws it, and the daemon,
 which feeds it.
 
-**The solid.** Up to six workspaces are a cube: four sides around a
-vertical axis, the fifth on top, the sixth underneath; more make a
-prism of that many sides (7 to 10; the texture array holds twelve).
+**The solid, made from the count** (`sides_for`). Six workspaces are a
+cube: four sides around a vertical axis, the fifth on top, the sixth
+underneath; any other count is a prism with exactly that many sides —
+two a card (it only spins: `roll_limit`), three a triangle, eight an
+octagon — one workspace to a side. The first version drew a cube for
+up to six with a blank cap to spare, and Brian's bug report was the
+title of this paragraph: "a geometric shape isn't created based on the
+number of windows — it is just a cube with a lot of faces." (The
+texture array holds twelve; `begin_cube` refuses more.)
 The camera orbits the centre — `yaw` around the axis, unbounded, side
 `k` front at `k·step`; `pitch` above or below it, ±90°, where the top
 or the bottom is front-on — and its radius eases from the sides'
@@ -467,10 +473,70 @@ rolling onto a cap from any side snaps the yaw back to upright too.
    chose), then back in. A press during a wheel's turn holds the cube,
    and the hand takes over the moment it has moved past a click's
    jitter (`CLICK_SLACK`).
-4. **Flat on its choice.** `Stage::Settled`: the daemon does the switch
-   if the face is not the one it came from, holds `hold_ms` for the
-   compositor's own workspace animation, and ends — `end_anim` gives
-   the pointer back before the idle frame.
+4. **Flat on its choice.** `Stage::Settled`: `settled_ws()` names the
+   face's workspace, and `tick_cube` switches unless the compositor
+   says the view is there already — asked, not assumed: closing the
+   last window of the active workspace in cube space moves the view by
+   itself. Then `hold_ms` for the compositor's own workspace
+   animation, and the end — `end_anim` gives the pointer back before
+   the idle frame.
+
+**A close in cube space** (`close_in_cube`, from `Request::Close` while
+a cube is up — SUPER+Q and its named-effect variants). The storm chain
+does not run: under the opaque overlay it found only its own ghost.
+
+1. *Where.* `CubeCore::pick(x, y)` is the inverse of the shader's
+   projection: a ray from the camera through the pixel, met with every
+   plane of the solid — sides and caps alike, a cap's strip beside its
+   band included, for the nearest surface is the one on screen even
+   where nothing lives on it — and the nearest hit wins. It gives the
+   face and `(u, v)` on its image, which is the full output's, so the
+   point on the workspace is `(u·W, v·H)/scale`. The compositor's
+   window list for that workspace (`windows_on_workspace`) names the
+   window: floating above tiled, else the compositor's first.
+2. *The close, now.* `Compositor::close_window` — by address; the
+   Hyprland adapter's used to send a key the dispatcher does not read
+   and closed the *focused* window, which the storm chain's focus
+   dance hid — is dispatched at once and unseen: the face is a capture,
+   the overlay is opaque, and the workspace is off screen unless it is
+   the view's. It is not trusted: the effect's end asks for the window
+   again.
+3. *The effect on the face* (`FaceClose`, `CloseStage::Effect`). The
+   window's pixels are cropped out of the face's capture
+   (`Gpu::crop` — a copy: the texture pipeline fits a whole texture to
+   its rect by the overlay's size, and would squash it into any
+   smaller target), and `close_effect` is built as for the screen, the
+   point of the pick as its pointer. Each frame, *before* the cube's
+   own frame collects the faces (`paint_face_closes`), the face's
+   capture and the effect's ops are rendered into a texture of the
+   face's own (`Gpu::render_to_texture` — `render` split at the
+   surface: everything but acquiring and presenting), and that texture
+   is what the face shows.
+4. *The glide* (`CloseStage::Reflow`). The window gone, the face is
+   rebuilt from what is in hand — it cannot be captured again while the
+   overlay is opaque over it: every old tile erased to the compositor's
+   background (`holes`), and each survivor's old pixels cropped out
+   and drawn gliding from its old tile to its new one over 260 ms. A
+   window still there instead means the close was refused or dropped:
+   the face goes back to what it was.
+5. *The re-form.* A workspace with nothing left goes, and
+   `CubeCore::workspace_gone` re-makes the solid: the face is dropped,
+   `sides_for` gives the new shape, and `Stage::Reforming` recedes
+   (`recede`, 3.2 half-heights) and fades every face (`dim`, the spare
+   slot of each slice in the block) to the black it stands against,
+   re-aims at the workspace that was in front — wherever the new shape
+   keeps it, at the nearest equivalent turn so the hand's winding is
+   not unwound — and comes back. A select asked meanwhile leaves when
+   it is back. On the way out, or with one workspace left, it is
+   re-aimed at once and the cube lands.
+
+The honest limit is step 4: a survivor's old pixels in its new tile is
+what the compositor itself shows while an app redraws after a resize,
+and the closed tile is a flat colour where nothing refilled it. Hyprland
+has a layer rule, `no_screen_share`, that would leave the overlay out of
+captures and let the face be captured again for real — at the price of
+the cube missing from every screenshot and recording made while it is
+up. Not shipped: that trade is Brian's to choose.
 
 A cube that lands on the face it came from needs no switch, and still
 ends (the first version never called `switched` on that road, and sat

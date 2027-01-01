@@ -138,7 +138,15 @@ pub trait Compositor {
     /// RGBA 0..1; `None` when it will not say.
     fn background_color(&self) -> Option<[f32; 4]>;
 
+    /// Every mapped window on the workspace, in the compositor's own
+    /// order. For finding the window under a point of one of the
+    /// cube's faces.
+    fn windows_on_workspace(&self, ws: &str) -> Result<Vec<WindowInfo>, String>;
+
     // -- actions ----------------------------------------------------------
+    /// Close the window at `address` — that window, whatever is
+    /// focused. The caller confirms it against a fresh query: the
+    /// compositor may answer `ok` and do nothing.
     fn close_window(&self, address: &str) -> Result<(), String>;
     fn focus_workspace(&self, ws: &str) -> Result<(), String>;
     /// `up` / `down` / `left` / `right`.

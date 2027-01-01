@@ -373,16 +373,20 @@ impl Config {
             gap_color = [0.0, 0.0, 0.0]\n\
             blur = 0.0\n\n\
             [cube]\n\
-            # The interactive cube (SUPER+SHIFT+left drag): the workspaces
-            # on the faces of a solid, turned by the hand — a spin around\n\
-            # the sides, a roll onto the top or the bottom (up to six\n\
-            # workspaces: four around, the fifth on top, the sixth under;\n\
-            # more: a prism of that many sides). zoom: how far back the\n\
-            # camera goes, 0..1. px_per_face: a drag that long turns it\n\
-            # one side, or rolls it a quarter turn. The wheel steps and\n\
-            # the cube stays up; a drag's release snaps to the nearest\n\
-            # face and stays; a double-click selects. idle_s: seconds\n\
-            # without input before it selects the face in front by itself.\n\
+            # The interactive cube (SUPER+SHIFT+left drag): the workspaces\n\
+            # on the faces of a solid whose shape is made from their\n\
+            # count — six a cube (four around, the fifth on top, the\n\
+            # sixth under), any other number a prism of that many sides\n\
+            # — turned by the hand: a spin around the sides, a roll onto\n\
+            # a cube's top or bottom. SUPER+Q in cube space closes the\n\
+            # window under the pointer, on its face, and a workspace\n\
+            # that empties goes: the solid re-forms around what is left.\n\
+            # zoom: how far back the camera goes, 0..1. px_per_face: a\n\
+            # drag that long turns it one side, or rolls it a quarter\n\
+            # turn. The wheel steps and the cube stays up; a drag's\n\
+            # release snaps to the nearest face and stays; a double-click\n\
+            # selects. idle_s: seconds without input before it selects\n\
+            # the face in front by itself.\n\
             zoom = 0.5\n\
             px_per_face = 360.0\n\
             enter_ms = 350\n\
