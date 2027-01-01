@@ -71,6 +71,7 @@ package() {
   # The unit in the tree points at a developer's checkout; the package's
   # points at the binary it installs. Same unit otherwise — including
   # ExecStopPost, the failsafe that reveals anything a morph hid.
+  install -d "$pkgdir/usr/lib/systemd/user"
   sed -e '1,3c\# hypreffectsd — user unit, installed by the package. Enable:\n#   systemctl --user daemon-reload \&\& systemctl --user enable --now hypreffectsd' \
       -e 's|^ExecStart=.*|ExecStart=/usr/bin/hypreffectsd daemon|' \
       -e 's|^ExecStopPost=.*|ExecStopPost=/usr/bin/hypreffectsd reveal-all|' \
