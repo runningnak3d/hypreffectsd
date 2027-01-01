@@ -2,58 +2,67 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// cube — the monitor's workspaces on the sides of a solid, turned by
+// cube — the monitor's workspaces on the faces of a solid, turned by
 // the hand: the interactive cube (docs/ARCHITECTURE.md, "The cube").
 // The geometry is original (`anim/die.rs`), and the look is
 // hyprimate's cube's: its focal length (3.4), the bluish light on a
 // face, the colours of its caps.
 //
-// The solid is an N-gon drum for N workspaces — "a cube can hold 6
-// workspaces or an octagon hold 8": the sides are the workspaces —
-// and six are the cube: four sides, the fifth and sixth on its top and
-// bottom. Every side carries its workspace exactly: a rectangle of
-// the screen's shape is the whole side, so that a side front-on at
-// `dist` = `apothem + FOCAL` is the screen, pixel for pixel — the flat
-// state the cube enters from and leaves to. A drum's ends are the
-// solid's own, drawn here from the sides' corners in the die's colour;
-// the cube's ends are faces, a square cap holding a wide screen, and
-// while the cube is up the image is stretched to fill the cap —
-// morphed to fit the face — and relaxes to the screen, pixel for
-// pixel, as it lands.
+// The solids are true polyhedra with a workspace to a face: four a
+// tetrahedron — "a true pyramid" — six the cube he named, any other
+// count a pyramid with that many faces. A face need not be a
+// rectangle: its image is morphed to fit it (`image_place`). One ray
+// from the image's centre through the fragment meets the image
+// rectangle's edge and the face's outline, and the image is stretched
+// by that ratio — the whole screen onto a triangle, its top narrowed
+// to the apex. "It is OK if the real screen doesn't fit", he said: the
+// stretch is plain, and nothing is cropped.
+//
+// The one place it must fit is the instant the cube leaves the real
+// screen and the instant it lands on it — the overlay is opaque, and
+// a face that was not the screen there would flash. So the face the
+// cube is leaving or landing on is drawn with its outline relaxed
+// toward its image rectangle, until flat it is the screen, pixel for
+// pixel (`anim/die.rs`: `landing_outline`; the CPU writes the outline
+// each face is drawn with). It stays in its plane, in front of every
+// other face, and goes down last.
 //
 // A face is turned to the front by the rotation that takes its image's
 // right to the screen's right, its up to up, and its normal to the
 // viewer (`anim/die.rs`: `rest`); the solid's orientation is one
 // quaternion, and the hand turns it about the screen's own axes.
 //
-// While the cube is up the camera has a seat above the solid: viewed
-// edge-on, a solid of screen-shaped sides is a rectangle, and only the
-// top says what shape it is. The seat rises with the zoom (`out`: 0
-// flat, so every face is still the screen) — and the solid recedes and
-// fades to the black it stands against while a workspace goes and it
-// re-forms around what is left.
+// While the cube is up the camera has a seat above the solid: a
+// pyramid seen from the horizon hides its shape. The seat rises with
+// the zoom (`frame.y`, from the CPU) and is none flat, so every face
+// is still the screen — and the solid recedes and fades to the black
+// it stands against while a workspace goes and it re-forms around
+// what is left.
 //
-// One instanced draw: an instance a face — its outline as a triangle
-// fan in a triangle list, three vertices a triangle (twenty-four a
-// face, for an outline of up to ten) — then, for a drum, an instance a
-// wedge of its ends (three vertices a wedge), and one after them all
-// for the black full-screen background the solid stands against,
-// drawn first. A convex solid with its back faces culled in the vertex
-// stage needs no depth buffer.
+// One instanced draw a face — its outline as triangles about its
+// image's centre, three vertices a triangle — and one before them for
+// the black full-screen background the solid stands against. A convex
+// solid needs no depth buffer with its back faces culled in the vertex
+// stage; a landing face swelling into the screen is not convex, so the
+// faces are drawn far to near and that one last
+// (`CubeCore::draw_order`).
 
 enable wgpu_binding_array;
 
 struct Face {
     // the image's centre; w: its texture in the array (-1: none)
     centre: vec4<f32>,
-    // the image's half-width vector; w: the outline's vertex count
+    // the image's half-width vector (the aspect long); w: the
+    // outline's vertex count
     right: vec4<f32>,
-    // the image's half-height vector; w: 1 when the scene is not
-    // captured yet
+    // the image's half-height vector (a unit); w: 1 when the scene
+    // is not captured yet
     up: vec4<f32>,
     // outward; w: the plane's distance from the solid's centre
     normal: vec4<f32>,
-    outline: array<vec4<f32>, 10>,
+    // xyz an outline vertex as the face is drawn this frame (the CPU
+    // relaxes the one the cube is leaving or landing on); w spare
+    outline: array<vec4<f32>, 16>,
 };
 
 struct Uni {
@@ -65,9 +74,7 @@ struct Uni {
     // the band's share of the surface's height, its centre in clip
     // space, and the rows of a capture a face shows
     band: vec4<f32>,
-    // the faces that carry a workspace (and so are drawn from the
-    // block); whether the solid is a drum, whose ends are drawn from
-    // the sides; the zoom (0 flat, 1 up)
+    // how many faces the block holds; the rest spare
     count: vec4<f32>,
     faces: array<Face, 12>,
 };
@@ -87,9 +94,9 @@ struct VSOut {
     @location(3) at: vec2<f32>,
     // The die's colour beyond the image.
     @location(4) @interpolate(flat) trim: vec3<f32>,
-    // How far the image is stretched down the face to fill it while
-    // the cube is up (1: as it is).
-    @location(5) @interpolate(flat) stretch: f32,
+    // The face's own index in the block (`uni.faces`), which the
+    // fragment reads its outline back by.
+    @location(5) @interpolate(flat) face: u32,
 };
 
 // hyprimate's SOLID_FOCAL: the distance, in half-heights, at which a
@@ -114,6 +121,50 @@ fn to_view(p: vec3<f32>) -> vec3<f32> {
     return rot_x(qrot(p, uni.view.xyz, uni.frame.x), uni.frame.y);
 }
 
+// A point of the face in its image's units: across by the half-width,
+// up by the half-height, from the image's centre.
+fn local(p: vec3<f32>, f: Face) -> vec2<f32> {
+    let d = p - f.centre.xyz;
+    return vec2<f32>(dot(d, normalize(f.right.xyz)) / length(f.right.xyz), dot(d, normalize(f.up.xyz)));
+}
+
+// Where the image rectangle's edge meets the ray from its centre
+// through `at`: the first of its two bounds the ray reaches.
+fn rect_radius(at: vec2<f32>) -> f32 {
+    return 1.0 / max(max(abs(at.x), abs(at.y)), 1e-6);
+}
+
+// Where the face's outline meets that ray: the nearest edge along it.
+fn outline_radius(at: vec2<f32>, f: Face) -> f32 {
+    let count = u32(f.right.w + 0.5);
+    var best = 1e9;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let a = local(f.outline[i].xyz, f);
+        let b = local(f.outline[(i + 1u) % count].xyz, f);
+        let e = b - a;
+        let den = at.x * e.y - at.y * e.x;
+        if (abs(den) < 1e-7) {
+            continue;
+        }
+        let t = (a.x * e.y - a.y * e.x) / den;
+        let s = (a.x * at.y - a.y * at.x) / den;
+        if (t > 0.0 && s >= -1e-4 && s <= 1.0 + 1e-4) {
+            best = min(best, t);
+        }
+    }
+    // A ray that met no edge (rounding, dead on a corner): its own length.
+    return select(best, length(at), best > 1e8);
+}
+
+// The one rule. Along a ray from the image's centre, the face's
+// outline is at `t_p` and the image rectangle's edge at `t_r`: a
+// fragment of the face shows the image `t_r / t_p` of the way out — so
+// the image's edge is the outline, and the image fills the face,
+// whatever its shape.
+fn image_place(at: vec2<f32>, t_p: f32, t_r: f32) -> vec2<f32> {
+    return at * (t_r / max(t_p, 1e-6));
+}
+
 fn gone() -> VSOut {
     var o: VSOut;
     o.pos = vec4<f32>(3.0, 3.0, 0.0, 1.0);
@@ -122,7 +173,7 @@ fn gone() -> VSOut {
     o.light = 0.0;
     o.at = vec2<f32>(0.0);
     o.trim = vec3<f32>(0.0);
-    o.stretch = 1.0;
+    o.face = 0u;
     return o;
 }
 
@@ -141,10 +192,7 @@ fn project(v: vec3<f32>) -> vec4<f32> {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut {
     let n = u32(uni.count.x + 0.5);
-    // A drum's plain ends: a wedge a side, an end at a time, after the
-    // faces that carry workspaces.
-    let wedges = select(0u, 2u * n, uni.count.y > 0.5);
-    if (ii >= n + wedges) {
+    if (ii >= n) {
         if (vi >= 3u) {
             return gone();
         }
@@ -156,83 +204,44 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut
         o.light = 0.0;
         o.at = vec2<f32>(0.0);
         o.trim = vec3<f32>(0.0);
-        o.stretch = 1.0;
-        return o;
-    }
-    if (ii >= n) {
-        // A wedge of an end: the centre, and the side's two corners on
-        // that end, in the outline's order.
-        if (vi >= 3u) {
-            return gone();
-        }
-        let j = ii - n;
-        let bottom = j >= n;
-        let side = j - select(0u, n, bottom);
-        let f = uni.faces[side];
-        let count = u32(f.right.w + 0.5);
-        let height = select(1.0, -1.0, bottom);
-        var a = 0u;
-        for (var i = 0u; i < count; i = i + 1u) {
-            if (f.outline[i].y * height > 0.0 && f.outline[(i + 1u) % count].y * height > 0.0) {
-                a = i;
-            }
-        }
-        let normal = vec3<f32>(0.0, height, 0.0);
-        let seen = to_view(normal);
-        if (seen.z <= 0.0) {
-            return gone();
-        }
-        var p = vec3<f32>(0.0, height, 0.0);
-        if (vi > 0u) {
-            let v = f.outline[(a + vi - 1u) % count].xyz;
-            p = vec3<f32>(v.x, height, v.z);
-        }
-        var o: VSOut;
-        o.pos = project(to_view(p));
-        o.tex = 0u;
-        o.kind = 2u;
-        o.light = light_on(seen) * uni.frame.w;
-        o.at = vec2<f32>(0.0);
-        o.trim = mix(vec3<f32>(0.14, 0.17, 0.20), vec3<f32>(0.19, 0.23, 0.26), normal.y * 0.5 + 0.5);
-        o.stretch = 1.0;
+        o.face = 0u;
         return o;
     }
     let f = uni.faces[ii];
     let count = u32(f.right.w + 0.5);
-    // The outline as a triangle fan, in a triangle list: triangle
-    // `vi / 3` is (0, t + 1, t + 2) — (0, 1, 2), (0, 2, 3) … — and
-    // past the outline's last there is nothing to draw.
+    // The outline about the image's centre, a triangle each: triangle
+    // `vi / 3` is (centre, k, k + 1), and past the outline's last
+    // there is nothing to draw. From the centre, not a fan from a
+    // corner: a face relaxing into the screen is not convex, and every
+    // outline is star-shaped about its image's centre.
     let t = vi / 3u;
     let c = vi % 3u;
-    if (t + 2u >= count) {
+    if (t >= count) {
         return gone();
     }
-    let k = select(0u, t + c, c > 0u);
-    // Culled when its back is to the camera.
-    if (to_view(f.normal.xyz).z <= 0.0) {
+    let k = (t + c + count - 1u) % count;
+    // Culled when its back is to the camera: the camera is not on the
+    // outward side of the face's plane. (The normal's direction alone
+    // would do for a face square to the view; from where the camera
+    // is, a face far round the side has already turned its back.) In
+    // the camera's frame the camera is on its own axis, `dist` out.
+    let camera = vec3<f32>(0.0, 0.0, uni.view.w);
+    if (dot(to_view(f.normal.xyz), camera - to_view(f.centre.xyz)) <= 0.0) {
         return gone();
     }
-    let p = f.outline[k].xyz;
+    let p = select(f.centre.xyz, f.outline[k].xyz, c > 0u);
     var o: VSOut;
     o.pos = project(to_view(p));
-    // The fragment's place in the image is an affine function of its
-    // place on the face, so it interpolates exactly.
-    let d = p - f.centre.xyz;
-    o.at = vec2<f32>(
-        dot(d, f.right.xyz) / dot(f.right.xyz, f.right.xyz),
-        dot(d, f.up.xyz) / dot(f.up.xyz, f.up.xyz)
-    );
+    // The fragment's place in the image's units is an affine function
+    // of its place on the face, so it interpolates exactly.
+    o.at = local(p, f);
     o.tex = u32(max(f.centre.w, 0.0));
     // 0 an image, 1 a face whose scene is not captured, 2 a face with
     // no workspace.
     o.kind = select(select(0u, 1u, f.up.w > 0.5), 2u, f.centre.w < 0.0);
     o.light = light_on(to_view(f.normal.xyz)) * uni.frame.w;
     o.trim = mix(vec3<f32>(0.14, 0.17, 0.20), vec3<f32>(0.19, 0.23, 0.26), f.normal.y * 0.5 + 0.5);
-    // The cube's cap is square and the screen is not: while the cube is
-    // up the image is stretched down the cap to fill it — morphed to
-    // fit the face — and relaxes to the screen as it lands (`out`).
-    let cap = abs(f.normal.y) > 0.99;
-    o.stretch = select(1.0, 1.0 + (uni.frame.z - 1.0) * uni.count.z, cap);
+    o.face = ii;
     return o;
 }
 
@@ -252,12 +261,21 @@ fn fs(in: VSOut) -> @location(0) vec4<f32> {
         // hyprimate's blank face.
         return vec4<f32>(vec3<f32>(0.86, 0.95, 1.0) * (0.28 + 0.26 * in.light), 1.0);
     }
-    let at = vec2<f32>(in.at.x, in.at.y / in.stretch);
-    if (in.kind == 2u || max(abs(at.x), abs(at.y)) > 1.0) {
-        // No workspace, or beyond the image: the die's colour.
+    if (in.kind == 2u) {
+        // No workspace: the die's colour.
+        return vec4<f32>(in.trim * in.light, 1.0);
+    }
+    // The image, morphed to fit the face as it is drawn: one ray from
+    // the image's centre through the fragment, to the face's outline
+    // and to the image rectangle's edge.
+    let f = uni.faces[in.face];
+    let at = image_place(in.at, outline_radius(in.at, f), rect_radius(in.at));
+    if (max(abs(at.x), abs(at.y)) > 1.0 + 1e-3) {
+        // Nowhere, on an outline star-shaped about the image's centre:
+        // a rounding's guard.
         return vec4<f32>(in.trim * in.light, 1.0);
     }
     let rows = uni.band.zw;
-    let uv = vec2<f32>((at.x + 1.0) * 0.5, rows.x + (1.0 - (at.y + 1.0) * 0.5) * (rows.y - rows.x));
-    return vec4<f32>(textureSampleLevel(faces[in.tex], samp, uv, 0.0).rgb * in.light, 1.0);
+    let uv = vec2<f32>(clamp((at.x + 1.0) * 0.5, 0.0, 1.0), rows.x + (1.0 - clamp((at.y + 1.0) * 0.5, 0.0, 1.0)) * (rows.y - rows.x));
+    return vec4<f32>(textureSampleLevel(faces[in.face], samp, uv, 0.0).rgb * in.light, 1.0);
 }

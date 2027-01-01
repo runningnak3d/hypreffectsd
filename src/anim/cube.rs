@@ -16,15 +16,25 @@
 //! is at that face's rest rotation, and the snap from wherever the hand
 //! left it is the shortest way there.
 //!
-//! The hand: a drag turns the solid about the screen's own axes, and
-//! locks to the axis it first really moved in; the wheel goes one
+//! The hand: a drag is a trackball — it turns the solid about the
+//! axis across the hand's motion in the screen; the wheel goes one
 //! workspace on and the cube stays up; a single click never commits —
 //! a drag's release snaps to the nearest face and stays — and a
 //! double-click is what selects the face in front.
 //!
+//! Each face is its workspace's image stretched to fit it, whole
+//! (`anim::die`: the morph); and the one place the image must fit
+//! exactly is the instant the cube leaves the real screen and the
+//! instant it lands on it, since the overlay is opaque. So the face
+//! the cube is entering from or landing on is drawn with its outline
+//! relaxed toward its image rectangle (`landing`, `drawn`) until, flat,
+//! it is the screen, pixel for pixel — from a triangle as from a side.
+//! The pick (`CubeCore::pick`) is a ray against the very triangles the
+//! shader rasterizes, culled by the same test, so the two agree.
+//!
 //! While the cube is up the camera has a seat above the solid
-//! (`seat`): viewed edge-on, every prism of screen-shaped faces is a
-//! rotating rectangle, and only the top says what shape it is.
+//! (`seat`): viewed edge-on, the cube is a rotating rectangle, and
+//! only the top says what shape it is.
 //!
 //! A window closed in cube space ([`CubeCore::pick`] finds it) can
 //! empty its workspace, and the workspace goes: the solid re-forms
@@ -66,10 +76,8 @@ pub struct CubeParams {
     /// How far back the camera goes when the cube is up, 0..1.
     pub zoom: f32,
     /// How far above the solid the camera sits while the cube is up,
-    /// in degrees. Viewed edge-on, every prism of screen-shaped faces
-    /// is a rectangle: the neighbours sit at a steep angle and
-    /// foreshorten to slivers, and only the top says pentagon, cube or
-    /// octagon.
+    /// in degrees. Viewed edge-on, the cube is a rectangle with slivers
+    /// at its edges, and only the top says what shape it is.
     pub tilt_deg: f32,
     /// Pixels of a drag that turn the solid a quarter turn.
     pub px_per_face: f32,
@@ -207,6 +215,32 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Where the ray from `o` along `d` meets the triangle `a b c`: its
+/// distance in `d`s, and the point. Either winding — the faces the
+/// shader culls are culled before this, by their own normals.
+fn ray_triangle(o: [f32; 3], d: [f32; 3], [a, b, c]: [[f32; 3]; 3]) -> Option<(f32, [f32; 3])> {
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let t0 = sub(o, a);
+    let u = dot(t0, p) * inv;
+    let q = cross(t0, e1);
+    let v = dot(d, q) * inv;
+    let t = dot(e2, q) * inv;
+    if u < -1e-6 || v < -1e-6 || u + v > 1.0 + 1e-6 || t <= 1e-6 {
+        return None;
+    }
+    Some((t, add(add(scale(a, 1.0 - u - v), scale(b, u)), scale(c, v))))
 }
 
 impl CubeCore {
@@ -578,11 +612,12 @@ impl CubeCore {
     /// The face under a point of the overlay, and where on it — `u`
     /// across the face's image, `v` down a full-output capture's rows
     /// (within the band). The inverse of the shader's view: a ray from
-    /// the camera through the pixel, met with every face's plane, and
-    /// the nearest point of the solid is the one on screen — it counts
-    /// even where nothing lives on it (a face's die colour beyond its
-    /// image), for behind it the solid's inside is. For the window
-    /// under the pointer, when a close is asked for in cube space.
+    /// the camera through the pixel, met with the triangles the shader
+    /// rasterizes — each face as drawn, about its image's centre — and
+    /// the nearest is the one on screen. It counts even where nothing
+    /// lives on it (a base that is nobody's), for behind it the
+    /// solid's inside is. For the window under the pointer, when a
+    /// close is asked for in cube space.
     pub fn pick(&self, x: f32, y: f32) -> Option<Pick> {
         let (scale_y, center, uv0, uv1) = self.band_map();
         let (bw, bh) = (self.size[0] as f32, self.size[1] as f32);
@@ -594,57 +629,99 @@ impl CubeCore {
         let inverse = Quat::from_axis_angle([1.0, 0.0, 0.0], self.seat()).then(self.q).conj();
         let origin = inverse.rotate([0.0, 0.0, dist]);
         let dir = inverse.rotate([cx * self.aspect / FOCAL, cy / FOCAL, -1.0]);
+        let drawn = self.drawn();
         let mut best: Option<(f32, Option<Pick>)> = None;
         for (index, f) in self.die.faces.iter().enumerate() {
-            let facing = dot(f.normal, dir);
-            if facing >= 0.0 {
+            // As the vertex stage culls: the camera is not on the
+            // outward side of the face's plane.
+            if dot(f.normal, sub(origin, f.centre)) <= 0.0 {
                 continue;
             }
-            let t = (f.apothem - dot(f.normal, origin)) / facing;
-            let hit = add(origin, scale(dir, t));
-            if t <= 0.0 || !f.contains(hit) {
-                continue;
-            }
-            let d = sub(hit, f.centre);
-            let lx = dot(d, f.right) / dot(f.right, f.right);
-            // A cube's cap shows its image stretched down the face while
-            // the cube is up (`stretch`, the shader's): where the point
-            // is in the image is where it is on the screen.
-            let stretch = if f.normal[1].abs() > 0.99 { 1.0 + (self.aspect - 1.0) * self.out } else { 1.0 };
-            let ly = dot(d, f.up) / dot(f.up, f.up) / stretch;
-            let pick = (lx.abs() <= 1.0 && ly.abs() <= 1.0 && index < self.faces.len()).then_some(Pick {
-                face: index,
-                u: (lx + 1.0) * 0.5,
-                v: uv0 + (1.0 - (ly + 1.0) * 0.5) * (uv1 - uv0),
-            });
-            if best.is_none_or(|(tb, _)| t < tb) {
+            let outline = &drawn[index];
+            for k in 0..outline.len() {
+                let (a, b) = (outline[k], outline[(k + 1) % outline.len()]);
+                let Some((t, hit)) = ray_triangle(origin, dir, [f.centre, a, b]) else {
+                    continue;
+                };
+                if best.is_some_and(|(nearest, _)| nearest <= t) {
+                    continue;
+                }
+                // Where on the face's image the point is, the image
+                // being morphed to fit the face as drawn — as the
+                // shader's fragment finds it.
+                let [lx, ly] = f.place(hit, outline);
+                let pick = (lx.abs() <= 1.0 + 1e-4 && ly.abs() <= 1.0 + 1e-4 && index < self.faces.len()).then_some(Pick {
+                    face: index,
+                    u: ((lx + 1.0) * 0.5).clamp(0.0, 1.0),
+                    v: uv0 + (1.0 - ((ly + 1.0) * 0.5).clamp(0.0, 1.0)) * (uv1 - uv0),
+                });
                 best = Some((t, pick));
             }
         }
         best.and_then(|(_, pick)| pick)
     }
 
+    /// The face the cube is flat on, or going flat on: entering from
+    /// it, leaving for it, settled or holding on it. Its outline
+    /// relaxes into the screen (`DieFace::landing_outline`).
+    fn landing(&self) -> Option<usize> {
+        match self.stage {
+            Stage::Entering { .. } => Some(self.came_from.min(self.die.faces.len() - 1)),
+            Stage::Leaving { .. } | Stage::Settled | Stage::Holding { .. } => self.front(),
+            _ => None,
+        }
+    }
+
+    /// Every face's outline as the shader draws it this frame: the
+    /// landing face relaxed toward its image as far as the cube is in
+    /// (flat, it is the screen), the rest as they are.
+    fn drawn(&self) -> Vec<Vec<[f32; 3]>> {
+        self.die.drawn(self.landing(), 1.0 - self.out)
+    }
+
+    /// The faces far to near, for the frame's draw: there is no depth
+    /// buffer, so the nearest goes down last. The landing face last of
+    /// all — it is in its plane, in front of every other face of the
+    /// solid, and swells over its neighbours as it relaxes. (One draw
+    /// a face.)
+    pub fn draw_order(&self) -> Vec<u32> {
+        let landing = self.landing();
+        let view = Quat::from_axis_angle([1.0, 0.0, 0.0], self.seat()).then(self.q);
+        let mut order: Vec<(f32, u32)> = self
+            .die
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != landing)
+            .map(|(i, f)| (self.dist() - view.rotate(f.centre)[2], i as u32))
+            .collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        order.extend(landing.map(|i| (0.0, i as u32)));
+        order.into_iter().map(|(_, i)| i).collect()
+    }
+
     /// The block the shader takes (`shaders/cube.wgsl`).
     pub fn uniforms(&self) -> CubeUniforms {
         let (scale_y, center, uv0, uv1) = self.band_map();
+        let drawn = self.drawn();
         let mut block = CubeUniforms {
             view: [self.q.v[0], self.q.v[1], self.q.v[2], self.dist()],
             frame: [self.q.w, self.seat(), self.aspect, self.dim],
             band: [scale_y, center, uv0, uv1],
-            count: [self.die.faces.len() as f32, f32::from(self.die.ends), self.out, 0.0],
+            count: [self.die.faces.len() as f32, 0.0, 0.0, 0.0],
             faces: [FaceUniforms::zeroed(); CUBE_MAX_FACES],
         };
         for (i, f) in self.die.faces.iter().enumerate() {
             let blank = self.faces.get(i).is_none_or(|w| w.texture.is_none());
             let face = &mut block.faces[i];
-            // The die's faces are the workspaces', in order; a fourth
-            // face on three workspaces is the tetrahedron's dark base.
+            // The die's faces are the workspaces', in order; a
+            // tetrahedron's base, on three, is nobody's.
             let texture = if i < self.faces.len() { i as f32 } else { -1.0 };
             face.centre = [f.centre[0], f.centre[1], f.centre[2], texture];
-            face.right = [f.right[0], f.right[1], f.right[2], f.outline.len() as f32];
+            face.right = [f.right[0], f.right[1], f.right[2], drawn[i].len() as f32];
             face.up = [f.up[0], f.up[1], f.up[2], if blank { 1.0 } else { 0.0 }];
             face.normal = [f.normal[0], f.normal[1], f.normal[2], f.apothem];
-            for (slot, v) in face.outline.iter_mut().zip(f.outline.iter()) {
+            for (slot, v) in face.outline.iter_mut().zip(&drawn[i]) {
                 *slot = [v[0], v[1], v[2], 0.0];
             }
         }
@@ -716,6 +793,7 @@ impl Animation for CubeAnim {
         ops.push(DrawOp::Clear([0.0; 4]));
         ops.push(DrawOp::Cube(CubeDraw {
             faces: self.textures.iter().map(|t| t.as_ref()).collect(),
+            order: self.core.borrow().draw_order(),
             uniforms: Box::new(uniforms),
             band,
         }));
@@ -750,6 +828,11 @@ mod tests {
         dot(a, a).sqrt()
     }
 
+    /// An outline's area, by its triangles from the first vertex.
+    fn area_of(poly: &[[f32; 3]]) -> f32 {
+        (1..poly.len().saturating_sub(1)).map(|i| length_of(cross(sub(poly[i], poly[0]), sub(poly[i + 1], poly[0]))) * 0.5).sum()
+    }
+
     /// The shader's forward projection of a body point: the solid's
     /// orientation, then the seat, then `project` — at the camera's
     /// distance and the band's mapping.
@@ -762,11 +845,12 @@ mod tests {
         ((ndc_x + 1.0) * 0.5 * c.size[0] as f32, (1.0 - clip_y) * 0.5 * c.size[1] as f32)
     }
 
-    /// Whether the shader would draw face `k` at all: its normal faces
-    /// the camera.
+    /// Whether the shader would draw face `k` at all: the camera is
+    /// on the outward side of its plane.
     fn faces_camera(c: &CubeCore, k: usize) -> bool {
-        let v = Quat::from_axis_angle([1.0, 0.0, 0.0], c.seat()).then(c.q).rotate(c.die.faces[k].normal);
-        v[2] > 0.0
+        let f = &c.die.faces[k];
+        let camera = Quat::from_axis_angle([1.0, 0.0, 0.0], c.seat()).then(c.q).conj().rotate([0.0, 0.0, c.dist()]);
+        dot(f.normal, sub(camera, f.centre)) > 1e-3
     }
 
     // ---- the solid and its states ---------------------------------------
@@ -775,17 +859,19 @@ mod tests {
     fn every_count_is_its_die_and_starts_flat_on_its_own() {
         for n in 2..=12 {
             let c = core(n);
-            assert_eq!(c.die.faces.len(), n, "{n} workspaces, {n} faces carrying them");
+            // A face apiece — and for three, the pyramid's base besides.
+            assert_eq!(c.die.faces.len(), n + usize::from(n == 3), "{n} workspaces, {n} faces carrying them");
             assert_eq!(c.front(), Some(0), "{n}: flat on the workspace it was raised on");
             assert_eq!(c.q, c.die.faces[0].rest);
             near(c.dist(), c.die.faces[0].apothem + FOCAL, "{n}: the face a FOCAL away");
             assert_eq!(c.seat(), 0.0, "{n}: no seat flat");
             assert!(matches!(c.stage, Stage::Entering { .. }));
         }
-        // "A cube can hold 6 workspaces or an octagon hold 8": the sides.
-        assert_eq!(core(5).die.kind, "pentagonal drum");
-        assert_eq!(core(7).die.kind, "heptagonal drum", "a true septagon");
-        assert_eq!(core(8).die.kind, "octagonal drum");
+        // "we are down to just 3 for a true pyramid", then four "to
+        // make it easier"; "a cube can hold 6 workspaces"; and the rest
+        // pyramids with a face apiece.
+        let kinds: Vec<&str> = (2..=8).map(|n| core(n).die.kind).collect();
+        assert_eq!(kinds, ["card", "tetrahedron", "tetrahedron", "square pyramid", "cube", "hexagonal pyramid", "heptagonal pyramid"]);
     }
 
     #[test]
@@ -831,33 +917,34 @@ mod tests {
     #[test]
     fn the_flat_state_is_the_screen_on_every_face() {
         // Resting on any face, flat, the shader puts the face's image
-        // on the screen: its centre at the screen's, its edges at the
-        // screen's.
-        for n in [4usize, 5, 7, 8, 12] {
+        // on the screen: its centre at the screen's, its edges and its
+        // corners at the screen's — from a triangle as from a side.
+        // (To a hundredth of a pixel: a dodecagon's corners are
+        // computed through tangents of fifteen degrees.)
+        for n in [3usize, 4, 5, 6, 7, 8, 12] {
             let mut c = up(n);
             for k in 0..n {
                 c.q = c.die.faces[k].rest;
-                assert_eq!(c.front(), Some(k), "{n}/{k}");
                 c.out = 0.0;
                 c.stage = Stage::Settled;
+                assert_eq!(c.front(), Some(k), "{n}/{k}");
                 let f = &c.die.faces[k];
                 near(c.dist() - f.apothem, FOCAL, &format!("{n}/{k}: the plane a FOCAL away"));
                 let (x, y) = project(&c, f.centre);
                 near(x, 960.0, &format!("{n}/{k}: the image's centre, across"));
                 near(y, 600.0, &format!("{n}/{k}: the image's centre, down"));
-                // (To a hundredth of a pixel: a dodecagon's corners are
-                // computed through tangents of fifteen degrees.)
-                let (x, _) = project(&c, f.image_point(1.0, 0.0));
-                assert!((x - 1920.0).abs() < 0.01, "{n}/{k}: its right edge at the screen's: {x}");
-                let (_, y) = project(&c, f.image_point(0.0, 1.0));
-                assert!((y - 0.0).abs() < 0.01, "{n}/{k}: its top edge at the screen's: {y}");
+                // The face as drawn flat is its image rectangle.
+                let drawn = c.drawn();
+                for (x, y) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+                    let (sx, sy) = project(&c, f.body([x, y], &drawn[k]));
+                    assert!((sx - (x + 1.0) * 960.0).abs() < 0.05, "{n}/{k}: the image's ({x}, {y}) at the screen's, across: {sx}");
+                    assert!((sy - (1.0 - (y + 1.0) * 0.5) * 1200.0).abs() < 0.05, "{n}/{k}: the image's ({x}, {y}) at the screen's, down: {sy}");
+                }
                 c.out = 1.0;
                 c.stage = Stage::Up;
             }
         }
     }
-
-    // ---- the hand ---------------------------------------------------------
 
     #[test]
     fn a_drag_already_holding_turns_from_its_first_real_motion() {
@@ -1111,7 +1198,7 @@ mod tests {
         let now = Instant::now();
         assert!(c.workspace_gone("6", now), "the sixth, from under");
         assert_eq!(c.faces.len(), 5);
-        assert_eq!(c.die.kind, "pentagonal drum", "five sides for five: the cube loses its ends");
+        assert_eq!(c.die.kind, "square pyramid", "six to five: the cube's caps go, and it stands on a base");
         let Stage::Reforming { swapped, .. } = c.stage else { panic!("not re-forming") };
         assert!(!swapped);
         c.advance(now + Duration::from_millis(199));
@@ -1149,7 +1236,7 @@ mod tests {
         c.workspace_gone("3", now);
         c.advance(now + Duration::from_millis(500));
         assert_eq!(c.stage, Stage::Up);
-        assert_eq!(c.die.kind, "square drum");
+        assert_eq!(c.die.kind, "tetrahedron");
         assert_eq!(c.front().map(|i| c.faces[i].ws.clone()).as_deref(), Some("4"), "the one after it");
     }
 
@@ -1242,30 +1329,57 @@ mod tests {
     }
 
     #[test]
-    fn three_workspaces_are_a_triangular_drum() {
+    fn three_workspaces_are_a_tetrahedron_on_a_base_that_is_nobodys() {
+        // "we are down to just 3 for a true pyramid": three sides carry
+        // them, and the base is the solid's own — in the block, with no
+        // workspace — and the wheel never lands on it.
         let mut c = up(3);
         let u = c.uniforms();
-        assert_eq!(u.count[0], 3.0, "three sides carry them");
-        assert_eq!(u.count[1], 1.0, "and the block says the ends are the solid's own");
+        assert_eq!(u.count[0], 4.0, "three sides and the base");
+        assert_eq!((0..3).map(|i| u.faces[i].centre[3]).collect::<Vec<_>>(), [0.0, 1.0, 2.0], "the sides carry the workspaces");
+        assert_eq!(u.faces[3].centre[3], -1.0, "the base carries none");
         assert_eq!(c.front(), Some(0));
-        c.wheel(true, Instant::now());
-        let Stage::Snapping { face, .. } = c.stage else { panic!("not snapping") };
-        assert_eq!(face, 1);
+        for step in 1..=3 {
+            c.wheel(true, Instant::now());
+            let Stage::Snapping { face, .. } = c.stage else { panic!("not snapping") };
+            assert_eq!(face, step % 3, "step {step}: round the three sides");
+            c.advance(Instant::now() + Duration::from_millis(1000));
+            c.stage = Stage::Up;
+        }
     }
 
     #[test]
-    fn the_block_tells_a_drum_from_the_cube() {
-        let mut c = up(7);
-        c.out = 0.6;
+    fn the_blocks_outlines_are_the_ones_the_shader_draws() {
+        // Up: the solid as it is. On its way in: the face it is landing
+        // on between itself and the screen, in the block as the core
+        // worked it out — and nothing else moved.
+        let c = up(4);
         let u = c.uniforms();
-        assert_eq!((u.count[0], u.count[1], u.count[2]), (7.0, 1.0, 0.6), "seven faces, a drum, the zoom for the caps' stretch");
-        let u = up(6).uniforms();
-        assert_eq!((u.count[0], u.count[1]), (6.0, 0.0), "the cube: six faces, its ends among them");
-        let u = up(2).uniforms();
-        assert_eq!((u.count[0], u.count[1]), (2.0, 0.0), "a card has no ends");
+        assert_eq!((u.count[1], u.count[2], u.count[3]), (0.0, 0.0, 0.0), "the rest of the count is spare");
+        for (i, f) in c.die.faces.iter().enumerate() {
+            assert_eq!(u.faces[i].right[3] as usize, f.outline.len(), "face {i}'s count");
+            for k in 0..f.outline.len() {
+                assert_eq!(&u.faces[i].outline[k][..3], &f.outline[k][..3], "face {i}'s vertex {k}");
+            }
+        }
+        let mut c = up(4);
+        c.q = c.die.faces[1].rest;
+        c.out = 0.5;
+        c.stage = Stage::Leaving { t0: Instant::now() };
+        let u = c.uniforms();
+        let drawn = c.drawn();
+        let landing = c.front().expect("a face in front");
+        for (i, f) in c.die.faces.iter().enumerate() {
+            assert_eq!(u.faces[i].right[3] as usize, drawn[i].len(), "face {i}'s count");
+            assert_eq!(u.faces[i].outline[..drawn[i].len()].iter().map(|s| [s[0], s[1], s[2]]).collect::<Vec<_>>(), drawn[i], "face {i}'s outline, as drawn");
+            if i != landing {
+                assert_eq!(drawn[i], f.outline, "face {i} does not move");
+            }
+        }
+        assert!(drawn[landing].len() > c.die.faces[landing].outline.len(), "the landing face has gained the screen's corners");
+        assert_ne!(drawn[landing], c.die.faces[landing].outline, "and moved");
+        assert_eq!(c.draw_order().last(), Some(&(landing as u32)), "and it goes down last");
     }
-
-    // ---- the pick: the inverse of the shader's view ----------------------
 
     #[test]
     fn the_pick_is_the_inverse_of_the_view_on_every_face_in_sight() {
@@ -1278,16 +1392,14 @@ mod tests {
         assert!(in_sight.contains(&0) && in_sight.contains(&3) && in_sight.contains(&4), "the front, the left neighbour, the top: {in_sight:?}");
         assert!(!in_sight.contains(&1), "the right neighbour swung out");
         for &k in &in_sight {
-            // A cap's image is stretched down the face while the cube is
-            // up, so its `v` runs through the capture's rows over the
-            // whole stretched height.
-            let stretch = if c.die.faces[k].normal[1].abs() > 0.99 { 1.0 + (c.aspect - 1.0) * c.out } else { 1.0 };
-            for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0)] {
-                let (sx, sy) = project(&c, c.die.faces[k].image_point(lx, ly));
+            for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0), (0.9, 0.9)] {
+                // A place in the workspace's image, on the face as it
+                // is drawn — the cap's square, stretched, included.
+                let (sx, sy) = project(&c, c.die.faces[k].body([lx, ly], &c.die.faces[k].outline));
                 let pick = c.pick(sx, sy).unwrap_or_else(|| panic!("nothing under ({sx:.0}, {sy:.0}) on face {k}"));
                 assert_eq!(pick.face, k, "from inside face {k}");
                 near(pick.u, (lx + 1.0) * 0.5, "across");
-                near(pick.v, uv0 + (1.0 - (ly / stretch + 1.0) * 0.5) * (uv1 - uv0), "down the capture's rows");
+                near(pick.v, uv0 + (1.0 - (ly + 1.0) * 0.5) * (uv1 - uv0), "down the capture's rows");
             }
         }
     }
@@ -1308,70 +1420,174 @@ mod tests {
     }
 
     #[test]
-    fn the_pick_beyond_the_stretch_is_nobody() {
-        // The stretch rides the zoom, as the seat does: part-way up, the
-        // cap's image fills part of the cap, and the strip beyond it is
-        // still the die's colour — and nobody's to close.
+    fn the_image_fills_its_face_to_the_corners() {
+        // "morphed to fit the face": the cap is a square and the screen
+        // that fills it is not — and no corner of the cap is left the
+        // die's colour, or nobody's to close.
         let mut c = up(6);
-        c.out = 0.8;
-        c.q = c.die.faces[0].rest;
-        let top = &c.die.faces[4];
-        let stretch = 1.0 + (c.aspect - 1.0) * c.out;
-        assert!(stretch < c.aspect, "not yet the whole cap");
-        let within = top.image_point(0.0, -0.96 * stretch);
-        let beyond = top.image_point(0.0, -1.04 * stretch);
-        assert!(top.contains(beyond), "still on the cap");
-        let (x, y) = project(&c, within);
-        assert_eq!(c.pick(x, y).map(|p| p.face), Some(4), "inside the stretched image");
-        let (x, y) = project(&c, beyond);
-        assert!(c.pick(x, y).is_none(), "beyond it");
+        c.q = c.die.faces[4].rest;
+        let top = c.die.faces[4].clone();
+        for corner in &top.outline {
+            // A point just inside the corner.
+            let p = add(top.centre, scale(sub(*corner, top.centre), 0.98));
+            let (x, y) = project(&c, p);
+            let pick = c.pick(x, y).unwrap_or_else(|| panic!("the cap's corner {corner:?} is nobody's"));
+            assert_eq!(pick.face, 4);
+            let [lx, ly] = top.place(p, &top.outline);
+            near(pick.u, (lx + 1.0) * 0.5, "across, where the eye looks");
+            near(pick.v, 1.0 - (ly + 1.0) * 0.5, "and down");
+            assert!(((2.0 * pick.u - 1.0).abs()).max((2.0 * pick.v - 1.0).abs()) > 0.97, "at the image's edge: {}, {}", pick.u, pick.v);
+        }
         // A corner of the screen, past the solid: nothing.
         assert!(c.pick(4.0, 4.0).is_none());
     }
 
     #[test]
-    fn a_click_on_the_cubes_stretched_cap_lands_where_the_eye_looks() {
-        // While the cube is up the cap's image fills the square it sits
-        // in; a click in the strip that is only image because of the
-        // stretch is a click on the workspace, at the stretched place.
+    fn a_click_on_the_cubes_cap_lands_where_the_eye_looks() {
+        // While the cube is up the cap's image fills the square it
+        // sits in: a click seven-eighths of the way down the cap's
+        // front half — beyond the band the screen would be — is a click
+        // on the workspace, seven-eighths of the way down the screen.
+        // Flat, the cap is the screen: its last row is the
+        // workspace's.
         let mut c = up(6);
         c.q = c.die.faces[4].rest;
-        let top = &c.die.faces[4];
-        assert!((1.0 + (c.aspect - 1.0) * c.out - c.aspect).abs() < 1e-5, "stretched by the aspect while up");
-        // 70% of the way down the cap's half-depth: outside the band
-        // (|ly| = 1.12), inside the image once stretched (0.7).
-        let point = top.image_point(0.0, -0.7 * c.aspect);
+        let top = c.die.faces[4].clone();
+        let point = add(top.centre, scale(top.up, -1.4));
         let (x, y) = project(&c, point);
-        let pick = c.pick(x, y).expect("the stretched image is the workspace");
+        let pick = c.pick(x, y).expect("the cap's image fills the cap");
         assert_eq!(pick.face, 4);
-        near(pick.v, (1.0 - (-0.7 + 1.0) * 0.5), "70% of the way down the capture's band");
-        // Flat, there is no stretch: the same body point is the die's
-        // colour beyond the band, and nobody's.
+        near(pick.u, 0.5, "the middle, across");
+        near(pick.v, 1.0 - (1.0 - 0.875) * 0.5, "seven-eighths of the way down the screen");
         c.out = 0.0;
-        let (x, y) = project(&c, point);
-        assert!(c.pick(x, y).is_none(), "flat, the band is the screen and the strip is the cap");
+        c.stage = Stage::Settled;
+        let pick = c.pick(960.0, 1199.0).expect("flat, the cap is the screen");
+        assert_eq!(pick.face, 4);
+        near(pick.v, 1199.0 / 1200.0, "and its last row the screen's");
     }
 
     #[test]
-    fn the_pick_on_a_drums_last_side_and_a_card() {
+    fn the_pick_on_a_pyramids_base_a_base_that_is_nobodys_and_a_card() {
+        // The base of a pyramid carries the last workspace: it is
+        // somebody's, like any face.
         let mut p = up(5);
         p.q = p.die.faces[4].rest;
-        let (x, y) = project(&p, p.die.faces[4].image_point(0.5, -0.5));
-        let pick = p.pick(x, y).expect("the fifth side");
+        let f = &p.die.faces[4];
+        let (x, y) = project(&p, f.body([0.5, -0.5], &f.outline));
+        let pick = p.pick(x, y).expect("the base");
         assert_eq!(pick.face, 4);
         near(pick.u, 0.75, "across its image");
-        // A drum's ends are nobody's: tipped to look at the top end, the
-        // middle of it is over no workspace.
-        let mut d = up(7);
-        d.params.tilt_deg = 0.0;
-        d.q = Quat::from_axis_angle([1.0, 0.0, 0.0], 1.0).then(d.die.faces[0].rest);
-        let (x, y) = project(&d, [0.0, 1.0, 0.0]);
-        assert!(d.pick(x, y).is_none(), "the end carries nothing to close");
+        near(pick.v, 0.75, "and down it");
+        // Three workspaces: the base is the solid's own, and nobody's
+        // to close.
+        let mut t = up(3);
+        t.q = t.die.faces[3].rest;
+        let f = &t.die.faces[3];
+        let (x, y) = project(&t, f.body([0.2, 0.1], &f.outline));
+        assert!(t.pick(x, y).is_none(), "the base carries nothing to close");
+        // A card, from the back.
         let mut card = up(2);
         card.q = card.die.faces[1].rest;
-        let (x, y) = project(&card, card.die.faces[1].image_point(-0.5, 0.5));
+        let f = &card.die.faces[1];
+        let (x, y) = project(&card, f.body([-0.5, 0.5], &f.outline));
         let pick = card.pick(x, y).expect("the card's other side");
         assert_eq!(pick.face, 1);
         near(pick.u, 0.25, "upright from the back too");
+    }
+
+    #[test]
+    fn flat_on_a_triangle_the_whole_screen_is_the_workspace() {
+        // A triangle cannot hold a screen — "it is OK if the real
+        // screen doesn't fit" — but the cube lands on the real screen,
+        // so flat, the face it lands on is the screen. A click in a
+        // screen corner, far outside the triangle the face is, is a
+        // click on the workspace, at that corner.
+        let mut c = up(4);
+        c.out = 0.0;
+        c.stage = Stage::Settled;
+        let (uv0, uv1) = (0.0, 1.0);
+        let f = &c.die.faces[0];
+        // The screen's corner, on the face as drawn, is off the face
+        // as it is.
+        assert!(!f.contains(f.body([0.99, 0.99], &c.drawn()[0])), "a triangle does not hold the screen");
+        for (x, y) in [(2.0, 2.0), (1918.0, 2.0), (2.0, 1198.0), (1918.0, 1198.0), (960.0, 600.0), (100.0, 900.0), (1900.0, 1100.0)] {
+            let pick = c.pick(x, y).unwrap_or_else(|| panic!("nothing under ({x}, {y})"));
+            assert_eq!(pick.face, 0, "({x}, {y})");
+            near(pick.u, x / 1920.0, &format!("({x}, {y}): across"));
+            near(pick.v, uv0 + (y / 1200.0) * (uv1 - uv0), &format!("({x}, {y}): down"));
+        }
+    }
+
+    #[test]
+    fn the_cube_enters_from_the_screen_and_leaves_on_to_it() {
+        // The overlay is opaque, and the cube leaves from the real
+        // screen and lands on it: at either end the face it is on is
+        // drawn as the screen, from whatever it is, and in between as
+        // something between the two.
+        let mut c = core(4);
+        assert!(matches!(c.stage, Stage::Entering { .. }) && c.out == 0.0, "raised flat");
+        let f = &c.die.faces[0];
+        let drawn = c.drawn();
+        assert!(drawn[0].len() > f.outline.len(), "the triangle, flat, has the screen's corners");
+        near(area_of(&drawn[0]), 4.0 * c.aspect, "its first frame is the screen");
+        for (i, d) in drawn.iter().enumerate().skip(1) {
+            assert_eq!(d, &c.die.faces[i].outline, "and no other face moves");
+        }
+        assert_eq!(c.draw_order().last(), Some(&0), "in front of them all, and down last");
+        c.out = 1.0;
+        assert_eq!(c.drawn()[0], c.die.faces[0].outline, "up, the face is itself");
+        // A turn, and in: on its way to the face it chose.
+        c.stage = Stage::Up;
+        c.wheel(true, Instant::now());
+        c.let_go(Instant::now());
+        assert!(matches!(c.stage, Stage::Snapping { leave: true, face: 1, .. }), "for the next face, and in");
+        c.advance(Instant::now() + Duration::from_millis(1000));
+        assert!(matches!(c.stage, Stage::Leaving { .. }), "the turn landed: on its way in");
+        c.out = 0.5;
+        let drawn = c.drawn();
+        assert!(drawn[1].len() > c.die.faces[1].outline.len(), "that face is between itself and the screen");
+        assert_ne!(drawn[1], c.die.faces[1].outline);
+        for i in (0..c.die.faces.len()).filter(|i| *i != 1) {
+            assert_eq!(drawn[i], c.die.faces[i].outline, "face {i} does not move");
+        }
+        assert_eq!(c.draw_order().last(), Some(&1), "and it goes down last");
+        c.out = 0.0;
+        c.stage = Stage::Settled;
+        near(area_of(&c.drawn()[1]), 4.0 * c.aspect, "flat: the screen it lands on");
+    }
+
+    #[test]
+    fn the_pick_is_the_inverse_of_the_view_on_every_solid_on_its_way_in() {
+        // Pyramids on their way in: a ray met with the very triangles
+        // the shader rasterizes — each face about its image's centre,
+        // the landing one swollen toward the screen. A point of a face
+        // is that face's, unless the swelling one has come in front of
+        // it.
+        for n in [3usize, 4, 5, 7] {
+            let mut c = up(n);
+            c.band = Some((30, 1170));
+            c.q = c.die.faces[0].rest;
+            c.out = 0.5;
+            c.stage = Stage::Leaving { t0: Instant::now() };
+            let (uv0, uv1) = (0.025, 0.975);
+            let drawn = c.drawn();
+            assert_eq!(c.landing(), Some(0));
+            for (k, d) in drawn.iter().enumerate() {
+                if !faces_camera(&c, k) {
+                    continue;
+                }
+                for (lx, ly) in [(0.3, -0.2), (-0.4, 0.5), (0.0, 0.0)] {
+                    let (sx, sy) = project(&c, c.die.faces[k].body([lx, ly], d));
+                    let pick = c.pick(sx, sy).unwrap_or_else(|| panic!("{n}: nothing under ({sx:.0}, {sy:.0}) on face {k}"));
+                    if k == 0 || pick.face == k {
+                        assert_eq!(pick.face, k, "{n}: face {k}'s ({lx}, {ly})");
+                        near(pick.u, (lx + 1.0) * 0.5, &format!("{n}/{k}: across"));
+                        near(pick.v, uv0 + (1.0 - (ly + 1.0) * 0.5) * (uv1 - uv0), &format!("{n}/{k}: down"));
+                    } else {
+                        assert_eq!(pick.face, 0, "{n}: face {k}'s ({lx}, {ly}) is behind the face swelling into the screen — not face {}", pick.face);
+                    }
+                }
+            }
+        }
     }
 }

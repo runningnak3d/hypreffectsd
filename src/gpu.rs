@@ -149,9 +149,9 @@ pub struct RotationUniforms {
 /// The most faces a cube has: one binding in the shader's texture array.
 pub const CUBE_MAX_FACES: usize = 12;
 
-/// The most vertices a die's face has — the one number, so the block
-/// and the outlines cannot disagree.
-pub const CUBE_MAX_VERTICES: usize = crate::anim::die::MAX_VERTICES;
+/// The most vertices a die's face is drawn with — the one number, so
+/// the block and the outlines cannot disagree.
+pub const CUBE_MAX_VERTICES: usize = crate::anim::die::MAX_DRAWN_VERTICES;
 
 /// One face of the die, as `shaders/cube.wgsl` takes it (body
 /// coordinates; see `anim::die::DieFace`).
@@ -167,6 +167,8 @@ pub struct FaceUniforms {
     pub up: [f32; 4],
     /// The outward normal; the plane's distance from the centre.
     pub normal: [f32; 4],
+    /// A vertex in xyz, as the face is drawn this frame
+    /// (`CubeCore::uniforms`); w spare.
     pub outline: [[f32; 4]; CUBE_MAX_VERTICES],
 }
 
@@ -183,9 +185,7 @@ pub struct CubeUniforms {
     /// The band's share of the surface's height, its centre in clip
     /// space, and the rows of a capture a face shows.
     pub band: [f32; 4],
-    /// The faces that carry a workspace (drawn from the block);
-    /// whether the solid is a drum, whose ends are drawn from its
-    /// sides; the zoom, 0 flat to 1 up; spare.
+    /// How many faces the block holds; the rest spare.
     pub count: [f32; 4],
     pub faces: [FaceUniforms; CUBE_MAX_FACES],
 }
@@ -193,12 +193,12 @@ pub struct CubeUniforms {
 /// How many bytes the cube's block takes.
 pub const CUBE_UNIFORM_SIZE: u64 = (16 * (4 + CUBE_MAX_FACES * (4 + CUBE_MAX_VERTICES))) as u64;
 
-/// The vertices a face is drawn with: its outline as a triangle fan in
-/// a triangle list, three a triangle — a triangle a pair of outline
-/// vertices past the first — for an outline of up to
+/// The vertices a face is drawn with: its outline as triangles about
+/// the image's centre in a triangle list, three a triangle — one an
+/// edge of the outline — for an outline of up to
 /// [`CUBE_MAX_VERTICES`]. The shader's mapping is mirrored, and pinned,
 /// in the tests below.
-pub const CUBE_FAN_VERTICES: u32 = (3 * (CUBE_MAX_VERTICES - 2)) as u32;
+pub const CUBE_FAN_VERTICES: u32 = (3 * CUBE_MAX_VERTICES) as u32;
 
 /// The cube's pipeline and bind groups. The faces are a binding array,
 /// which wgpu keeps in a bind group of its own; the view and the
@@ -218,6 +218,10 @@ struct CubeAssets {
 /// it is drawn in.
 pub struct CubeDraw<'a> {
     pub faces: Vec<Option<&'a wgpu::Texture>>,
+    /// The faces far to near: one draw a face, the nearest last. A
+    /// solid whose landing face is relaxing into the screen is not
+    /// convex, and there is no depth buffer.
+    pub order: Vec<u32>,
     pub uniforms: Box<CubeUniforms>,
     pub band: Option<(u32, u32)>,
 }
@@ -2046,16 +2050,20 @@ impl Gpu {
                         // background instances (opaque, full-screen) drew
                         // over every face.
                         let n = (cube.uniforms.count[0] as u32).max(1);
-                        // A drum's plain ends: two wedges a side, after
-                        // the faces that carry workspaces.
-                        let ends = if cube.uniforms.count[1] > 0.5 { 2 * n } else { 0 };
-                        // An instance a face, a fan of vertices. No
-                        // depth buffer: painter's order. The background is
-                        // the instance after everything, so it goes down
-                        // first.
+                        // The background is the instance after the faces,
+                        // so it goes down first; then a face a draw, far
+                        // to near — the order the core worked out, so a
+                        // landing face relaxing into the screen (which
+                        // makes the solid non-convex) goes down last.
                         let fan = 0..CUBE_FAN_VERTICES;
-                        pass.draw(fan.clone(), n + ends..n + ends + 1);
-                        pass.draw(fan, 0..n + ends);
+                        pass.draw(fan.clone(), n..n + 1);
+                        if cube.order.is_empty() {
+                            pass.draw(fan.clone(), 0..n);
+                        } else {
+                            for &face in &cube.order {
+                                pass.draw(fan.clone(), face..face + 1);
+                            }
+                        }
                         if cube.band.is_some() {
                             pass.set_scissor_rect(0, 0, self.width, self.height);
                         }
@@ -2596,26 +2604,27 @@ mod cube_fan {
     use super::{CUBE_FAN_VERTICES, CUBE_MAX_VERTICES};
 
     /// `shaders/cube.wgsl`'s mapping from a vertex of an instance to a
-    /// vertex of the face's outline, mirrored.
-    fn outline_vertex(vi: u32, count: u32) -> Option<usize> {
+    /// vertex of the face's outline, mirrored: the outer `None` is a
+    /// vertex gone (its triangle past the outline's last), the inner
+    /// `None` the image's centre.
+    fn outline_vertex(vi: u32, count: u32) -> Option<Option<usize>> {
         let (t, c) = (vi / 3, vi % 3);
-        if t + 2 >= count {
+        if t >= count {
             return None;
         }
-        Some(if c > 0 { (t + c) as usize } else { 0 })
+        Some((c > 0).then(|| ((t + c + count - 1) % count) as usize))
     }
 
     #[test]
     fn every_outline_is_fanned_exactly_once() {
         for count in 3..=CUBE_MAX_VERTICES {
-            let drawn: Vec<Vec<usize>> = (0..CUBE_FAN_VERTICES)
-                .map(|vi| outline_vertex(vi, count as u32))
-                .collect::<Vec<_>>()
-                .chunks(3)
-                .filter(|tri| tri.iter().all(Option::is_some))
-                .map(|tri| tri.iter().map(|k| k.unwrap()).collect())
+            let drawn: Vec<Vec<Option<usize>>> = (0..count as u32)
+                .map(|t| (0..3).map(|c| outline_vertex(t * 3 + c, count as u32)).collect::<Option<_>>().expect("a triangle of the outline"))
                 .collect();
-            let expected: Vec<Vec<usize>> = (1..count - 1).map(|k| vec![0, k, k + 1]).collect();
+            // Past the outline's last, every triangle is gone.
+            assert!((count as u32..CUBE_FAN_VERTICES / 3).all(|t| (0..3).all(|c| outline_vertex(t * 3 + c, count as u32).is_none())), "an outline of {count} vertices");
+            let expected: Vec<Vec<Option<usize>>> =
+                (0..count).map(|t| vec![None, Some(t), Some((t + 1) % count)]).collect();
             assert_eq!(drawn, expected, "an outline of {count} vertices");
         }
     }
@@ -2632,7 +2641,6 @@ mod cube_fan {
         }
     }
 }
-
 
 #[cfg(test)]
 mod cube_gpu {
@@ -2674,11 +2682,13 @@ mod cube_gpu {
 
     const W: u32 = 64;
 
-    /// A cube of `n` faces, up, every face's scene a flat red: what
-    /// the cube's own code packs for the shader, drawn once into a
-    /// texture the way `render_into` draws it. From the device on, a
+    /// A cube of `n` faces, every face's scene a flat red — up (`out`
+    /// 1), or flat on the face in front and on its way in (the stage
+    /// settled): what the cube's own code packs for the shader, drawn
+    /// once into a texture the way `render_into` draws it. From the device on, a
     /// validation error is a panic: no handler has installed a gentler
     /// one here.
+    #[allow(clippy::too_many_arguments)]
     fn frame(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2687,6 +2697,7 @@ mod cube_gpu {
         n: usize,
         turn: Quat,
         tilt: f32,
+        out: f32,
     ) -> Vec<u8> {
         let textures: Vec<wgpu::Texture> = (0..CUBE_MAX_FACES)
             .map(|_| {
@@ -2730,14 +2741,14 @@ mod cube_gpu {
                 texture: Some(textures[i].clone()),
             })
             .collect();
-        let mut params = CubeParams::default();
-        params.tilt_deg = tilt;
+        let params = CubeParams { tilt_deg: tilt, ..CubeParams::default() };
         let mut core = CubeCore::new(faces, 0, params, 1.6, None, [W, W], false, now);
-        core.stage = Stage::Up;
-        core.out = 1.0;
+        core.stage = if out < 1.0 { Stage::Settled } else { Stage::Up };
+        core.out = out;
         core.q = turn.then(core.q);
         let block: CubeUniforms = core.uniforms();
-        assert_eq!(block.count[0] as usize, core.die.faces.len(), "the block says how many faces carry a workspace");
+        let order = core.draw_order();
+        assert_eq!(block.count[0] as usize, core.die.faces.len(), "the block says how many faces it draws");
         queue.write_buffer(uniforms, 0, bytemuck::bytes_of(&block));
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -2778,13 +2789,14 @@ mod cube_gpu {
             pass.set_pipeline(&assets.pipe);
             pass.set_bind_group(0, &assets.view, &[]);
             pass.set_bind_group(1, &faces_group, &[]);
-            // As `Gpu::render_into`: the background first, then faces and
-            // the drum's ends.
+            // As `Gpu::render_into`: the background first, then the
+            // faces far to near, the one landing last.
             let n = (block.count[0] as u32).max(1);
-            let ends = if block.count[1] > 0.5 { 2 * n } else { 0 };
             let fan = 0..CUBE_FAN_VERTICES;
-            pass.draw(fan.clone(), n + ends..n + ends + 1);
-            pass.draw(fan, 0..n + ends);
+            pass.draw(fan.clone(), n..n + 1);
+            for &face in &order {
+                pass.draw(fan.clone(), face..face + 1);
+            }
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
@@ -2836,6 +2848,24 @@ mod cube_gpu {
         out
     }
 
+    fn is_red(p: (u8, u8, u8, u8)) -> bool {
+        p.2 > 120 && p.2 > p.0 + 60
+    }
+
+    /// The pixels showing a scene, and the pixels showing the die's
+    /// colour (lit: bluish grey — not black, not red).
+    fn counted(all: &[(u8, u8, u8, u8)]) -> (usize, usize) {
+        let red = all.iter().filter(|p| is_red(**p)).count();
+        let die = all.iter().filter(|p| p.3 == 255 && p.0 > 12 && p.0 > p.2 + 4 && p.2 < 90).count();
+        (red, die)
+    }
+
+    /// The frame's rows of scene, top to bottom: how many pixels a
+    /// row.
+    fn row_widths(all: &[(u8, u8, u8, u8)]) -> Vec<usize> {
+        (0..W as usize).map(|y| (0..W as usize).filter(|&x| is_red(all[y * W as usize + x])).count()).collect()
+    }
+
     #[test]
     fn the_cubes_pipeline_validates_on_this_gpu() {
         let Some((device, queue)) = device() else {
@@ -2853,41 +2883,61 @@ mod cube_gpu {
         assert_eq!(uniforms.size(), CUBE_UNIFORM_SIZE, "the block the shader takes is the block the buffer holds");
 
         // The cube, at rest on a side, from the seat.
-        let pixels = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 20.0);
+        let pixels = frame(&device, &queue, &assets, &uniforms, 6, Quat::IDENTITY, 20.0, 1.0);
         let all = px(&pixels).collect::<Vec<_>>();
         assert_eq!(all[0].3, 255, "the background instance went down first, opaque");
         assert!(all[0].2 < 20 && all[0].0 < 30, "and it is black, not a face: {:?}", all[0]);
-        let red = all.iter().filter(|p| p.2 > 120 && p.2 > p.0 + 60).count();
+        let (red, die) = counted(&all);
         eprintln!("the cube:\n{}", map(&pixels));
         assert!(red > 200, "the cube's faces show their scenes ({red} red pixels)");
+        assert_eq!(die, 0, "no face on screen is the die's colour");
         // Above the front side, from the seat: the top cap, its image
-        // stretched to fill it — red where the band would have left a
-        // dark strip.
+        // filling it — red where the band would have left a dark strip.
         let (x, y) = (W as usize / 2, W as usize / 4);
         let top = all[y * W as usize + x];
         assert!(top.2 > 120, "the cap's image fills the cap while the cube is up: {top:?}");
 
-        // A heptagonal drum, tipped a little: its top end above the front
-        // side. (Tipped much further, a drum seven sides wide brings its
-        // end so near that it fills the view, and the sides leave it —
-        // the shape's, not a fault; the first maps of this test showed
-        // it whole, a true heptagon, and not a side.)
-        let pixels = frame(
-            &device,
-            &queue,
-            &assets,
-            &uniforms,
-            7,
-            Quat::from_axis_angle([1.0, 0.0, 0.0], 0.3),
-            0.0,
-        );
-        let all = px(&pixels).collect::<Vec<_>>();
-        eprintln!("a heptagonal drum, tipped:\n{}", map(&pixels));
-        assert_eq!(all[0].3, 255, "the background, after the faces and the ends");
-        // The die's colour, lit: bluish grey — not black, not red.
-        let ends = all.iter().filter(|p| p.3 == 255 && p.0 > 12 && p.0 > p.2 + 4 && p.2 < 90).count();
-        assert!(ends > 100, "the drum's end is drawn from the sides' corners ({ends} pixels)");
-        let red = all.iter().filter(|p| p.2 > 120 && p.2 > p.0 + 60).count();
-        assert!(red > 200, "and its sides show their scenes ({red} red pixels)");
+        // A tetrahedron, at rest on a side, from the seat: "a true
+        // pyramid". Its front is a triangle, narrow at the apex and
+        // wide at the base — and no face on screen is the die's
+        // colour: every face is a workspace's, its image filling it.
+        let up = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 1.0);
+        let all = px(&up).collect::<Vec<_>>();
+        eprintln!("a tetrahedron:\n{}", map(&up));
+        let (red, die) = counted(&all);
+        assert!(red > 150 && red < W as usize * W as usize, "the tetrahedron's faces show their scenes ({red} red pixels)");
+        assert_eq!(die, 0, "no face on screen is the die's colour");
+        let rows = row_widths(&all);
+        let first = rows.iter().position(|r| *r > 0).expect("a face on screen");
+        let widest = rows.iter().enumerate().max_by_key(|(_, w)| **w).expect("a row").0;
+        assert!(widest > first + 12, "narrow at the top, wide at the bottom: first row {first}, widest {widest}");
+        assert!(rows[first] * 3 <= rows[widest], "an apex, not an edge: {} pixels at the top, {} at the widest", rows[first], rows[widest]);
+        assert!(rows[first..=widest].windows(2).all(|w| w[0] <= w[1] + 1), "every row as wide as the last, to the widest: {rows:?}");
+        let up_red = red;
+
+        // The same tetrahedron flat on that side: the face is the
+        // screen, pixel for pixel — every pixel of the frame. (The
+        // cube leaves from the real screen and lands on it.)
+        let flat = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 0.0);
+        let all = px(&flat).collect::<Vec<_>>();
+        let (red, die) = counted(&all);
+        eprintln!("a tetrahedron, flat:\n{}", map(&flat));
+        assert_eq!((red, die), (W as usize * W as usize, 0), "flat, the whole frame is the screen: {red} red, {die} the die's");
+
+        for (n, name, turn) in [(5, "a square pyramid", Quat::IDENTITY), (7, "a hexagonal pyramid", Quat::IDENTITY), (7, "a hexagonal pyramid, turned", Quat::from_axis_angle([0.0, 1.0, 0.0], 0.5))] {
+            let p = frame(&device, &queue, &assets, &uniforms, n, turn, 20.0, 1.0);
+            let all = px(&p).collect::<Vec<_>>();
+            eprintln!("{name}:\n{}", map(&p));
+            let (red, die) = counted(&all);
+            assert!(red > 80 && red < W as usize * W as usize, "{name}: its faces show their scenes ({red} red pixels)");
+            assert_eq!(die, 0, "{name}: no face on screen is the die's colour");
+        }
+        // On its way in, half-way: between the two.
+        let half = frame(&device, &queue, &assets, &uniforms, 4, Quat::IDENTITY, 20.0, 0.5);
+        let all = px(&half).collect::<Vec<_>>();
+        eprintln!("a tetrahedron, half-way in:\n{}", map(&half));
+        let (red, die) = counted(&all);
+        assert_eq!(die, 0, "no face on screen is the die's colour");
+        assert!(red > up_red && red < W as usize * W as usize, "between the tetrahedron and the screen: {red} red pixels, from {up_red}");
     }
 }

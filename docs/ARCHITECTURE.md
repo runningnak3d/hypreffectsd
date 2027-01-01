@@ -172,7 +172,13 @@ which defaults to none); it lives in a bind group of its own; and that
 group may hold neither a dynamically offset buffer nor any uniform
 buffer at all. The cube's view block is a buffer of its own in another
 group. And with no depth buffer, painter's order rules: the cube's
-background is the *last* instance of its draw, so it is drawn first.
+background is the instance after its faces, so it is drawn first; then
+the faces far to near, a draw each, the one landing last
+(`CubeDraw::order`). A face is its outline as triangles about its
+image's centre (`CUBE_FAN_VERTICES`) — from the centre, because a face
+swelling into the screen is not convex — and culled when the camera is
+not on the outward side of its plane: in the vertex stage, and by the
+same test in `pick`, so the two cannot disagree.
 
 ## Rendering and the build-time shader pipeline
 
@@ -223,7 +229,7 @@ last frame leaves — and answers the old one's client "superseded".
 | morph: glide, cloth | `anim/morph.rs` | `shaders/morph.wgsl` |
 | drag cloth | `anim/drag.rs`, `anim/dragcloth/` | `shaders/dragcloth.wgsl`, the XPBD solver |
 | workspace: slide, smoke, rotation | `anim/workspace.rs` | the rotation is hyprimate's |
-| the cube | `anim/cube.rs`, `anim/die.rs`, `live.rs` | `shaders/cube.wgsl` — an N-gon drum (the cube for six); live faces; hyprimate's look |
+| the cube | `anim/cube.rs`, `anim/die.rs`, `live.rs` | `shaders/cube.wgsl` — a die, a workspace to a face (the cube for six), each image morphed to fit it; live faces; hyprimate's look |
 
 Which effect an action runs is the user's half (`src/config.rs`): each
 action has an `effects` list and a `pick` — `random` (never the
@@ -431,51 +437,82 @@ the pointer. `CubeCore` (`anim/cube.rs`) is the state, shared
 (`Rc<RefCell<_>>`) between `CubeAnim`, which draws it, and the daemon,
 which feeds it.
 
-**The solid, made from the count — an N-gon drum** (`anim::die`).
-Brian's model, from the first request: "a cube can hold 6 workspaces
-or an octagon hold 8" — the *sides* are the workspaces. N workspaces
-are an N-sided drum, each side exactly the screen's shape (a rectangle
-`2 · aspect` by 2), in ring order from the front: seven a heptagon
-("that still isn't a true septagon", he said of what seven had),
-eight an octagon, three a triangle. Six are the cube he named — a box
-3.2 by 3.2 by 2: four sides that are the screen exactly, and its caps
-carrying the fifth and sixth. Two are a card. A drum's ends are the
-solid's own: no entry in the block, drawn by the shader from the
-sides' corners (`CubeUniforms.count.y`; two wedges a side after the
-faces), so twelve sides still fit the twelve entries.
+**The solid, made from the count — a die, a workspace to a face**
+(`anim::die`). Brian's, in order: "a cube can hold 6 workspaces or an
+octagon hold 8"; "that still isn't a true septagon. Can you create a
+true 3D object with each of the workspaces on the faces (morphed to
+fit the face)?"; and of an N-sided drum, whose ends carried nothing:
+"it is still just a carousel" — "we are down to just 3 for a true
+pyramid", then four, "to make it easier". So every face is a
+workspace, and a face need not be a rectangle. **Four are a
+tetrahedron** — the pyramid of three sides and a base. **Six are the
+cube he named**: a box 3.2 by 3.2 by 2, four sides that are the screen
+exactly and its caps carrying the fifth and sixth. **Any other count
+is a pyramid with that many faces**: five a square pyramid, seven a
+hexagonal one; three a tetrahedron standing on a base that is the
+solid's own, and nobody's. Two are a card. (The octahedron and the
+dodecahedron were here for eight and twelve: "a LOT of math …
+especially things like a dodecahedron", he said, and a pyramid reads
+at a glance.)
 
-(Three readings got it wrong first. A cube for up to six with a dark
-cap to spare: "a geometric shape isn't created based on the number of
+(Four readings got there. A cube for up to six with a dark cap to
+spare: "a geometric shape isn't created based on the number of
 windows — it is just a cube with a lot of faces." An N-gon prism whose
 ends were dark, seen from the horizon: "it is still a rotating
-rectangle." Then "like a 5 sided dice, or 4 or 6, etc." read as *every
-face a differently shaped workspace* — tetrahedron, pyramid,
-octahedron, dodecahedron — which for seven made a five-sided drum
-with windows on its ends. The first sentence he ever wrote about it
-was the whole spec.)
+rectangle." "like a 5 sided dice, or 4 or 6, etc." read as *every face
+a differently shaped workspace* — tetrahedron, pyramid, octahedron,
+dodecahedron — which for seven made a five-sided drum with windows on
+its ends. Then a true N-gon drum, N sides for N workspaces, its ends
+the solid's own: "it is still just a carousel.")
 
 A solid is given by its vertices alone. Its faces are the planes
 through three of them that every other vertex lies behind — true of a
 face of any convex solid and of nothing else — ordered around their
-outward normal, and listed around from the front (then, for the cube,
-the top and the bottom): the first face of every die is front and
-upright at the identity. Each face carries its workspace as a
-rectangle of the screen's shape, centred where the perpendicular from
-the solid's centre meets it (`DieFace`); the solid is scaled until the
-tightest face holds its rectangle (`room`, by bisection — a *strict*
-fit, or every image overflows by the tolerance once scaled; a drum's
-sides have none to spare, so a drum is never scaled). Front-on, that
-centre is a `FOCAL` from the camera and the rectangle is the screen,
-pixel for pixel: the flat state.
+outward normal, and listed sides first (around from the front), then
+upward faces, then downward ones: the first face of every die is front
+and upright at the identity, and a pyramid's base is its last. Each
+face carries its workspace as an image: a centre (where the
+perpendicular from the solid's centre meets the face) and two
+half-axes, `up` a unit — the screen's half-height — and `right` the
+aspect long (`DieFace`). The cube is not scaled. Any other solid is
+scaled until its furthest face reaches no further than `REACH` — the
+screen's half-height and a quarter — so the whole solid is in view
+while the cube is up, at any zoom, and as large as that allows. (By
+area first — every face the screen's area — a tetrahedron's side stood
+three and a third half-heights tall, and its apex ran off the top of
+the screen.)
 
-**The caps' stretch.** The cube's cap is a square holding a wide
-screen. While the cube is up the image is stretched down the cap to
-fill it — "morphed to fit the face" — by `1 + (aspect − 1) · out`
-(the shader's `stretch`, the zoom in `count.z`), and relaxes to the
-screen, pixel for pixel, as it lands. `CubeCore::pick` applies the
-same stretch, so a close asked on the cap is a close where the eye
-looks. A drum has no caps to stretch: its sides are already the
-screen, and its ends carry nothing.
+**The morph.** A triangle cannot hold a screen — "it is OK if the
+real screen doesn't fit", he said — so the image is stretched onto the
+face, whole and uncropped, by one rule for every face whatever its
+shape (`DieFace::place`, its inverse `DieFace::body`; the shader's
+`image_place`): along a ray from the image's centre, the image
+rectangle's edge is at one radius and the face's outline at another,
+and the image is scaled by that ratio. The image's edge is the
+outline, and the image fills the face: a screen's top edge lies along
+a triangle's two slanted edges like a roof, its very middle the apex.
+Nothing on a workspace's face is left the die's colour, and the pick
+is the same map read backwards (`CubeCore::pick`), so a close asked
+anywhere on a face is a close where the eye looks.
+
+**Flat, the face is the screen.** The one place the image must fit
+exactly is the instant the cube leaves the real screen and the instant
+it lands on it: the overlay is opaque, and a face that was not the
+screen there would flash. So the face the cube is entering from,
+leaving for, settled or holding on (`CubeCore::landing`) is drawn with
+its outline *relaxed* toward its image rectangle
+(`DieFace::landing_outline`): every point of the outline slides out
+along its ray from the centre toward the rectangle's edge, and the
+rectangle's four corners are inserted where their rays cross the
+outline — a triangle's own three vertices could only ever have become
+a triangle inscribed in the screen. `CubeCore::uniforms` writes each
+face's outline as drawn (the block's outline slots are a face's
+vertices and four more: `MAX_DRAWN_VERTICES`), and the shader has no
+geometry of its own. Flat, the outline *is* the rectangle, pixel for
+pixel; the cube enters by the same map in reverse. The landing face
+stays in its own plane, in front of every other face of the solid, so
+it simply swells over its neighbours — which do not move — and is
+drawn last (`CubeCore::draw_order`).
 
 **Orientation.** The solid's orientation is one quaternion, `q`. Face
 `k` is front at `DieFace::rest`, the rotation that takes the image's
@@ -488,47 +525,30 @@ vertical, down about the horizontal, diagonal about the diagonal. (The
 prism locked a drag to one axis; "one workspace per face works BUT
 can't actually rotate the object" was that lock meeting a hand that
 drags diagonally.) The wheel turns to the next workspace's face the
-shortest way. The camera's distance is the farthest face's while the
-hand turns it — no face pops toward the camera — and eases to the
-landed face's own (a drum's sides are all as far; the cube's caps are
-nearer its centre than its sides). Tipped far, a drum seven sides wide
-brings its end so near that it fills the view: the shape's, and the
-headless GPU test's first maps showed it whole.
+shortest way — never to a base that is nobody's. The camera's distance
+is the farthest face's while the hand turns it — no face pops toward
+the camera — and eases to the landed face's own (a pyramid's base is
+nearer its centre than its sides, as the cube's caps are than its
+sides).
 
-Three lessons are in that first paragraph's wording. The first 3D
-build drew a cube for up to six workspaces with a dark cap to spare:
-"a geometric shape isn't created based on the number of windows — it
-is just a cube with a lot of faces." The second drew prisms with the
-camera on the horizon: "there are 5 windows open, so it should be a
-pentagon. It is still a rotating rectangle / cube." The third was a
-pentagonal prism viewed from above: "it isn't a 3d pentagon and we
-lost the ability to move from face to face. Maybe I am using the wrong
-word to describe the geometric shape. By pentagon, I mean like a 5
-sided dice, or 4 or 6, etc." A prism's ends were the solid's, not
-workspaces: there was no top to go to. (The texture array holds
-twelve; `begin_cube` refuses more. The faces are the workspaces with
-something on them, and the view's own — his count is of windows; an
-emptied workspace that the compositor keeps is no face either,
-`reform_if_gone`.)
+The readings are in the paragraph above; what they left in the code is
+this. The texture array holds twelve, and `begin_cube` refuses more.
+The faces are the workspaces with something on them, and the view's
+own — his count is of windows; an emptied workspace that the
+compositor keeps is no face either (`reform_if_gone`).
 
 **The seat.** While the cube is up the camera sits above the solid
 (`CubeParams::tilt_deg`, 20°; `seat()` = tilt × `out`), about the
 camera's own right axis, after the solid's orientation: it rises with
 the zoom-out (flat, it is zero, and every face is still the screen
-pixel for pixel). Viewed edge-on, a solid of screen-shaped faces is a
-rectangle with slivers at its edges, and only the top says what shape
-it is. Landing reads `q` alone (`front`, the snap, the re-form's aim);
-seeing (`pick`, the block's `view`, which faces are culled) reads the
-orientation and the seat.
-The camera orbits the centre — `yaw` around the axis, unbounded, side
-`k` front at `k·step`; `pitch` above or below it, ±90°, where the top
-or the bottom is front-on — and its radius eases from the sides'
-apothem to 1 as it rolls, so that *every* face is the screen pixel for
-pixel when it is flat: side front-on at `apothem + FOCAL`, cap at
-`1 + FOCAL`. A cap is the cube's square footprint with the workspace
-painted 1:1 across its middle band (`cap_rgb` in the shader); the top's
-image is upright at a whole turn from home, the bottom's likewise, so
-rolling onto a cap from any side snaps the yaw back to upright too.
+pixel for pixel). Viewed edge-on, the cube is a rectangle with slivers
+at its edges, and only the top says what shape it is. Landing reads `q`
+alone (`front`, the snap, the re-form's aim); seeing (`pick`, the
+block's `view`, which faces are culled) reads the orientation and the
+seat. Flat on a face, that face's plane is `FOCAL` from the camera
+(`flat_dist`), where its image rectangle is the screen; the distance
+eases to the landed face's own, since a pyramid's faces are not all as
+far from its centre.
 
 **Live faces** (`live.rs`). The scenes are snapshots; the cube would
 freeze. It does not: while it is up, each face on screen
